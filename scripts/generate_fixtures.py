@@ -293,6 +293,21 @@ def build_documents():
         "model": "example-model",
     }
 
+    with_explanation_failure = copy.deepcopy(failure)
+    with_explanation_failure["explanation"] = {
+        "text": (
+            "Explanation unavailable: The explanation provider returned an error "
+            "response. Deterministic evidence and advisory decision are unchanged."
+        ),
+        "status": "failed",
+        "provider": "example-provider",
+        "model": "example-model",
+        "failure": {
+            "code": "provider_error",
+            "detail": "The explanation provider returned an error response.",
+        },
+    }
+
     request_minimal = {"afk_run_id": RUN_ID}
     error_invalid_request = {
         "schema_version": "1.0",
@@ -316,6 +331,7 @@ def build_documents():
         "response_unknown_not_established.json": not_established,
         "response_unknown_empty.json": empty_unknown,
         "response_with_explanation.json": with_explanation,
+        "response_with_explanation_failure.json": with_explanation_failure,
         "error_invalid_request.json": error_invalid_request,
     }
 

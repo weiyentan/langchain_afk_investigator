@@ -388,6 +388,34 @@
         "detail": {"type": "string", "minLength": 1}
       }
     },
+    "explanation_failure": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["code", "detail"],
+      "properties": {
+        "code": {
+          "enum": [
+            "not_configured",
+            "invalid_configuration",
+            "credential_rejected",
+            "rate_limited",
+            "provider_error",
+            "unavailable",
+            "timed_out",
+            "deadline_exceeded",
+            "empty_output",
+            "malformed_output",
+            "policy_violation",
+            "decision_mismatch",
+            "action_claim",
+            "tool_call_rejected",
+            "ungrounded_output",
+            "unexpected_error"
+          ]
+        },
+        "detail": {"type": "string", "minLength": 1}
+      }
+    },
     "explanation": {
       "oneOf": [
         {"type": "null"},
@@ -398,8 +426,33 @@
           "properties": {
             "text": {"type": "string", "minLength": 1},
             "provider": {"type": "string", "minLength": 1},
-            "model": {"type": "string", "minLength": 1}
-          }
+            "model": {"type": "string", "minLength": 1},
+            "status": {"enum": ["ok", "failed", "unknown"]},
+            "failure": {"$ref": "#/$defs/explanation_failure"}
+          },
+          "allOf": [
+            {
+              "if": {
+                "properties": {"status": {"enum": ["failed", "unknown"]}},
+                "required": ["status"]
+              },
+              "then": {"required": ["failure"]}
+            },
+            {
+              "if": {"required": ["failure"]},
+              "then": {
+                "properties": {"status": {"enum": ["failed", "unknown"]}},
+                "required": ["status"]
+              }
+            },
+            {
+              "if": {
+                "properties": {"status": {"const": "ok"}},
+                "required": ["status"]
+              },
+              "then": {"not": {"required": ["failure"]}}
+            }
+          ]
         }
       ]
     },

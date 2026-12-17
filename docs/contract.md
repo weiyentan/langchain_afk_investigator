@@ -5,8 +5,9 @@ deterministic AWX-facing decision rules for a read-only investigation of one
 AFK run. Issue #2 adds a FastAPI service and a read-only Gateway client over
 this contract (`docs/gateway-integration.md`); issue #3 adds read-only AWX job
 and execution evidence with proven execution bindings
-(`docs/awx-integration.md`). LangChain/model calls, container builds and
-state-changing actions remain out of scope.
+(`docs/awx-integration.md`); issue #5 adds optional LangChain-generated
+explanations with structured fallback states (`docs/explanations.md`).
+Container builds and state-changing actions remain out of scope.
 
 The contract is versioned with `"schema_version": "1.0"`. The authoritative
 JSON Schema (Draft 2020-12) is:
@@ -43,7 +44,7 @@ Required top-level fields:
 | `decision` | Deterministic advisory classification: `category`, `recommended_action`, `advisory_only: true`, `authorizes_action: false`, `rule_id`, sorted `basis_evidence_ids`. |
 | `source_states` | One state per queried source (`gateway`, `awx`). |
 | `uncertainties` | Explicit facts that are not established, missing, conflicting or ambiguous. |
-| `explanation` | Optional slot; may be absent, `null`, or `{"text", "provider"?, "model"?}`. Never read by the rules. |
+| `explanation` | Optional slot; may be absent, `null`, or an explanation object with required `text` and optional `provider`, `model`, `status` (`ok`/`failed`/`unknown`) and structured `failure` (`code`, `detail`). Never read by the rules; see `docs/explanations.md`. |
 
 ### Evidence
 
@@ -169,11 +170,15 @@ always yields the same decision and failure stage.
 Per `docs/adr/0001-deterministic-investigation-decisions.md`, deterministic
 rules — not LangChain or model output — select `decision.category`,
 `decision.recommended_action` and `failure_stage`. The optional `explanation`
-slot may be absent or null and is ignored by rule evaluation and validation.
-An explanation can neither change deterministic fields nor authorize an AFK/AWX
-state change; the schema pins `advisory_only: true` and
-`authorizes_action: false`, and validation recomputes the deterministic fields
-from evidence regardless of any supplied explanation.
+slot may be absent, null, or a success/failure/unknown explanation object and
+is ignored by rule evaluation and semantic decision validation. An explanation
+can neither change deterministic fields nor authorize an AFK/AWX state change;
+the schema pins `advisory_only: true` and `authorizes_action: false`, and
+validation recomputes the deterministic fields from evidence regardless of any
+supplied explanation. Structured explanation failures (`status` `failed`/
+`unknown` with `failure.code`/`failure.detail`, no raw secrets or upstream
+bodies) are validated by the schema; `docs/explanations.md` documents the
+provider configuration and fallback states.
 
 ## Validation entry point
 
@@ -205,7 +210,8 @@ evidence references, one state per source, and deterministic equality of
 
 - `fixtures/valid/` — request, error and one response fixture for every
   supported decision category/action, plus source-failure, no-match,
-  not-established, conflicting, empty and explanation-present responses.
+  not-established, conflicting, empty, explanation-present and structured
+  explanation-failure responses.
 - `fixtures/invalid/` — extra-property, non-advisory decision, unknown source
   state, mismatched run identity, missing error code, and a conflicting
   evidence response falsely claiming `no_failure_detected`.

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import inspect
 import logging
 import threading
@@ -15,6 +16,7 @@ from .budget import (
     deadline_seconds_from_env,
     normalize_deadline_seconds,
 )
+from .explanations import ExplanationGenerator, fallback_explanation
 from .gateway import GatewayClient, GatewayFetchResult
 from .validate import ContractValidationError, validate_document, validation_errors
 
@@ -262,6 +264,7 @@ class InvestigationService:
         deadline_seconds: Optional[float] = None,
         monotonic_clock: Optional[Callable[[], float]] = None,
         budget_factory: Optional[Callable[[], RequestBudget]] = None,
+        explanation_generator: Optional[ExplanationGenerator] = None,
     ) -> None:
         self._gateway_client = gateway_client
         self._awx_client = awx_client
@@ -272,6 +275,7 @@ class InvestigationService:
         )
         self._monotonic_clock = monotonic_clock
         self._budget_factory = budget_factory
+        self._explanation_generator = explanation_generator
 
     def create_budget(
         self,
@@ -378,6 +382,49 @@ class InvestigationService:
                     results[source] = _timeout_result(source)
         return [results[source] for source, _ in sources]
 
+    async def _attach_explanation(
+        self, response: Dict[str, Any], budget: RequestBudget
+    ) -> None:
+        generator = self._explanation_generator
+        if generator is None:
+            return
+        deterministic_snapshot = {
+            key: copy.deepcopy(value)
+            for key, value in response.items()
+            if key != "explanation"
+        }
+        try:
+            proposal = await generator.generate(copy.deepcopy(response), budget=budget)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning("Explanation generation failed unexpectedly")
+            proposal = fallback_explanation("failed", "unexpected_error")
+        if not isinstance(proposal, dict):
+            proposal = fallback_explanation("failed", "unexpected_error")
+        # Defensive invariant: an explanation can never mutate deterministic fields.
+        for key, value in deterministic_snapshot.items():
+            if response.get(key) != value:
+                response[key] = copy.deepcopy(value)
+        candidate = dict(response)
+        candidate["explanation"] = proposal
+        try:
+            validate_document(candidate, kind="response")
+        except ContractValidationError:
+            logger.warning(
+                "Explanation output failed contract validation; using structured fallback"
+            )
+            candidate = dict(response)
+            candidate["explanation"] = fallback_explanation(
+                "failed", "unexpected_error"
+            )
+            try:
+                validate_document(candidate, kind="response")
+            except ContractValidationError:
+                candidate = dict(response)
+        response.clear()
+        response.update(candidate)
+
     async def investigate_run_with_context(
         self, afk_run_id: str, *, budget: Optional[RequestBudget] = None
     ) -> InvestigationContext:
@@ -449,6 +496,7 @@ class InvestigationService:
         except ContractValidationError:
             logger.warning("Constructed investigation response failed contract validation")
             raise
+        await self._attach_explanation(response, active_budget)
         return InvestigationContext(response=response, budget=active_budget)
 
     async def investigate_with_context(

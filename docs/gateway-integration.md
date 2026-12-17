@@ -6,8 +6,10 @@ the Gateway response into source-linked evidence, applies the deterministic
 rules from contract 1.0, and returns a contract-valid investigation result.
 Issue #3 additionally gathers optional read-only AWX job/execution evidence and
 proven execution bindings (`docs/awx-integration.md`) before the same rules
-produce the combined decision. LangChain/model calls and container/CI workflows
-are not included.
+produce the combined decision. Issue #5 optionally attaches a LangChain
+explanation after the deterministic response is validated
+(`docs/explanations.md`); explanations are disabled when no explanation runtime
+configuration is supplied. Container/CI workflows are not included.
 
 ## Running the service
 

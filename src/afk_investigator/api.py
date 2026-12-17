@@ -15,6 +15,11 @@ from .budget import (
     deadline_seconds_from_env,
     normalize_deadline_seconds,
 )
+from .explanations import (
+    ExplanationConfig,
+    ExplanationGenerator,
+    explanation_env_present,
+)
 from .gateway import GatewayClient, GatewayConfig
 from .service import (
     DEFAULT_REJECTION_MESSAGE,
@@ -92,6 +97,8 @@ def create_app(
     deadline_seconds: Optional[float] = None,
     monotonic_clock: Optional[Callable[[], float]] = None,
     budget_factory: Optional[Callable[[], RequestBudget]] = None,
+    explanation_config: Optional[ExplanationConfig] = None,
+    explanation_generator: Optional[Any] = None,
 ) -> FastAPI:
     """Create the service application with runtime Gateway and AWX configuration."""
     if client is None:
@@ -112,6 +119,17 @@ def create_app(
             else None
         )
 
+    if explanation_generator is not None:
+        resolved_explanation_generator = explanation_generator
+    elif explanation_config is not None:
+        resolved_explanation_generator = ExplanationGenerator(explanation_config)
+    elif explanation_env_present():
+        resolved_explanation_generator = ExplanationGenerator(
+            ExplanationConfig.from_env()
+        )
+    else:
+        resolved_explanation_generator = None
+
     resolved_deadline_seconds = (
         normalize_deadline_seconds(deadline_seconds)
         if deadline_seconds is not None
@@ -123,6 +141,7 @@ def create_app(
         deadline_seconds=resolved_deadline_seconds,
         monotonic_clock=monotonic_clock,
         budget_factory=budget_factory,
+        explanation_generator=resolved_explanation_generator,
     )
     app = FastAPI(
         title="AFK Investigator",

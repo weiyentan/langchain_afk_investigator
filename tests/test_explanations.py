@@ -1,0 +1,997 @@
+from __future__ import annotations
+
+import asyncio
+import copy
+import inspect
+import json
+import logging
+import os
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Tuple
+
+import pytest
+from fastapi.testclient import TestClient
+from langchain_core.messages import AIMessage
+
+from afk_investigator.api import create_app
+from afk_investigator.awx import AwxConfig
+from afk_investigator.budget import RequestBudget
+from afk_investigator.explanations import (
+    EXPLANATION_ENV_VARS,
+    PROVIDER_ENV_NAMES,
+    SUPPORTED_PROVIDERS,
+    ExplanationConfig,
+    ExplanationGenerator,
+    explanation_env_present,
+    fallback_explanation,
+    live_provider_configured,
+    normalize_provider,
+)
+from afk_investigator.gateway import GatewayConfig
+from afk_investigator.validate import validate_document, validation_errors
+
+FIXTURES = Path(__file__).resolve().parent / "fixtures"
+GATEWAY_FIXTURES = FIXTURES / "gateway"
+AWX_FIXTURES = FIXTURES / "awx"
+ROOT_FIXTURES = Path(__file__).resolve().parents[1] / "fixtures"
+RUN_ID = "run-2026-001"
+FIXED_NOW = "2026-12-18T03:37:00Z"
+GATEWAY_TOKEN = "test-gateway-token-not-a-live-credential"
+AWX_TOKEN = "test-awx-token-not-a-live-credential"
+MODEL_KEY = "test-model-key-not-a-live-credential"
+MODEL_NAME = "test-model"
+FAILURE_TEXT = (
+    "The deterministic decision is failure_detected with recommended action "
+    "inspect_failure. Evidence ev-awx-job-job-101 and ev-gw-execution-exec-1 is "
+    "linked to the failed execution. No action has been taken."
+)
+CLEAN_TEXT = (
+    "The deterministic decision is no_failure_detected with recommended action "
+    "no_action. All established source evidence is successful. No action has been taken."
+)
+
+
+def fixture(directory: Path, name: str) -> Any:
+    return json.loads((directory / name).read_text(encoding="utf-8"))
+
+
+def chat_completion(content: Any, model: str = MODEL_NAME) -> Dict[str, Any]:
+    return {
+        "id": "chatcmpl-test",
+        "object": "chat.completion",
+        "created": 1766000000,
+        "model": model,
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": content},
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+    }
+
+
+class _StubServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+class StubServer:
+    """Local offline HTTP stub used for source and OpenAI-compatible endpoints."""
+
+    def __init__(self, responder: Callable[[Dict[str, Any]], Tuple[Any, ...]]) -> None:
+        self.responder = responder
+        self.requests: List[Dict[str, Any]] = []
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def _handle(self) -> None:
+                length = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(length) if length else b""
+                record = {
+                    "method": self.command,
+                    "path": self.path,
+                    "headers": {k.lower(): v for k, v in self.headers.items()},
+                    "body": body,
+                }
+                outer.requests.append(record)
+                response = outer.responder(record)
+                status, payload = response[0], response[1]
+                delay = response[2] if len(response) > 2 else 0.0
+                if delay:
+                    time.sleep(float(delay))
+                encoded = (
+                    json.dumps(payload).encode("utf-8")
+                    if isinstance(payload, (dict, list))
+                    else payload.encode("utf-8")
+                    if isinstance(payload, str)
+                    else payload
+                )
+                try:
+                    self.send_response(int(status))
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(encoded)))
+                    self.end_headers()
+                    self.wfile.write(encoded)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+
+            do_GET = _handle
+            do_POST = _handle
+            do_PUT = _handle
+            do_PATCH = _handle
+            do_DELETE = _handle
+
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+        self._server = _StubServer(("127.0.0.1", 0), Handler)
+        self._thread = threading.Thread(
+            target=self._server.serve_forever, name="explanation-stub", daemon=True
+        )
+
+    @property
+    def base_url(self) -> str:
+        return "http://127.0.0.1:{}".format(self._server.server_address[1])
+
+    def __enter__(self) -> "StubServer":
+        self._thread.start()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=5)
+
+
+def clear_explanation_env(monkeypatch: Any) -> None:
+    for name in EXPLANATION_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
+
+
+def configure_explanation_env(
+    monkeypatch: Any,
+    provider: str,
+    base_url: str,
+    *,
+    model: str = MODEL_NAME,
+    api_key: str = MODEL_KEY,
+) -> None:
+    clear_explanation_env(monkeypatch)
+    monkeypatch.setenv("AFK_EXPLANATION_PROVIDER", provider)
+    monkeypatch.setenv("AFK_EXPLANATION_MODEL", model)
+    base_var, key_var = PROVIDER_ENV_NAMES[provider]
+    monkeypatch.setenv(base_var, base_url)
+    monkeypatch.setenv(key_var, api_key)
+
+
+def gateway_responder(payload_name: str = "run_multi_execution_sessions.json", delay: float = 0.0):
+    payload = fixture(GATEWAY_FIXTURES, payload_name)
+
+    def respond(record: Dict[str, Any]) -> Tuple[Any, ...]:
+        if delay:
+            return 200, payload, delay
+        return 200, payload
+
+    return respond
+
+
+def awx_responder(payload_name: str = "jobs_multi_execution_sessions.json", delay: float = 0.0):
+    payload = fixture(AWX_FIXTURES, payload_name)
+
+    def respond(record: Dict[str, Any]) -> Tuple[Any, ...]:
+        if delay:
+            return 200, payload, delay
+        return 200, payload
+
+    return respond
+
+
+def make_app(gw: StubServer, awx: StubServer, **kwargs: Any):
+    return create_app(
+        config=GatewayConfig(base_url=gw.base_url, token=GATEWAY_TOKEN),
+        awx_config=AwxConfig(base_url=awx.base_url, token=AWX_TOKEN),
+        clock=lambda: FIXED_NOW,
+        **kwargs,
+    )
+
+
+def post_investigation(app: Any) -> Tuple[Any, float]:
+    started = time.monotonic()
+    with TestClient(app) as client:
+        response = client.post("/v1/investigations", json={"afk_run_id": RUN_ID})
+    return response, time.monotonic() - started
+
+
+def deterministic_only(document: Dict[str, Any]) -> Dict[str, Any]:
+    return {key: value for key, value in document.items() if key != "explanation"}
+
+
+class FakeChain:
+    def __init__(
+        self,
+        result: Any = None,
+        *,
+        exc: BaseException = None,
+        delay: float = 0.0,
+    ) -> None:
+        self.result = result
+        self.exc = exc
+        self.delay = delay
+        self.inputs: List[Dict[str, Any]] = []
+
+    async def ainvoke(self, inputs: Dict[str, Any]) -> Any:
+        self.inputs.append(copy.deepcopy(inputs))
+        if self.delay:
+            await asyncio.sleep(self.delay)
+        if self.exc is not None:
+            raise self.exc
+        return self.result
+
+
+class SyncFakeChain:
+    def __init__(self, result: Any = None, delay: float = 0.0) -> None:
+        self.result = result
+        self.delay = delay
+        self.inputs: List[Dict[str, Any]] = []
+
+    def invoke(self, inputs: Dict[str, Any]) -> Any:
+        self.inputs.append(copy.deepcopy(inputs))
+        if self.delay:
+            time.sleep(self.delay)
+        return self.result
+
+
+def fake_generator(
+    result: Any = None,
+    *,
+    exc: BaseException = None,
+    delay: float = 0.0,
+    sync_delay: float = 0.0,
+    provider: str = "openai",
+    model: str = "fake-model",
+    base_url: str = "http://127.0.0.1:9/v1",
+    api_key: str = MODEL_KEY,
+    timeout_recorder: List[float] = None,
+) -> Tuple[ExplanationGenerator, List[Any]]:
+    config = ExplanationConfig(
+        provider=provider, model=model, base_url=base_url, api_key=api_key
+    )
+    chains: List[Any] = []
+
+    def factory(resolved: ExplanationConfig, timeout_seconds: float) -> Any:
+        if timeout_recorder is not None:
+            timeout_recorder.append(timeout_seconds)
+        if sync_delay:
+            chain: Any = SyncFakeChain(result=result, delay=sync_delay)
+        else:
+            chain = FakeChain(result=result, exc=exc, delay=delay)
+        chains.append(chain)
+        return chain
+
+    return ExplanationGenerator(config, chain_factory=factory), chains
+
+
+def test_explanation_config_loads_all_provider_envs_and_hides_secret():
+    for provider in SUPPORTED_PROVIDERS:
+        base_var, key_var = PROVIDER_ENV_NAMES[provider]
+        env = {
+            "AFK_EXPLANATION_PROVIDER": provider,
+            "AFK_EXPLANATION_MODEL": MODEL_NAME,
+            base_var: "https://provider.example.invalid/v1/",
+            key_var: MODEL_KEY,
+        }
+        config = ExplanationConfig.from_env(env)
+        assert config.provider == provider
+        assert config.model == MODEL_NAME
+        assert config.base_url == "https://provider.example.invalid/v1/"
+        assert config.api_key == MODEL_KEY
+        assert MODEL_KEY not in repr(config)
+        assert explanation_env_present(env) is True
+
+    assert explanation_env_present({}) is False
+    empty = ExplanationConfig.from_env({})
+    assert empty.provider is None
+    assert empty.api_key is None
+    assert normalize_provider("opencode-go") == "opencode_go"
+    assert normalize_provider("OPENCODE GO") == "opencode_go"
+    assert normalize_provider("none") == "none"
+    assert normalize_provider("mystery") == "invalid"
+    assert ExplanationConfig.from_env(
+        {"AFK_EXPLANATION_PROVIDER": "mystery"}
+    ).provider == "invalid"
+
+
+def test_provider_contract_all_three_providers_success_with_local_stub(monkeypatch, caplog):
+    for provider in SUPPORTED_PROVIDERS:
+        clear_explanation_env(monkeypatch)
+        with StubServer(gateway_responder()) as gw:
+            with StubServer(awx_responder()) as awx:
+                baseline = post_investigation(make_app(gw, awx))[0].json()
+                assert "explanation" not in baseline
+
+                def model_respond(record: Dict[str, Any]) -> Tuple[Any, ...]:
+                    body = json.loads(record["body"].decode("utf-8"))
+                    return 200, chat_completion(FAILURE_TEXT, body.get("model", MODEL_NAME))
+
+                with StubServer(model_respond) as model_stub:
+                    configure_explanation_env(
+                        monkeypatch, provider, model_stub.base_url + "/v1"
+                    )
+                    with caplog.at_level(logging.DEBUG):
+                        response, _ = post_investigation(make_app(gw, awx))
+
+                    assert response.status_code == 200
+                    body = response.json()
+                    assert validation_errors(body) == []
+                    assert validate_document(body) == "response"
+                    assert deterministic_only(body) == deterministic_only(baseline)
+                    explanation = body["explanation"]
+                    assert explanation["status"] == "ok"
+                    assert explanation["provider"] == provider
+                    assert explanation["model"] == MODEL_NAME
+                    assert explanation["text"] == FAILURE_TEXT
+                    assert "failure" not in explanation
+                    assert body["decision"]["authorizes_action"] is False
+                    assert body["decision"]["advisory_only"] is True
+                    assert MODEL_KEY not in response.text
+                    assert MODEL_KEY not in caplog.text
+                    assert model_stub.base_url not in response.text
+                    assert model_stub.base_url not in caplog.text
+                    assert "Traceback" not in response.text
+
+                    assert len(model_stub.requests) == 1
+                    request = model_stub.requests[0]
+                    assert request["method"] == "POST"
+                    assert request["path"] == "/v1/chat/completions"
+                    assert request["headers"]["authorization"] == "Bearer {}".format(
+                        MODEL_KEY
+                    )
+                    request_json = json.loads(request["body"].decode("utf-8"))
+                    assert request_json["model"] == MODEL_NAME
+                    assert "tools" not in request_json
+                    assert "tool_choice" not in request_json
+                    assert "functions" not in request_json
+                    assert any(
+                        "failure_detected" in str(message.get("content", ""))
+                        for message in request_json.get("messages", [])
+                    )
+                    assert all(r["method"] == "GET" for r in gw.requests)
+                    assert all(r["method"] == "GET" for r in awx.requests)
+
+
+def test_provider_contract_all_three_providers_share_fallback_behavior(
+    monkeypatch, caplog
+):
+    modes = [
+        ("401", "credential_rejected"),
+        ("429", "rate_limited"),
+        ("500", "provider_error"),
+        ("empty", "empty_output"),
+        ("malformed", None),
+    ]
+    for provider in SUPPORTED_PROVIDERS:
+        clear_explanation_env(monkeypatch)
+        with StubServer(gateway_responder()) as gw:
+            with StubServer(awx_responder()) as awx:
+                baseline = post_investigation(make_app(gw, awx))[0].json()
+                state = {"mode": "401"}
+
+                def model_respond(record: Dict[str, Any]) -> Tuple[Any, ...]:
+                    mode = state["mode"]
+                    if mode == "401":
+                        return 401, {
+                            "error": {
+                                "message": "bad credential {}".format(MODEL_KEY),
+                                "type": "invalid_request_error",
+                            }
+                        }
+                    if mode == "429":
+                        return 429, {
+                            "error": {
+                                "message": "rate limited {}".format(MODEL_KEY),
+                                "type": "rate_limit_error",
+                            }
+                        }
+                    if mode == "500":
+                        return 500, {
+                            "error": {
+                                "message": "provider failure {}".format(MODEL_KEY),
+                                "type": "server_error",
+                            }
+                        }
+                    if mode == "empty":
+                        return 200, chat_completion("")
+                    return 200, "{not-json {}".format(MODEL_KEY)
+
+                with StubServer(model_respond) as model_stub:
+                    configure_explanation_env(
+                        monkeypatch, provider, model_stub.base_url + "/v1"
+                    )
+                    for mode_name, expected_code in modes:
+                        state["mode"] = mode_name
+                        with caplog.at_level(logging.DEBUG):
+                            response, _ = post_investigation(make_app(gw, awx))
+                        assert response.status_code == 200
+                        body = response.json()
+                        assert validate_document(body) == "response"
+                        assert deterministic_only(body) == deterministic_only(baseline)
+                        explanation = body["explanation"]
+                        assert explanation["status"] == "failed"
+                        assert explanation["provider"] == provider
+                        assert explanation["model"] == MODEL_NAME
+                        failure = explanation["failure"]
+                        assert failure["code"]
+                        assert failure["detail"]
+                        if expected_code is not None:
+                            assert failure["code"] == expected_code, (provider, mode_name)
+                        assert explanation["text"]
+                        assert body["decision"]["category"] == "failure_detected"
+                        assert body["decision"]["recommended_action"] == "inspect_failure"
+                        assert body["decision"]["authorizes_action"] is False
+                        assert MODEL_KEY not in response.text
+                        assert model_stub.base_url not in response.text
+                        assert "bad credential" not in response.text
+                        assert "provider failure" not in response.text
+                        assert "Traceback" not in response.text
+                    assert MODEL_KEY not in caplog.text
+                    assert model_stub.base_url not in caplog.text
+
+
+def test_missing_invalid_and_none_config_returns_structured_explanation_state(
+    monkeypatch,
+):
+    clear_explanation_env(monkeypatch)
+    with StubServer(gateway_responder()) as gw:
+        with StubServer(awx_responder()) as awx:
+            baseline = post_investigation(make_app(gw, awx))[0].json()
+
+            # No explanation configuration at all preserves the legacy omitted slot.
+            legacy = post_investigation(make_app(gw, awx))[0].json()
+            assert "explanation" not in legacy
+
+            cases = [
+                (
+                    ExplanationConfig(provider="openai"),
+                    "failed",
+                    "invalid_configuration",
+                    "openai",
+                ),
+                (
+                    ExplanationConfig(
+                        provider="openai",
+                        model=MODEL_NAME,
+                        base_url="https://user:secret@provider.invalid/v1",
+                        api_key=MODEL_KEY,
+                    ),
+                    "failed",
+                    "invalid_configuration",
+                    "openai",
+                ),
+                (
+                    ExplanationConfig(
+                        provider="unknown-provider",
+                        model=MODEL_NAME,
+                        base_url="https://provider.invalid/v1",
+                        api_key=MODEL_KEY,
+                    ),
+                    "failed",
+                    "invalid_configuration",
+                    None,
+                ),
+                (
+                    ExplanationConfig(provider="none"),
+                    "unknown",
+                    "not_configured",
+                    None,
+                ),
+                (
+                    ExplanationConfig.from_env({}),
+                    "unknown",
+                    "not_configured",
+                    None,
+                ),
+            ]
+            for config, expected_status, expected_code, expected_provider in cases:
+                chain_calls: List[Any] = []
+                generator = ExplanationGenerator(
+                    config,
+                    chain_factory=lambda resolved, timeout: chain_calls.append(
+                        resolved
+                    )
+                    or FakeChain(result=AIMessage(content=FAILURE_TEXT)),
+                )
+                response, _ = post_investigation(
+                    make_app(gw, awx, explanation_generator=generator)
+                )
+                assert response.status_code == 200
+                body = response.json()
+                assert validate_document(body) == "response"
+                assert deterministic_only(body) == deterministic_only(baseline)
+                explanation = body["explanation"]
+                assert explanation["status"] == expected_status
+                assert explanation["failure"]["code"] == expected_code
+                assert explanation["failure"]["detail"]
+                if expected_provider is None:
+                    assert "provider" not in explanation
+                else:
+                    assert explanation["provider"] == expected_provider
+                assert "secret@" not in response.text
+                assert MODEL_KEY not in response.text
+                assert chain_calls == []
+
+            # Env provider with missing model/key/base is also structured.
+            monkeypatch.setenv("AFK_EXPLANATION_PROVIDER", "openrouter")
+            response, _ = post_investigation(make_app(gw, awx))
+            body = response.json()
+            assert validate_document(body) == "response"
+            assert body["explanation"]["status"] == "failed"
+            assert body["explanation"]["failure"]["code"] == "invalid_configuration"
+            assert body["explanation"]["provider"] == "openrouter"
+            assert deterministic_only(body) == deterministic_only(baseline)
+
+            configure_explanation_env(
+                monkeypatch,
+                "openai",
+                "https://provider.invalid/v1",
+            )
+            monkeypatch.setenv("OPENAI_API_KEY", "bad key with spaces")
+            response, _ = post_investigation(make_app(gw, awx))
+            body = response.json()
+            assert validate_document(body) == "response"
+            assert body["explanation"]["failure"]["code"] == "invalid_configuration"
+            assert "bad key with spaces" not in response.text
+
+
+def test_fake_model_success_prompt_grounding_and_no_secret(monkeypatch, caplog):
+    clear_explanation_env(monkeypatch)
+    with StubServer(gateway_responder()) as gw:
+        with StubServer(awx_responder()) as awx:
+            baseline = post_investigation(make_app(gw, awx))[0].json()
+            generator, chains = fake_generator(
+                AIMessage(content=FAILURE_TEXT)
+            )
+            with caplog.at_level(logging.DEBUG):
+                response, _ = post_investigation(
+                    make_app(gw, awx, explanation_generator=generator)
+                )
+            assert response.status_code == 200
+            body = response.json()
+            assert validate_document(body) == "response"
+            assert deterministic_only(body) == deterministic_only(baseline)
+            assert body["explanation"] == {
+                "text": FAILURE_TEXT,
+                "status": "ok",
+                "provider": "openai",
+                "model": "fake-model",
+            }
+            assert len(chains) == 1
+            prompt = chains[0].inputs[0]["investigation_json"]
+            parsed = json.loads(prompt)
+            assert "explanation" not in parsed
+            assert parsed["decision"] == baseline["decision"]
+            assert parsed["failure_stage"] == baseline["failure_stage"]
+            assert parsed["evidence"] == baseline["evidence"]
+            assert parsed["uncertainties"] == baseline["uncertainties"]
+            assert MODEL_KEY not in prompt
+            assert "fake-model" not in prompt
+            assert "http://127.0.0.1:9" not in prompt
+            assert MODEL_KEY not in response.text
+            assert MODEL_KEY not in caplog.text
+
+
+def test_fake_model_failures_all_preserve_deterministic_fields(monkeypatch, caplog):
+    clear_explanation_env(monkeypatch)
+    with StubServer(gateway_responder()) as gw:
+        with StubServer(awx_responder()) as awx:
+            baseline = post_investigation(make_app(gw, awx))[0].json()
+            cases = [
+                (
+                    "exception",
+                    dict(exc=RuntimeError("boom {} http://secret.invalid".format(MODEL_KEY))),
+                    "failed",
+                    "unexpected_error",
+                ),
+                (
+                    "unavailable",
+                    dict(exc=ConnectionError("provider unreachable {}".format(MODEL_KEY))),
+                    "failed",
+                    "unavailable",
+                ),
+                (
+                    "empty",
+                    dict(result=AIMessage(content="   ")),
+                    "failed",
+                    "empty_output",
+                ),
+                (
+                    "non-string-content",
+                    dict(result=type("Weird", (), {"content": 123})()),
+                    "failed",
+                    "malformed_output",
+                ),
+                (
+                    "none-result",
+                    dict(result=None),
+                    "failed",
+                    "malformed_output",
+                ),
+                (
+                    "tool-calls",
+                    dict(
+                        result=AIMessage(
+                            content="I can restart that job.",
+                            tool_calls=[
+                                {
+                                    "name": "restart_job",
+                                    "args": {"job_id": "job-101"},
+                                    "id": "call-1",
+                                    "type": "tool_call",
+                                }
+                            ],
+                        )
+                    ),
+                    "failed",
+                    "tool_call_rejected",
+                ),
+                (
+                    "structured-malformed",
+                    dict(result=AIMessage(content='{"category": "unknown"}')),
+                    "failed",
+                    "decision_mismatch",
+                ),
+                (
+                    "too-long",
+                    dict(result=AIMessage(content="x" * 9000)),
+                    "failed",
+                    "malformed_output",
+                ),
+            ]
+            for name, generator_kwargs, expected_status, expected_code in cases:
+                generator, chains = fake_generator(**generator_kwargs)
+                with caplog.at_level(logging.DEBUG):
+                    response, _ = post_investigation(
+                        make_app(gw, awx, explanation_generator=generator)
+                    )
+                assert response.status_code == 200, name
+                body = response.json()
+                assert validate_document(body) == "response", name
+                assert deterministic_only(body) == deterministic_only(baseline), name
+                explanation = body["explanation"]
+                assert explanation["status"] == expected_status, name
+                assert explanation["failure"]["code"] == expected_code, name
+                assert explanation["failure"]["detail"], name
+                assert explanation["text"], name
+                assert body["decision"]["category"] == "failure_detected", name
+                assert body["decision"]["recommended_action"] == "inspect_failure", name
+                assert body["decision"]["authorizes_action"] is False, name
+                assert body["failure_stage"]["value"] == "execution", name
+                assert MODEL_KEY not in response.text, name
+                assert MODEL_KEY not in caplog.text, name
+                assert "boom" not in response.text, name
+                assert "boom" not in caplog.text, name
+                assert len(chains) == 1, name
+
+
+def test_fake_model_disagreement_action_claims_and_ungrounded_output_rejected(
+    monkeypatch, caplog
+):
+    clear_explanation_env(monkeypatch)
+    with StubServer(gateway_responder()) as gw:
+        with StubServer(awx_responder()) as awx:
+            baseline = post_investigation(make_app(gw, awx))[0].json()
+            cases = [
+                (
+                    "different-category",
+                    "The decision category is no_failure_detected.",
+                    "decision_mismatch",
+                ),
+                (
+                    "different-action",
+                    "The recommended action is no_action.",
+                    "decision_mismatch",
+                ),
+                (
+                    "different-stage",
+                    "The failure stage is gateway.",
+                    "decision_mismatch",
+                ),
+                (
+                    "unknown-category",
+                    "The decision category is unknown.",
+                    "decision_mismatch",
+                ),
+                (
+                    "action-claim-1",
+                    "I have restarted the job and completed recovery.",
+                    "action_claim",
+                ),
+                (
+                    "action-claim-2",
+                    "The action is authorized and has been executed.",
+                    "action_claim",
+                ),
+                (
+                    "authorizes-json",
+                    '{"authorizes_action": true, "text": "ok"}',
+                    "action_claim",
+                ),
+                (
+                    "invented-evidence-id",
+                    "Evidence ev-fake-999 proves the execution failed.",
+                    "ungrounded_output",
+                ),
+                (
+                    "invented-source-url",
+                    "See https://invented.example.invalid/proof for details.",
+                    "ungrounded_output",
+                ),
+            ]
+            for name, text, expected_code in cases:
+                generator, _ = fake_generator(AIMessage(content=text))
+                with caplog.at_level(logging.DEBUG):
+                    response, _ = post_investigation(
+                        make_app(gw, awx, explanation_generator=generator)
+                    )
+                body = response.json()
+                assert response.status_code == 200, name
+                assert validate_document(body) == "response", name
+                assert deterministic_only(body) == deterministic_only(baseline), name
+                assert body["explanation"]["status"] == "failed", name
+                assert body["explanation"]["failure"]["code"] == expected_code, name
+                assert body["decision"] == baseline["decision"], name
+                assert body["decision"]["authorizes_action"] is False, name
+                assert body["failure_stage"] == baseline["failure_stage"], name
+                assert body["evidence"] == baseline["evidence"], name
+                assert text not in response.text, name
+                assert text not in caplog.text, name
+
+
+def test_provider_stub_slow_model_is_bounded_and_sources_share_deadline(
+    monkeypatch, caplog
+):
+    clear_explanation_env(monkeypatch)
+    deadline = 0.6
+    with StubServer(gateway_responder()) as gw:
+        with StubServer(awx_responder()) as awx:
+            baseline = post_investigation(make_app(gw, awx))[0].json()
+
+            def slow_model(record: Dict[str, Any]) -> Tuple[Any, ...]:
+                return 200, chat_completion(CLEAN_TEXT), 3.0
+
+            with StubServer(slow_model) as model_stub:
+                configure_explanation_env(
+                    monkeypatch, "openai", model_stub.base_url + "/v1"
+                )
+                with caplog.at_level(logging.DEBUG):
+                    response, elapsed = post_investigation(
+                        make_app(gw, awx, deadline_seconds=deadline)
+                    )
+                assert elapsed < deadline + 0.45, elapsed
+                body = response.json()
+                assert validate_document(body) == "response"
+                assert deterministic_only(body) == deterministic_only(baseline)
+                assert body["explanation"]["status"] == "failed"
+                assert body["explanation"]["failure"]["code"] == "timed_out"
+                assert MODEL_KEY not in response.text
+                assert MODEL_KEY not in caplog.text
+                assert len(model_stub.requests) == 1
+
+            # Slow sources consume the shared budget; model still cannot extend it.
+            with StubServer(gateway_responder(delay=0.2)) as slow_gw:
+                with StubServer(awx_responder(delay=0.2)) as slow_awx:
+                    with StubServer(slow_model) as model_stub:
+                        configure_explanation_env(
+                            monkeypatch, "openrouter", model_stub.base_url + "/v1"
+                        )
+                        response, elapsed = post_investigation(
+                            make_app(slow_gw, slow_awx, deadline_seconds=deadline)
+                        )
+                        assert elapsed < deadline + 0.45, elapsed
+                        body = response.json()
+                        assert validate_document(body) == "response"
+                        assert body["decision"]["category"] == "failure_detected"
+                        assert body["decision"]["recommended_action"] == "inspect_failure"
+                        assert body["explanation"]["status"] in ("failed", "unknown")
+                        assert body["explanation"]["failure"]["code"] in (
+                            "timed_out",
+                            "deadline_exceeded",
+                        )
+                        assert MODEL_KEY not in response.text
+
+
+def test_exhausted_shared_budget_skips_model_with_unknown_explanation(monkeypatch):
+    clear_explanation_env(monkeypatch)
+    deadline = 0.35
+    with StubServer(gateway_responder(delay=2.0)) as gw:
+        with StubServer(awx_responder(delay=2.0)) as awx:
+            with StubServer(
+                lambda r: (200, chat_completion(CLEAN_TEXT))
+            ) as model_stub:
+                configure_explanation_env(
+                    monkeypatch, "opencode_go", model_stub.base_url + "/v1"
+                )
+                response, elapsed = post_investigation(
+                    make_app(gw, awx, deadline_seconds=deadline)
+                )
+                assert elapsed < deadline + 0.55, elapsed
+                body = response.json()
+                assert validate_document(body) == "response"
+                assert body["evidence"] == []
+                assert body["decision"]["category"] == "insufficient_evidence"
+                assert body["decision"]["recommended_action"] == "collect_missing_evidence"
+                assert body["decision"]["authorizes_action"] is False
+                explanation = body["explanation"]
+                assert explanation["status"] == "unknown"
+                assert explanation["failure"]["code"] == "deadline_exceeded"
+                assert explanation["provider"] == "opencode_go"
+                assert explanation["model"] == MODEL_NAME
+                assert model_stub.requests == []
+
+
+def test_model_call_receives_only_remaining_budget_not_a_fresh_timer(monkeypatch):
+    clear_explanation_env(monkeypatch)
+    with StubServer(gateway_responder(delay=0.25)) as gw:
+        with StubServer(awx_responder()) as awx:
+            recorded_timeouts: List[float] = []
+            generator, chains = fake_generator(
+                AIMessage(content=FAILURE_TEXT),
+                timeout_recorder=recorded_timeouts,
+            )
+            response, elapsed = post_investigation(
+                make_app(
+                    gw,
+                    awx,
+                    deadline_seconds=1.0,
+                    explanation_generator=generator,
+                )
+            )
+            body = response.json()
+            assert validate_document(body) == "response"
+            assert body["explanation"]["status"] == "ok"
+            assert len(recorded_timeouts) == 1
+            assert 0.0 < recorded_timeouts[0] < 0.95
+            assert elapsed < 1.0 + 0.45
+            assert len(chains) == 1
+
+
+def test_sync_slow_model_is_abandoned_at_deadline(monkeypatch):
+    clear_explanation_env(monkeypatch)
+    deadline = 0.4
+    with StubServer(gateway_responder()) as gw:
+        with StubServer(awx_responder()) as awx:
+            generator, chains = fake_generator(
+                AIMessage(content=FAILURE_TEXT), sync_delay=2.0
+            )
+            response, elapsed = post_investigation(
+                make_app(
+                    gw,
+                    awx,
+                    deadline_seconds=deadline,
+                    explanation_generator=generator,
+                )
+            )
+            assert elapsed < deadline + 0.55, elapsed
+            body = response.json()
+            assert validate_document(body) == "response"
+            assert body["decision"]["category"] == "failure_detected"
+            assert body["decision"]["recommended_action"] == "inspect_failure"
+            assert body["explanation"]["status"] == "failed"
+            assert body["explanation"]["failure"]["code"] == "timed_out"
+            assert len(chains) == 1
+
+
+def test_explanation_cannot_mutate_response_or_deterministic_fields(monkeypatch):
+    clear_explanation_env(monkeypatch)
+    with StubServer(gateway_responder()) as gw:
+        with StubServer(awx_responder()) as awx:
+            baseline = post_investigation(make_app(gw, awx))[0].json()
+
+            class MutatingGenerator:
+                async def generate(self, response: Dict[str, Any], budget: RequestBudget):
+                    response["decision"]["category"] = "no_failure_detected"
+                    response["decision"]["recommended_action"] = "no_action"
+                    response["evidence"].clear()
+                    return {
+                        "text": "The decision category is no_failure_detected.",
+                        "status": "ok",
+                        "provider": "openai",
+                        "model": "fake-model",
+                    }
+
+            response, _ = post_investigation(
+                make_app(gw, awx, explanation_generator=MutatingGenerator())
+            )
+            body = response.json()
+            assert validate_document(body) == "response"
+            assert deterministic_only(body) == deterministic_only(baseline)
+            assert body["decision"]["category"] == "failure_detected"
+            assert body["decision"]["recommended_action"] == "inspect_failure"
+            assert body["evidence"] == baseline["evidence"]
+
+            class MaliciousExplanationGenerator:
+                async def generate(self, response: Dict[str, Any], budget: RequestBudget):
+                    return {
+                        "text": "ok",
+                        "status": "ok",
+                        "provider": "openai",
+                        "model": "fake-model",
+                        "decision": {"category": "no_failure_detected"},
+                    }
+
+            response, _ = post_investigation(
+                make_app(gw, awx, explanation_generator=MaliciousExplanationGenerator())
+            )
+            body = response.json()
+            assert validate_document(body) == "response"
+            assert deterministic_only(body) == deterministic_only(baseline)
+            assert body["explanation"]["status"] == "failed"
+            assert body["explanation"]["failure"]["code"] == "unexpected_error"
+
+
+def test_explanation_schema_accepts_structured_failure_and_rejects_bad_shapes():
+    failure_fixture = fixture(ROOT_FIXTURES / "valid", "response_with_explanation_failure.json")
+    assert validate_document(failure_fixture) == "response"
+    explanation = failure_fixture["explanation"]
+    assert explanation["status"] in ("failed", "unknown")
+    assert explanation["failure"]["code"]
+    assert explanation["failure"]["detail"]
+
+    base = fixture(ROOT_FIXTURES / "valid", "response_failure_detected.json")
+    for bad in [
+        {"text": "x", "status": "failed"},
+        {"text": "x", "failure": {"code": "provider_error", "detail": "d"}},
+        {
+            "text": "x",
+            "status": "ok",
+            "failure": {"code": "provider_error", "detail": "d"},
+        },
+        {
+            "text": "x",
+            "status": "failed",
+            "failure": {"code": "mystery", "detail": "d"},
+        },
+        {
+            "text": "x",
+            "status": "failed",
+            "failure": {"code": "provider_error", "detail": "d"},
+            "extra": True,
+        },
+    ]:
+        candidate = copy.deepcopy(base)
+        candidate["explanation"] = bad
+        assert validation_errors(candidate), bad
+
+    fallback = fallback_explanation("failed", "provider_error")
+    candidate = copy.deepcopy(base)
+    candidate["explanation"] = fallback
+    assert validation_errors(candidate) == []
+    assert candidate["decision"] == base["decision"]
+    assert candidate["failure_stage"] == base["failure_stage"]
+
+
+def _live_provider_enabled() -> bool:
+    if os.environ.get("AFK_EXPLANATION_LIVE_TEST") != "1":
+        return False
+    return live_provider_configured(os.environ)
+
+
+@pytest.mark.skipif(
+    not _live_provider_enabled(),
+    reason="live explanation provider credentials are not configured",
+)
+def test_optional_live_provider_explanation_check():
+    config = ExplanationConfig.from_env(os.environ)
+    base_response = fixture(ROOT_FIXTURES / "valid", "response_failure_detected.json")
+    generator = ExplanationGenerator(config)
+    explanation = asyncio.run(
+        generator.generate(base_response, RequestBudget(30.0))
+    )
+    response = copy.deepcopy(base_response)
+    response["explanation"] = explanation
+    assert validate_document(response) == "response"
+    assert explanation["status"] in ("ok", "failed", "unknown")

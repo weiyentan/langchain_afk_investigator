@@ -94,6 +94,14 @@ A later step must be bounded by `ctx.remaining_seconds()` (or
 timer past the original deadline. Deterministic evidence and decision fields
 are already complete before any optional step runs.
 
+Issue #5's optional LangChain explanation step uses this contract: it runs
+only after the deterministic response has been computed and validated, receives
+the same `RequestBudget` through `remaining_seconds()`, never retries and is
+cancelled at the shared deadline. If no budget remains, the model is not
+called and the response carries a structured `unknown`/`deadline_exceeded`
+explanation state; slow Gateway/AWX plus a slow model cannot extend the total.
+See `docs/explanations.md`.
+
 ## Tests
 
 `tests/test_deadline.py` uses local stub HTTP servers and fixtures only (no
