@@ -1,9 +1,10 @@
 # AFK Investigation JSON Contract 1.0
 
-This repository slice defines the machine-validated JSON contract and the
+This document defines the machine-validated JSON contract and the
 deterministic AWX-facing decision rules for a read-only investigation of one
-AFK run. It contains no Gateway/AWX client, HTTP server, LangChain call,
-container build or state-changing action.
+AFK run. Issue #2 adds a FastAPI service and a read-only Gateway client over
+this contract (`docs/gateway-integration.md`); AWX lookup, LangChain/model
+calls, container builds and state-changing actions remain out of scope.
 
 The contract is versioned with `"schema_version": "1.0"`. The authoritative
 JSON Schema (Draft 2020-12) is:

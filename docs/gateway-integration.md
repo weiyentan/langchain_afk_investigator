@@ -1,0 +1,200 @@
+# Gateway HTTP API and Read-Only Integration
+
+This slice exposes the investigator as a running HTTP service for one AFK run.
+It authenticates a read-only Gateway lookup with runtime configuration, maps
+the Gateway response into source-linked evidence, applies the deterministic
+rules from contract 1.0, and returns a contract-valid investigation result.
+No AWX lookup, LangChain/model call, or container/CI workflow is included.
+
+## Running the service
+
+```bash
+export AFK_GATEWAY_BASE_URL="https://gateway.internal.example"
+export AFK_GATEWAY_TOKEN="..."  # inject from a secret store at runtime
+uvicorn afk_investigator.api:create_app --factory
+# or, after `pip install -e .`:
+afk-investigator-api
+```
+
+Optional process settings for the console entry: `AFK_INVESTIGATOR_HOST`
+(default `127.0.0.1`) and `AFK_INVESTIGATOR_PORT` (default `8000`).
+
+| Variable | Meaning |
+| --- | --- |
+| `AFK_GATEWAY_BASE_URL` | Gateway base URL supplied at runtime. Must be `http`/`https` with no userinfo, query or fragment. Trailing `/` is normalized away. |
+| `AFK_GATEWAY_TOKEN` | Bearer credential supplied at runtime. Sent only in the `Authorization` header; never returned, logged or included in errors. |
+
+Tests and embedders can inject configuration or a client directly:
+`create_app(config=GatewayConfig(...), clock=..., transport=...)` or
+`create_app(client=...)`. `GatewayConfig.from_env()` reads the same variables.
+
+## Endpoints
+
+### `POST /v1/investigations`
+
+The body must be strict JSON containing only `afk_run_id` (the issue #1 request
+contract, validated with `validation_errors(payload, kind="request")`):
+
+```json
+{"afk_run_id": "run-2026-001"}
+```
+
+Success returns HTTP 200 with a contract 1.0 response document; the service
+validates it through `afk_investigator.validate.validate_document` before
+returning. `decision` and `failure_stage` are computed only by
+`afk_investigator.rules` over returned evidence.
+
+Rejections are contract-valid error documents, never stack traces:
+
+| HTTP | `error.code` | `error.kind` | Cause |
+| --- | --- | --- | --- |
+| 400 | `invalid_request` | `rejection` | Malformed JSON, empty body, invalid UTF-8, duplicate JSON object keys, or non-standard constants. |
+| 422 | `invalid_request` | `rejection` | Body fails the request schema (missing, extra, wrong-type, empty or whitespace-containing `afk_run_id`), or unexpected query parameters are supplied. |
+| 500 | `internal_error` | `error` | Unexpected internal failure. Message is always `"Internal server error."`; no internal detail is exposed. |
+
+Missing, malformed or extra/ambiguous input makes zero Gateway requests. A
+caller cannot supply a Gateway URL, path, header or credentials.
+
+### `GET /healthz`
+
+Returns HTTP 200 `{"status": "ok"}` without contacting the Gateway.
+
+## Read-only Gateway request
+
+Location and credentials come only from runtime configuration. The client
+issues exactly one request for a run:
+
+```http
+GET <normalized AFK_GATEWAY_BASE_URL>/api/v1/afk-runs/<encoded afk_run_id>
+Authorization: Bearer <AFK_GATEWAY_TOKEN>
+Accept: application/json
+```
+
+- Only `GET` is ever sent; there is no code path for writes, launches, cancels
+  or mutations.
+- `afk_run_id` is percent-encoded as a single path segment (including `/` and
+  dots) to avoid path traversal or dot-segment normalization.
+- Redirects are not followed and environment proxies are ignored, so the
+  bearer token cannot be forwarded to another location.
+- Source links are built from the configured base URL and encoded identifiers;
+  URLs or links from the Gateway response are never trusted.
+
+## Gateway wire shape
+
+The assumed wire contract for a successful 200 lookup is:
+
+```json
+{
+  "run": {
+    "afk_run_id": "run-2026-001",
+    "status": "succeeded",
+    "observed_at": "2026-12-18T03:36:58Z"
+  },
+  "executions": [
+    {
+      "execution_id": "exec-1",
+      "status": "failed",
+      "observed_at": "2026-12-18T03:36:59Z"
+    }
+  ],
+  "execution_bindings": [
+    {
+      "binding_id": "binding-1",
+      "execution_id": "exec-1",
+      "job_id": "job-101",
+      "session_id": null
+    }
+  ]
+}
+```
+
+- `run` is required, must be an object and must identify the requested
+  `afk_run_id`; a different run identity is a source failure.
+- `run.status`: `succeeded`, `failed`, `running`, `pending`, `cancelled`.
+- `executions` and `execution_bindings` default to empty lists when omitted.
+  Each execution needs a unique non-empty `execution_id`; `execution_id` is the
+  execution identity, distinct from the AFK run identity. `execution.status`
+  accepts the run values plus `timed_out`.
+- Optional `observed_at` values must be RFC 3339 date-times. When present and
+  valid, they are used as the evidence `observed_at`; when absent or invalid,
+  the injected clock's current UTC time is used (documented deterministic
+  fallback).
+- A binding entry needs unique non-empty `binding_id` and non-empty
+  `execution_id`. `job_id` and `session_id` are optional non-empty strings or
+  null. A binding entry references the job/session association only; it is
+  never merged into the run or execution identity.
+- Optional `afk_run_id` fields inside execution/binding entries, if present,
+  must match the requested run.
+
+Recorded fixtures live in `tests/fixtures/gateway/` (success, failure with
+recovery execution, run not found, empty evidence/missing status, and
+credential rejection). The tests serve them through a real local HTTP stub on
+`127.0.0.1` and use no live credentials.
+
+## Response mapping
+
+Source links are based on the configured base URL:
+
+- Run: `<base>/api/v1/afk-runs/<encoded afk_run_id>`
+- Execution: `<run-link>#execution-<encoded execution_id>`
+- Binding: `<run-link>#binding-<encoded binding_id>`
+
+Mapped evidence and bindings:
+
+| Gateway data | Contract output |
+| --- | --- |
+| `run.status` | `ev-gw-run`: `source: gateway`, `fact_kind: run_status`, `identity.execution_id: null`, run source link. |
+| Each `executions[].status` | `ev-gw-execution-<execution_id>`: `source: gateway`, `fact_kind: execution_status`, execution identity and source link. |
+| Binding with `job_id` and/or `session_id` referencing a listed execution | `execution_bindings[]` with `status: established`, Gateway source link, and the execution evidence id. |
+| Binding without `job_id`/`session_id` | `status: missing`, null ids/source link, empty `evidence_ids`, plus an `execution_binding` `missing` uncertainty. |
+| Binding referencing an execution not listed | `status: unknown`, null ids/source link, empty `evidence_ids`, plus an `execution_binding` `unknown` uncertainty. |
+| Missing or blank status | Evidence `fact_state: not_established`, `fact_value: null`, plus `missing` uncertainty. No value is guessed. |
+| Unrecognized status value | Evidence `fact_state: unknown`, `fact_value: null`, plus `unknown` uncertainty. No value is guessed. |
+
+Only the `gateway` source is queried in this slice, so `source_states` contains
+one Gateway state and evidence/bindings never claim AWX data.
+
+### HTTP and source-state handling
+
+Every Gateway non-success remains a contract-valid investigation response with
+a structured `source_states[]` entry (deterministic rules then select the
+decision, typically `insufficient_evidence` / `collect_missing_evidence`):
+
+| Gateway result | Gateway source state | Notes |
+| --- | --- | --- |
+| 200 mapped | `answered_with_match` | Evidence/bindings/uncertainties as above. |
+| 404 | `answered_no_match` | No evidence; `source.no_match` rule. |
+| 401 | `failed` | Detail says credentials were rejected (HTTP 401); no secret echoed. |
+| 403 | `failed` | Detail says Gateway refused the request (HTTP 403). |
+| Other non-200 (including 5xx/3xx) | `failed` | Detail reports only the HTTP status code; response body ignored. |
+| Network error before response | `unavailable` | Generic detail; no exception text. |
+| Timeout | `timed_out` | Generic detail. |
+| Missing/invalid config | `failed` | No request is made; detail says base URL or credentials are missing/invalid. |
+| 200 with invalid JSON, malformed shape, duplicate ids or wrong run identity | `failed` | Generic detail; raw response/exception text is never exposed. |
+
+## Secret handling guarantees
+
+- The token is read only from runtime configuration and used only in the
+  `Authorization` header.
+- It is never placed in response bodies, contract errors, source links,
+  uncertainty details, logs or exception text. Logs contain fixed event
+  messages; response bodies and raw upstream bodies are never copied into
+  errors.
+- Base URLs containing userinfo/query/fragment are rejected to keep
+  credentials out of constructed source links.
+- The service has no write path and no caller-controlled URL configuration.
+
+## Tests
+
+```bash
+python3 -m pytest -q
+```
+
+`tests/test_api.py` covers the HTTP endpoint via FastAPI `TestClient` against a
+local stub HTTP server: successful run, deterministic repeatability, run not
+found, empty evidence, credential rejection, Gateway 5xx failure, invalid
+inputs/no Gateway call, runtime env configuration, missing configuration, and
+secret redaction in responses/logs. `tests/test_gateway.py` covers base URL
+normalization, configuration guards, transport failures, malformed responses,
+GET-only/auth-header behavior, path encoding, and identity-preserving mapping.
+Issue #1 tests remain unchanged and green.

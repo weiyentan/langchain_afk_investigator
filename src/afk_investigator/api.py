@@ -1,0 +1,180 @@
+"""FastAPI service exposing one read-only AFK run investigation endpoint."""
+from __future__ import annotations
+
+import json
+import logging
+import os
+from typing import Any, Callable, Dict, Optional
+
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+
+from .gateway import GatewayClient, GatewayConfig
+from .service import (
+    DEFAULT_REJECTION_MESSAGE,
+    InvalidInvestigationRequest,
+    InvestigationService,
+    build_error_document,
+)
+from .validate import ContractValidationError
+
+logger = logging.getLogger(__name__)
+
+
+class _BodyError(ValueError):
+    def __init__(self, message: str, issue: str) -> None:
+        super().__init__(message)
+        self.message = message
+        self.issue = issue
+
+
+class _DuplicateKeyError(ValueError):
+    pass
+
+
+def _reject_constant(value: str) -> Any:
+    raise ValueError("Invalid JSON constant: {}".format(value))
+
+
+def _no_duplicate_keys(pairs: Any) -> Dict[str, Any]:
+    result: Dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise _DuplicateKeyError(key)
+        result[key] = value
+    return result
+
+
+def _parse_json_body(raw_body: bytes) -> Any:
+    try:
+        text = raw_body.decode("utf-8")
+    except UnicodeDecodeError:
+        raise _BodyError("Request body must be valid UTF-8 JSON.", "invalid_json")
+    try:
+        return json.loads(
+            text,
+            parse_constant=_reject_constant,
+            object_pairs_hook=_no_duplicate_keys,
+        )
+    except _DuplicateKeyError:
+        raise _BodyError(
+            "Request body must be valid JSON without duplicate object keys.",
+            "duplicate_key",
+        )
+    except ValueError:
+        raise _BodyError("Request body must be valid JSON.", "invalid_json")
+
+
+def _internal_error_response() -> JSONResponse:
+    return JSONResponse(
+        status_code=500,
+        content=build_error_document(
+            "internal_error", "error", "Internal server error."
+        ),
+    )
+
+
+def create_app(
+    config: Optional[GatewayConfig] = None,
+    *,
+    client: Optional[Any] = None,
+    clock: Optional[Callable[[], str]] = None,
+    transport: Optional[Any] = None,
+) -> FastAPI:
+    """Create the service application with runtime Gateway configuration."""
+    if client is None:
+        resolved_config = config if config is not None else GatewayConfig.from_env()
+        gateway_client = GatewayClient(resolved_config, transport=transport, now=clock)
+    else:
+        gateway_client = client
+
+    service = InvestigationService(gateway_client)
+    app = FastAPI(
+        title="AFK Investigator",
+        version="0.1.0",
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+    )
+    app.state.investigation_service = service
+
+    @app.exception_handler(Exception)
+    async def unhandled_error_handler(request: Request, exc: Exception) -> JSONResponse:
+        logger.warning("Unhandled request error")
+        return _internal_error_response()
+
+    @app.get("/healthz")
+    async def healthz() -> Dict[str, str]:
+        return {"status": "ok"}
+
+    @app.post("/v1/investigations")
+    async def create_investigation(request: Request) -> JSONResponse:
+        if request.query_params:
+            details = [
+                {
+                    "field": key if key else "query",
+                    "issue": "unexpected_query_parameter",
+                }
+                for key in sorted(set(request.query_params.keys()))
+            ]
+            return JSONResponse(
+                status_code=422,
+                content=build_error_document(
+                    "invalid_request",
+                    "rejection",
+                    DEFAULT_REJECTION_MESSAGE,
+                    details=details,
+                ),
+            )
+        try:
+            raw_body = await request.body()
+        except Exception:
+            return JSONResponse(
+                status_code=400,
+                content=build_error_document(
+                    "invalid_request",
+                    "rejection",
+                    "Request body must be valid JSON.",
+                    details=[{"field": "body", "issue": "invalid_json"}],
+                ),
+            )
+        try:
+            payload = _parse_json_body(raw_body)
+        except _BodyError as exc:
+            return JSONResponse(
+                status_code=400,
+                content=build_error_document(
+                    "invalid_request",
+                    "rejection",
+                    exc.message,
+                    details=[{"field": "body", "issue": exc.issue}],
+                ),
+            )
+        try:
+            response = service.investigate(payload)
+        except InvalidInvestigationRequest as exc:
+            return JSONResponse(status_code=exc.status_code, content=exc.error_document)
+        except ContractValidationError:
+            logger.warning("Investigation response failed contract validation")
+            return _internal_error_response()
+        except Exception:
+            logger.warning("Investigation request failed unexpectedly")
+            return _internal_error_response()
+        return JSONResponse(status_code=200, content=response)
+
+    return app
+
+
+def main() -> None:
+    import uvicorn
+
+    host = os.environ.get("AFK_INVESTIGATOR_HOST", "127.0.0.1")
+    try:
+        port = int(os.environ.get("AFK_INVESTIGATOR_PORT", "8000"))
+    except ValueError:
+        port = 8000
+    uvicorn.run(create_app(), host=host, port=port)
+
+
+if __name__ == "__main__":
+    main()
