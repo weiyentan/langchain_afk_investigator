@@ -5,6 +5,7 @@ import logging
 from typing import Any, Dict, List, Optional
 
 from . import rules
+from .awx import AwxClient, AwxFetchResult
 from .gateway import GatewayClient, GatewayFetchResult
 from .validate import ContractValidationError, validate_document, validation_errors
 
@@ -88,10 +89,15 @@ def validate_request_payload(payload: Any) -> str:
 
 
 class InvestigationService:
-    """Validate input, read Gateway evidence, then apply deterministic rules."""
+    """Validate input, read Gateway/AWX evidence, then apply deterministic rules."""
 
-    def __init__(self, gateway_client: GatewayClient) -> None:
+    def __init__(
+        self,
+        gateway_client: GatewayClient,
+        awx_client: Optional[AwxClient] = None,
+    ) -> None:
         self._gateway_client = gateway_client
+        self._awx_client = awx_client
 
     def investigate(self, payload: Any) -> Dict[str, Any]:
         afk_run_id = validate_request_payload(payload)
@@ -99,10 +105,10 @@ class InvestigationService:
 
     def investigate_run(self, afk_run_id: str) -> Dict[str, Any]:
         try:
-            fetch_result = self._gateway_client.fetch_run(afk_run_id)
+            gateway_result = self._gateway_client.fetch_run(afk_run_id)
         except Exception:
             logger.warning("Gateway lookup failed unexpectedly")
-            fetch_result = GatewayFetchResult(
+            gateway_result = GatewayFetchResult(
                 source_state={
                     "source": "gateway",
                     "status": "failed",
@@ -110,10 +116,30 @@ class InvestigationService:
                 }
             )
 
-        evidence = [dict(item) for item in fetch_result.evidence]
-        bindings = [dict(item) for item in fetch_result.execution_bindings]
-        source_states = [dict(fetch_result.source_state)]
-        uncertainties = [dict(item) for item in fetch_result.uncertainties]
+        fetch_results = [gateway_result]
+        if self._awx_client is not None:
+            try:
+                awx_result = self._awx_client.fetch_run(afk_run_id)
+            except Exception:
+                logger.warning("AWX lookup failed unexpectedly")
+                awx_result = AwxFetchResult(
+                    source_state={
+                        "source": "awx",
+                        "status": "failed",
+                        "detail": "AWX lookup failed unexpectedly.",
+                    }
+                )
+            fetch_results.append(awx_result)
+
+        evidence: List[Dict[str, Any]] = []
+        bindings: List[Dict[str, Any]] = []
+        source_states: List[Dict[str, Any]] = []
+        uncertainties: List[Dict[str, Any]] = []
+        for result in fetch_results:
+            evidence.extend(dict(item) for item in result.evidence)
+            bindings.extend(dict(item) for item in result.execution_bindings)
+            source_states.append(dict(result.source_state))
+            uncertainties.extend(dict(item) for item in result.uncertainties)
 
         response: Dict[str, Any] = {
             "schema_version": rules.SCHEMA_VERSION,

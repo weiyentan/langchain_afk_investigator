@@ -4,7 +4,10 @@ This slice exposes the investigator as a running HTTP service for one AFK run.
 It authenticates a read-only Gateway lookup with runtime configuration, maps
 the Gateway response into source-linked evidence, applies the deterministic
 rules from contract 1.0, and returns a contract-valid investigation result.
-No AWX lookup, LangChain/model call, or container/CI workflow is included.
+Issue #3 additionally gathers optional read-only AWX job/execution evidence and
+proven execution bindings (`docs/awx-integration.md`) before the same rules
+produce the combined decision. LangChain/model calls and container/CI workflows
+are not included.
 
 ## Running the service
 
@@ -151,8 +154,12 @@ Mapped evidence and bindings:
 | Missing or blank status | Evidence `fact_state: not_established`, `fact_value: null`, plus `missing` uncertainty. No value is guessed. |
 | Unrecognized status value | Evidence `fact_state: unknown`, `fact_value: null`, plus `unknown` uncertainty. No value is guessed. |
 
-Only the `gateway` source is queried in this slice, so `source_states` contains
-one Gateway state and evidence/bindings never claim AWX data.
+When AWX runtime configuration is absent (for example gateway-only tests),
+only the `gateway` source is queried, so `source_states` contains one Gateway
+state and evidence/bindings never claim AWX data. When AWX is configured, the
+service also queries AWX and merges its source state, evidence, bindings and
+uncertainties before applying the deterministic rules; see
+`docs/awx-integration.md`.
 
 ### HTTP and source-state handling
 
@@ -197,4 +204,5 @@ inputs/no Gateway call, runtime env configuration, missing configuration, and
 secret redaction in responses/logs. `tests/test_gateway.py` covers base URL
 normalization, configuration guards, transport failures, malformed responses,
 GET-only/auth-header behavior, path encoding, and identity-preserving mapping.
-Issue #1 tests remain unchanged and green.
+Combined Gateway + AWX behavior is covered in `docs/awx-integration.md` and
+`tests/test_awx_service.py`. Issue #1 tests remain unchanged and green.

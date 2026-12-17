@@ -1,0 +1,14 @@
+{
+  "count": 1,
+  "results": [
+    {
+      "id": "job-101",
+      "status": "successful",
+      "afk_run_id": "run-2026-001",
+      "execution_id": "exec-1",
+      "session_id": null,
+      "started": "2026-12-18T03:36:40Z",
+      "finished": "2026-12-18T03:36:59Z"
+    }
+  ]
+}

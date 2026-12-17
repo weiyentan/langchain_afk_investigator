@@ -9,6 +9,7 @@ from typing import Any, Callable, Dict, Optional
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
+from .awx import AwxClient, AwxConfig
 from .gateway import GatewayClient, GatewayConfig
 from .service import (
     DEFAULT_REJECTION_MESSAGE,
@@ -78,17 +79,32 @@ def create_app(
     config: Optional[GatewayConfig] = None,
     *,
     client: Optional[Any] = None,
+    awx_config: Optional[AwxConfig] = None,
+    awx_client: Optional[Any] = None,
     clock: Optional[Callable[[], str]] = None,
     transport: Optional[Any] = None,
+    awx_transport: Optional[Any] = None,
 ) -> FastAPI:
-    """Create the service application with runtime Gateway configuration."""
+    """Create the service application with runtime Gateway and AWX configuration."""
     if client is None:
         resolved_config = config if config is not None else GatewayConfig.from_env()
         gateway_client = GatewayClient(resolved_config, transport=transport, now=clock)
     else:
         gateway_client = client
 
-    service = InvestigationService(gateway_client)
+    if awx_client is not None:
+        resolved_awx_client = awx_client
+    else:
+        resolved_awx_config = (
+            awx_config if awx_config is not None else AwxConfig.from_env()
+        )
+        resolved_awx_client = (
+            AwxClient(resolved_awx_config, transport=awx_transport, now=clock)
+            if resolved_awx_config.is_configured
+            else None
+        )
+
+    service = InvestigationService(gateway_client, awx_client=resolved_awx_client)
     app = FastAPI(
         title="AFK Investigator",
         version="0.1.0",
