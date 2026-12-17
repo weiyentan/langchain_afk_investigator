@@ -11,6 +11,7 @@ WORKFLOWS = ROOT / ".github" / "workflows"
 PR_WORKFLOW = WORKFLOWS / "pr-container.yml"
 REUSABLE_WORKFLOW = WORKFLOWS / "container-build-test.yml"
 MAIN_WORKFLOW = WORKFLOWS / "main-container.yml"
+RELEASE_WORKFLOW = WORKFLOWS / "release-container.yml"
 
 
 def _load(path: Path) -> Dict[str, Any]:
@@ -423,3 +424,17 @@ def test_main_container_workflow_serializes_retries_per_commit_without_cancellin
     assert "github.repository" in group or "github.ref" in group
     assert concurrency.get("cancel-in-progress") is False
     assert "cancel-in-progress" in concurrency
+
+
+def test_external_actions_are_pinned_to_full_commit_shas():
+    sha_pin = re.compile(r"^[^@]+@[0-9a-f]{40}$")
+    for path in (REUSABLE_WORKFLOW, RELEASE_WORKFLOW):
+        data = _load(path)
+        external_uses = [
+            str(step["uses"])
+            for step in _job_steps(data)
+            if str(step.get("uses", "")).startswith(("actions/", "docker/"))
+        ]
+        assert external_uses, path.name
+        for uses in external_uses:
+            assert sha_pin.match(uses), (path.name, uses)

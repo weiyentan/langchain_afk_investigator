@@ -37,7 +37,7 @@ Requires Python >= 3.9 (`pyproject.toml`); the container and CI use Python 3.11.
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip
-python -m pip install -e . pytest
+python -m pip install -e . "pytest==8.4.2"
 ```
 
 ### Run the API
@@ -299,9 +299,9 @@ Explanation guardrails:
 
 ### Container image
 
-The root `Dockerfile` is a multi-stage build on `python:3.11-slim`:
+The root `Dockerfile` is a multi-stage build on `python:3.11-slim` pinned by digest (`python:3.11-slim@sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34`):
 
-- **Builder stage:** copies only `pyproject.toml` and `src/`, creates `/opt/venv` and installs the project with its dependencies (including LangChain).
+- **Builder stage:** copies only `pyproject.toml` and `src/`, creates `/opt/venv` and installs the project with its exact-pinned dependencies (including LangChain) using the base image's bundled `pip`.
 - **Runtime stage:** copies only `/opt/venv`, creates and runs as non-root user `10001:10001` (`investigator`), sets `WORKDIR /app`, exposes port `8000`, and starts `uvicorn afk_investigator.api:app --host 0.0.0.0 --port 8000`.
 - The image contains no credentials, API keys, model secrets or repository metadata. `.dockerignore` excludes `.git`, `.status`, `.worktrees`, `.opencode`, `.env`, `.env.*`, keys/certificates, SSH/AWS/Netrc material, caches, tests, fixtures, docs, workflows, scripts and Markdown files from the build context.
 - Starting the image without runtime credentials is supported; `GET /healthz` returns HTTP 200 `{"status":"ok"}`.
@@ -311,12 +311,12 @@ The root `Dockerfile` is a multi-stage build on `python:3.11-slim`:
 `.github/workflows/container-build-test.yml` is triggered only by `workflow_call` and is the single definition used by PR, main and release runs. Inputs are `ref`, `revision`, `publish` (default `false`) and `tags`; outputs are `digest` and `image_tags`. In order, one job:
 
 1. Checks out `inputs.ref` with `persist-credentials: false`.
-2. Sets up Python 3.11, installs the project and `pytest`, and runs `python -m pytest -q`.
+2. Sets up Python 3.11, installs the project and pinned `pytest==8.4.2`, and runs `python -m pytest -q`.
 3. Builds `afk-investigator:ci` locally exactly once from `Dockerfile` with OCI labels `org.opencontainers.image.revision=<inputs.revision>` and `org.opencontainers.image.source=<github.server_url>/<github.repository>`.
 4. Runs `bash scripts/container-smoke.sh afk-investigator:ci`.
 5. Only after tests, build and smoke pass in the same job, and only when `inputs.publish` is true, logs in to GHCR, runs the immutability guard and publishes from that same smoke-tested image.
 
-The reusable workflow declares no `permissions` and references no `secrets.*`; it inherits the caller's `GITHUB_TOKEN` permissions. Registry login uses `docker/login-action@v3` with `ghcr.io`, `github.actor` and the built-in short-lived `github.token` (no long-lived PAT or repository secret). No credentials are passed as build arguments or baked into the image.
+The reusable workflow declares no `permissions` and references no `secrets.*`; it inherits the caller's `GITHUB_TOKEN` permissions. All GitHub Actions in the reusable and release workflows are pinned to full 40-character commit SHAs, the Python base image is pinned by digest, and Python runtime dependencies and test tooling are exact-pinned (`pyproject.toml` uses `==` pins; CI installs `pytest==8.4.2`). Registry login uses `docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9` (v3, pinned by full commit SHA) with `ghcr.io`, `github.actor` and the built-in short-lived `github.token` (no long-lived PAT or repository secret). No credentials are passed as build arguments or baked into the image.
 
 **Single-build, smoke-tested artifact guarantee:** the publish step never rebuilds. It tags the local `afk-investigator:ci` image for each requested tag, verifies with `docker image inspect` that the image ID is unchanged and the revision label matches `inputs.revision`, pushes each tag, verifies every push reports the same `sha256` digest (failing closed on missing or disagreeing digests), verifies the image was unchanged during publication, and writes `digest=<sha256:...>` to `$GITHUB_OUTPUT`.
 

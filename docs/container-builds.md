@@ -13,11 +13,13 @@ create or move `latest`.
 
 ## Container image
 
-The root `Dockerfile` is a multi-stage build on `python:3.11-slim`:
+The root `Dockerfile` is a multi-stage build on `python:3.11-slim` pinned by
+digest (`python:3.11-slim@sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34`):
 
 - The builder stage copies only `pyproject.toml` and `src/`, creates a virtual
-  environment and installs the project and its dependencies (including
-  LangChain) from `pyproject.toml`.
+  environment and installs the project and its exact-pinned dependencies
+  (including LangChain) from `pyproject.toml` using the pinned base image's
+  bundled `pip` without upgrading it.
 - The runtime stage copies only that virtual environment, runs as the
   non-root user `10001:10001`, exposes port `8000` and starts
   `uvicorn afk_investigator.api:app --host 0.0.0.0 --port 8000`. Pulling and
@@ -43,6 +45,25 @@ build context. It excludes `.git`, `.status`, `.worktrees`, `.opencode`,
 material, Python caches, `.pytest_cache`, `.venv`, build outputs, tests,
 fixtures, docs, workflows, scripts and Markdown files.
 
+## Reproducibility pinning
+
+- All GitHub Actions used by the reusable and release workflows are pinned to
+  full 40-character commit SHAs with version comments:
+  `actions/checkout@11d5960a326750d5838078e36cf38b85af677262` (v4),
+  `actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065` (v5),
+  `docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9` (v3) and
+  `docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f`
+  (v3). No mutable action tags are used.
+- Both `FROM` stages in the `Dockerfile` pin `python:3.11-slim` by the
+  multi-arch digest
+  `sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34`.
+- Direct runtime dependencies and test tooling are exact-pinned to the tested
+  environment: `pyproject.toml` uses `==` pins for `jsonschema==4.25.1`,
+  `fastapi==0.115.2`, `httpx==0.28.1`, `uvicorn==0.39.0`,
+  `langchain-core==0.3.86` and `langchain-openai==0.3.35`, plus the
+  build-system pin `setuptools==82.0.1`. CI installs the project with
+  `pytest==8.4.2` and does not float `pip` upgrades.
+
 ## Shared reusable workflow
 
 `.github/workflows/container-build-test.yml` is triggered only by
@@ -56,7 +77,7 @@ request, main-commit and release runs:
   uses the published `digest` to promote `latest`.
 - Steps always run in this order: check out `inputs.ref` with
   `persist-credentials: false`; set up Python 3.11; install the project and
-  `pytest`; run `python -m pytest -q`; build the local neutral image
+  pinned `pytest==8.4.2`; run `python -m pytest -q`; build the local neutral image
   `afk-investigator:ci` exactly once with `docker build --file Dockerfile`
   and OCI labels `org.opencontainers.image.revision=<inputs.revision>` and
   `org.opencontainers.image.source=<github.server_url>/<github.repository>`;
@@ -69,7 +90,9 @@ request, main-commit and release runs:
   the PR caller grants only `contents: read`, the main and release build
   callers grant `contents: read` and `packages: write`, and the release
   promotion job grants only `packages: write`.
-- Registry login uses `docker/login-action@v3` with registry `ghcr.io`,
+- Registry login uses
+  `docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9` (v3, pinned
+  by full commit SHA) with registry `ghcr.io`,
   username `${{ github.actor }}` and password `${{ github.token }}`. That is
   GitHub's built-in short-lived token, bounded by the caller's permissions; no
   long-lived personal access token or repository secret is used.

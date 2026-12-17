@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parent.parent
 DOCKERFILE = ROOT / "Dockerfile"
 DOCKERIGNORE = ROOT / ".dockerignore"
 SMOKE_SCRIPT = ROOT / "scripts" / "container-smoke.sh"
+PYPROJECT = ROOT / "pyproject.toml"
 
 
 def _dockerfile_instructions() -> list[str]:
@@ -88,6 +89,39 @@ def test_dockerfile_builds_minimal_non_root_investigator_service():
         "docker/config.json",
     ):
         assert forbidden not in lowered
+
+
+def test_dockerfile_pins_python_base_images_by_digest():
+    from_lines = [
+        line
+        for line in _dockerfile_instructions()
+        if line.upper().startswith("FROM ") and "python:3.11-slim" in line
+    ]
+    assert len(from_lines) == 2
+    for line in from_lines:
+        assert re.search(
+            r"\bpython:3\.11-slim@sha256:[0-9a-f]{64}(?:\s|$)", line
+        ), line
+
+
+def test_pyproject_runtime_dependencies_are_exact_pinned():
+    text = PYPROJECT.read_text(encoding="utf-8")
+    project_section = re.search(
+        r"(?ms)^\[project\]\s*$(.*?)(?=^\[|\Z)", text
+    )
+    assert project_section is not None
+    dependencies_block = re.search(
+        r"(?ms)^dependencies\s*=\s*\[(.*?)\]", project_section.group(1)
+    )
+    assert dependencies_block is not None
+    dependencies = re.findall(r'"([^"]+)"', dependencies_block.group(1))
+    assert dependencies
+    for dependency in dependencies:
+        assert re.match(
+            r"^[A-Za-z0-9_.-]+==[0-9A-Za-z.+_-]+$", dependency
+        ), dependency
+        for range_operator in (">=", "<=", "~=", "<", ">", "!="):
+            assert range_operator not in dependency, dependency
 
 
 def test_dockerignore_excludes_credentials_worktrees_tests_and_caches():
