@@ -114,7 +114,8 @@ def test_combined_clean_investigation_includes_gateway_and_awx_evidence():
         assert response.status_code == 200
         body = response.json()
         assert validate_document(body) == "response"
-        assert "explanation" not in body
+        assert body["explanation"]["status"] == "unknown"
+        assert body["explanation"]["failure"]["code"] == "not_configured"
         assert body["decision"] == {
             "category": "no_failure_detected",
             "recommended_action": "no_action",
@@ -278,7 +279,8 @@ def test_no_awx_match_keeps_gateway_evidence_and_is_not_clean_success():
             ]
             assert len(gateway_evidence) == 2
             assert [item for item in body["evidence"] if item["source"] == "awx"] == []
-            assert "explanation" not in body
+            assert body["explanation"]["status"] == "unknown"
+            assert body["explanation"]["failure"]["code"] == "not_configured"
 
 
 def test_no_awx_match_does_not_hide_known_failure_recovery():

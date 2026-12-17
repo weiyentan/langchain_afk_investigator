@@ -46,7 +46,7 @@ Required top-level fields:
 | `decision` | Deterministic advisory classification: `category`, `recommended_action`, `advisory_only: true`, `authorizes_action: false`, `rule_id`, sorted `basis_evidence_ids`. |
 | `source_states` | One state per queried source (`gateway`, `awx`). |
 | `uncertainties` | Explicit facts that are not established, missing, conflicting or ambiguous. |
-| `explanation` | Optional slot; may be absent, `null`, or an explanation object with required `text` and optional `provider`, `model`, `status` (`ok`/`failed`/`unknown`) and structured `failure` (`code`, `detail`). Never read by the rules; see `docs/explanations.md`. |
+| `explanation` | Optional slot in the schema; may be absent, `null`, or an explanation object with required `text` and optional `provider`, `model`, `status` (`ok`/`failed`/`unknown`) and structured `failure` (`code`, `detail`). API responses always include a structured explanation state (for example `unknown`/`not_configured` when no provider is configured). Never read by the rules; see `docs/explanations.md`. |
 
 ### Evidence
 
@@ -171,9 +171,10 @@ always yields the same decision and failure stage.
 
 Per `docs/adr/0001-deterministic-investigation-decisions.md`, deterministic
 rules — not LangChain or model output — select `decision.category`,
-`decision.recommended_action` and `failure_stage`. The optional `explanation`
-slot may be absent, null, or a success/failure/unknown explanation object and
-is ignored by rule evaluation and semantic decision validation. An explanation
+`decision.recommended_action` and `failure_stage`. The `explanation` slot is
+optional in the schema (may be absent, null, or a success/failure/unknown
+explanation object; service responses always include a structured state) and is
+ignored by rule evaluation and semantic decision validation. An explanation
 can neither change deterministic fields nor authorize an AFK/AWX state change;
 the schema pins `advisory_only: true` and `authorizes_action: false`, and
 validation recomputes the deterministic fields from evidence regardless of any

@@ -7,7 +7,7 @@ import inspect
 import logging
 import threading
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional
 
 from . import rules
 from .awx import AwxClient, AwxFetchResult
@@ -64,6 +64,23 @@ def _request_detail_field(key: Any) -> str:
     if len(key) > MAX_REQUEST_DETAIL_FIELD_CHARS:
         return key[: MAX_REQUEST_DETAIL_FIELD_CHARS - 3] + "..."
     return key
+
+
+def build_unexpected_query_details(keys: Iterable[Any]) -> List[Dict[str, str]]:
+    """Bound unexpected query-parameter rejection details like body details."""
+    unique_keys = sorted(set(keys), key=str)
+    details: List[Dict[str, str]] = []
+    for key in unique_keys:
+        if len(details) >= MAX_REQUEST_DETAILS - 1:
+            details.append({"field": "query", "issue": "too_many_fields"})
+            break
+        details.append(
+            {
+                "field": _request_detail_field(key) if key else "query",
+                "issue": "unexpected_query_parameter",
+            }
+        )
+    return details[:MAX_REQUEST_DETAILS]
 
 
 def _request_details(payload: Any) -> List[Dict[str, str]]:
@@ -417,20 +434,23 @@ class InvestigationService:
         self, response: Dict[str, Any], budget: RequestBudget
     ) -> None:
         generator = self._explanation_generator
-        if generator is None:
-            return
         deterministic_snapshot = {
             key: copy.deepcopy(value)
             for key, value in response.items()
             if key != "explanation"
         }
-        try:
-            proposal = await generator.generate(copy.deepcopy(response), budget=budget)
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.warning("Explanation generation failed unexpectedly")
-            proposal = fallback_explanation("failed", "unexpected_error")
+        if generator is None:
+            proposal = fallback_explanation("unknown", "not_configured")
+        else:
+            try:
+                proposal = await generator.generate(
+                    copy.deepcopy(response), budget=budget
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.warning("Explanation generation failed unexpectedly")
+                proposal = fallback_explanation("failed", "unexpected_error")
         if not isinstance(proposal, dict):
             proposal = fallback_explanation("failed", "unexpected_error")
         # Defensive invariant: an explanation can never mutate deterministic fields.

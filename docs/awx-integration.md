@@ -4,9 +4,10 @@ Issue #3 extends the one-run investigation with read-only AWX job and execution
 evidence. The service still gathers the Gateway evidence documented in
 `docs/gateway-integration.md`, merges optional AWX evidence with it, and lets
 only the deterministic rule table in `src/afk_investigator/rules.py` select
-`decision` and `failure_stage`. `explanation` remains absent unless optional
-explanation runtime configuration is supplied (`docs/explanations.md`); an
-explanation can never change AWX-facing decisions or authorize AWX action.
+`decision` and `failure_stage`. When no explanation runtime configuration is
+supplied, responses include a structured `unknown`/`not_configured` explanation
+state (`docs/explanations.md`); an explanation can never change AWX-facing
+decisions or authorize AWX action.
 
 The AWX lookup is strictly read-only: it issues one HTTP `GET` to a job-list
 endpoint, never follows redirects, ignores environment proxies, and has no code

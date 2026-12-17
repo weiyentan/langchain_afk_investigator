@@ -8,12 +8,14 @@ explains only: it cannot choose or change `decision.category`,
 uncertainties, cannot authorize action and has no tools or write access.
 
 The deterministic response is computed and validated first. The explanation is
-attached afterwards to the contract's optional `explanation` slot. If the model
-is unconfigured, invalid, unavailable, rejects credentials, is rate limited,
-errors, returns empty/malformed output, emits a mismatching category/action,
-attempts tool calls, claims an action was taken or has no remaining shared
-request budget, the investigation still returns contract-valid evidence and
-deterministic decisions with a structured explanation failure or unknown state.
+attached afterwards to the contract's optional `explanation` slot; API responses
+always include a structured explanation state (either generated text or a
+failure/unknown fallback). If the model is unconfigured, invalid, unavailable,
+rejects credentials, is rate limited, errors, returns empty/malformed output,
+emits a mismatching category/action, attempts tool calls, claims an action was
+taken or has no remaining shared request budget, the investigation still returns
+contract-valid evidence and deterministic decisions with a structured
+explanation failure or unknown state.
 
 ## Runtime configuration
 
@@ -41,11 +43,12 @@ or inject a generator with `create_app(explanation_generator=...)`.
 excluded from the config's `repr`.
 
 When none of the explanation environment variables are present and no
-explanation config/generator is supplied, the explanation step is disabled and
-the optional `explanation` slot is omitted (preserving earlier slices).
-Supplying any explanation variable enables the step: an explicit `none`, a
-missing provider or missing model/base URL/API key produces a structured
-`unknown`/`failed` explanation state rather than failing the investigation.
+explanation config/generator is supplied, no model or provider call is made and
+the response includes a structured `unknown`/`not_configured` explanation state
+with the deterministic fields and evidence intact. Supplying any explanation
+variable enables provider resolution: an explicit `none`, a missing provider or
+missing model/base URL/API key produces a structured `unknown`/`failed`
+explanation state rather than failing the investigation.
 
 ## Explanation response shape
 
@@ -97,7 +100,9 @@ Failure codes: `not_configured`, `invalid_configuration`,
    `failure_stage` are computed from the rules and the response is validated.
 2. If an explanation generator is configured, it receives a deep copy of that
    deterministic response plus the same `RequestBudget` created when the
-   request was accepted. It never receives a fresh deadline.
+   request was accepted. It never receives a fresh deadline. When no provider
+   or model configuration or generator is supplied, no model call is made and
+   the explanation is a structured `unknown`/`not_configured` fallback.
 3. If `budget.remaining_seconds() <= 0`, the model is not called and the
    explanation is `{"status": "unknown", "failure": {"code": "deadline_exceeded", ...}}`.
 4. Otherwise `ChatOpenAI` (LangChain) is built with the configured

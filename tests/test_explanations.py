@@ -312,7 +312,9 @@ def test_provider_contract_all_three_providers_success_with_local_stub(monkeypat
         with StubServer(gateway_responder()) as gw:
             with StubServer(awx_responder()) as awx:
                 baseline = post_investigation(make_app(gw, awx))[0].json()
-                assert "explanation" not in baseline
+                assert validate_document(baseline) == "response"
+                assert baseline["explanation"]["status"] == "unknown"
+                assert baseline["explanation"]["failure"]["code"] == "not_configured"
 
                 def model_respond(record: Dict[str, Any]) -> Tuple[Any, ...]:
                     body = json.loads(record["body"].decode("utf-8"))
@@ -448,11 +450,23 @@ def test_missing_invalid_and_none_config_returns_structured_explanation_state(
     clear_explanation_env(monkeypatch)
     with StubServer(gateway_responder()) as gw:
         with StubServer(awx_responder()) as awx:
-            baseline = post_investigation(make_app(gw, awx))[0].json()
+            response, _ = post_investigation(make_app(gw, awx))
+            assert response.status_code == 200
+            baseline = response.json()
+            assert validate_document(baseline) == "response"
 
-            # No explanation configuration at all preserves the legacy omitted slot.
-            legacy = post_investigation(make_app(gw, awx))[0].json()
-            assert "explanation" not in legacy
+            # No explanation configuration at all returns a structured
+            # unknown/not_configured state with deterministic fields intact.
+            assert baseline["decision"]["category"] == "failure_detected"
+            assert baseline["decision"]["recommended_action"] == "inspect_failure"
+            assert baseline["evidence"]
+            default_explanation = baseline["explanation"]
+            assert default_explanation["status"] == "unknown"
+            assert default_explanation["failure"]["code"] == "not_configured"
+            assert default_explanation["failure"]["detail"]
+            assert default_explanation["text"]
+            assert "provider" not in default_explanation
+            assert "model" not in default_explanation
 
             cases = [
                 (
