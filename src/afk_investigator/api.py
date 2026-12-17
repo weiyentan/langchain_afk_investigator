@@ -26,6 +26,7 @@ from .service import (
     InvalidInvestigationRequest,
     InvestigationService,
     build_error_document,
+    build_unexpected_query_details,
 )
 from .validate import ContractValidationError
 
@@ -190,13 +191,7 @@ def create_app(
     async def create_investigation(request: Request) -> JSONResponse:
         budget = service.create_budget()
         if request.query_params:
-            details = [
-                {
-                    "field": key if key else "query",
-                    "issue": "unexpected_query_parameter",
-                }
-                for key in sorted(set(request.query_params.keys()))
-            ]
+            details = build_unexpected_query_details(request.query_params.keys())
             return JSONResponse(
                 status_code=422,
                 content=build_error_document(

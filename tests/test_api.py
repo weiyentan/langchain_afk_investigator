@@ -182,6 +182,14 @@ def test_request_rejection_details_are_bounded():
             payload.update({"extra_{}".format(index): True for index in range(100)})
             payload["a" * 500] = True
             response = client.post("/v1/investigations", json=payload)
+
+            query_params = {"q_{}".format(index): "x" for index in range(100)}
+            query_params["b" * 500] = "x"
+            query_response = client.post(
+                "/v1/investigations",
+                params=query_params,
+                json={"afk_run_id": RUN_ID},
+            )
         assert response.status_code == 422
         body = response.json()
         assert validate_document(body) == "error"
@@ -190,6 +198,15 @@ def test_request_rejection_details_are_bounded():
         assert 0 < len(details) <= 20
         assert all(len(item["field"]) <= 64 for item in details)
         assert any(len(item["field"]) == 64 for item in details)
+
+        assert query_response.status_code == 422
+        query_body = query_response.json()
+        assert validate_document(query_body) == "error"
+        assert query_body["error"]["code"] == "invalid_request"
+        query_details = query_body["error"]["details"]
+        assert 0 < len(query_details) <= 20
+        assert all(len(item["field"]) <= 64 for item in query_details)
+        assert any(len(item["field"]) == 64 for item in query_details)
         assert stub.requests == []
 
 

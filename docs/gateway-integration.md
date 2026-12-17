@@ -6,11 +6,12 @@ the Gateway response into source-linked evidence, applies the deterministic
 rules from contract 1.0, and returns a contract-valid investigation result.
 Issue #3 additionally gathers optional read-only AWX job/execution evidence and
 proven execution bindings (`docs/awx-integration.md`) before the same rules
-produce the combined decision. Issue #5 optionally attaches a LangChain
-explanation after the deterministic response is validated
-(`docs/explanations.md`); explanations are disabled when no explanation runtime
-configuration is supplied. PR container builds and smoke checks are documented
-in `docs/container-builds.md`; image publishing remains out of scope.
+produce the combined decision. Issue #5 attaches a LangChain explanation after
+the deterministic response is validated (`docs/explanations.md`); when no
+explanation runtime configuration is supplied, the response includes a
+structured `unknown`/`not_configured` explanation state. PR container builds and
+smoke checks are documented in `docs/container-builds.md`; image publishing
+remains out of scope.
 
 ## Running the service
 
