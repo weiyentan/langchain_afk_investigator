@@ -6,8 +6,10 @@ AFK run. Issue #2 adds a FastAPI service and a read-only Gateway client over
 this contract (`docs/gateway-integration.md`); issue #3 adds read-only AWX job
 and execution evidence with proven execution bindings
 (`docs/awx-integration.md`); issue #5 adds optional LangChain-generated
-explanations with structured fallback states (`docs/explanations.md`).
-Container builds and state-changing actions remain out of scope.
+explanations with structured fallback states (`docs/explanations.md`);
+issue #6 adds PR-only container builds and smoke checks
+(`docs/container-builds.md`). Image publishing and state-changing actions
+remain out of scope.
 
 The contract is versioned with `"schema_version": "1.0"`. The authoritative
 JSON Schema (Draft 2020-12) is:
