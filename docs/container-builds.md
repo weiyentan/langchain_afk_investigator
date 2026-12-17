@@ -1,13 +1,15 @@
-# Container Builds, Smoke Checks and Main Commit Images
+# Container Builds, Smoke Checks, Main Commit Images and Releases
 
-Issues #6 and #7 share one container build and test definition in GitHub
+Issues #6, #7 and #8 share one container build and test definition in GitHub
 Actions. Pull requests build and smoke-check the container without publishing
 anything. Every push to `main` reuses the same definition to test the exact
 merged commit and publishes it as an immutable GHCR image tagged with the full
 commit SHA. Main-commit images are artifacts for one commit, never a release
-alias: no workflow in this slice creates or moves `latest` or any semantic
-version tag. Moving `latest` and semantic-version releases belong to the later
-release workflow (issue #8).
+alias. A stable semantic-version tag (`vMAJOR.MINOR.PATCH`) pushed on a commit
+reachable from `main` runs the same shared build, test and smoke path,
+publishes the versioned GHCR image, and only then moves `latest` to the exact
+same image digest. PR, main-commit and failed or rejected tag builds never
+create or move `latest`.
 
 ## Container image
 
@@ -44,14 +46,14 @@ fixtures, docs, workflows, scripts and Markdown files.
 ## Shared reusable workflow
 
 `.github/workflows/container-build-test.yml` is triggered only by
-`workflow_call`. It is the single build/test/smoke definition used by both pull
-request and main-commit runs:
+`workflow_call`. It is the single build/test/smoke definition used by pull
+request, main-commit and release runs:
 
 - Inputs: `ref` (default `github.sha`), `revision` (default `github.sha`),
   `publish` (boolean, default `false`) and `tags` (string, default empty).
 - Outputs: job output `digest` from the publish step and `image_tags` from the
-  immutability guard, exposed as workflow-call outputs for the later release
-  slice.
+  immutability guard, exposed as workflow-call outputs; the release workflow
+  uses the published `digest` to promote `latest`.
 - Steps always run in this order: check out `inputs.ref` with
   `persist-credentials: false`; set up Python 3.11; install the project and
   `pytest`; run `python -m pytest -q`; build the local neutral image
@@ -65,8 +67,9 @@ request and main-commit runs:
   runs.
 - The reusable workflow declares no `permissions` of its own and references no
   `secrets.*` values. It inherits the caller's `GITHUB_TOKEN` permissions, so
-  the PR caller grants only `contents: read` while the main caller grants
-  `contents: read` and `packages: write`.
+  the PR caller grants only `contents: read`, the main and release build
+  callers grant `contents: read` and `packages: write`, and the release
+  promotion job grants only `packages: write`.
 - Registry login uses `docker/login-action@v3` with registry `ghcr.io`,
   username `${{ github.actor }}` and password `${{ github.token }}`. That is
   GitHub's built-in short-lived token, bounded by the caller's permissions; no
@@ -124,6 +127,62 @@ the group is keyed to the repository and commit SHA
 immutable tags and do not block each other; repeated runs for the same commit
 serialize instead of cancelling each other.
 
+## Release workflow and latest promotion
+
+`.github/workflows/release-container.yml` is the only workflow that creates
+semantic-version tags or moves `latest`. It triggers on all tag pushes
+(`tags: ["**"]`) rather than only `v*` tags, so every tag push enters
+validation and malformed, pre-release or out-of-scope tags fail with a clear
+validation error before any build, publish or promotion job can run. Release
+runs serialize per tag with `cancel-in-progress: false`.
+
+### Tag validation and main ancestry
+
+The `validate` job runs first with `permissions: contents: read`:
+
+- It checks out the tagged commit with full history (`fetch-depth: 0`,
+  `persist-credentials: false`) and fetches `origin/main`.
+- It runs `scripts/validate_release_tag.py`, which accepts only stable
+  semantic-version tags in the documented format `vMAJOR.MINOR.PATCH`,
+  matching
+  `^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$`. Tags missing the
+  `v` prefix, with missing or extra segments, with leading zeros, with
+  pre-release suffixes such as `-rc.1` or `-beta`, and with build metadata
+  such as `+build` are rejected.
+- It resolves the tagged `GITHUB_SHA` as a commit and uses
+  `git merge-base --is-ancestor` to verify that the commit is reachable from
+  `origin/main`. A tag on an unmerged PR or topic-branch commit, or on a
+  commit not present in the repository, fails nonzero with an error naming the
+  tag, commit and main ref, so nothing is built or published.
+
+### Release build, test, smoke check and publish
+
+The `build-test-publish` job needs `validate`, so malformed or off-main tags
+never reach it. It grants `contents: read` and `packages: write` and calls the
+shared `.github/workflows/container-build-test.yml` with `publish: true`,
+`ref` and `revision` both set to `${{ github.sha }}`, and `tags` set to
+`ghcr.io/${{ github.repository }}:${{ github.ref_name }}`. The shared workflow
+runs the repository tests, local image build and container smoke check before
+the immutability guard and push, publishes only the stable versioned tag
+(never `latest`) and exposes the published image digest as its workflow output.
+A failed test, build, smoke check, guard check or publish fails the job and
+prevents promotion.
+
+### Latest promotion
+
+The `promote-latest` job needs `build-test-publish` and runs only after that
+job succeeds. It has only `permissions: packages: write`, logs in to `ghcr.io`
+with the built-in short-lived `${{ github.actor }}` / `${{ github.token }}`
+credentials (no personal access token or repository secret), and reads the
+published digest from `needs.build-test-publish.outputs.digest`. On an
+idempotent retry where the guard skipped republishing an already-published
+versioned tag, it resolves the digest of that versioned image. It verifies the
+versioned tag resolves to the expected digest, runs
+`docker buildx imagetools create -t ghcr.io/<owner>/<repo>:latest
+ghcr.io/<owner>/<repo>@<digest>`, and verifies that `latest` now resolves to
+the exact same digest as the versioned tag. A missing, invalid or mismatched
+digest fails the promotion rather than moving `latest` to another image.
+
 ## Immutability guard
 
 `scripts/container-publish-guard.sh` runs after tests and smoke checks pass and
@@ -148,13 +207,25 @@ batches and unexpected registry errors.
 
 ## Registry publishing summary
 
-- PR builds: no registry auth, no push, `contents: read` only, fork-safe.
+- PR builds: no registry auth, no push, `contents: read` only, fork-safe;
+  never create versioned tags or move `latest`.
 - Main-commit builds: GHCR login with `github.actor`/`github.token` (short-lived
   built-in token), `contents: read` and `packages: write`, publish only after
-  tests, local build, smoke check and immutability guard pass.
-- Published tag: `ghcr.io/<owner>/<repo>:<full-40-char-commit-sha>` only.
-- Never published: `latest`, semantic-version tags, `main` alias tags and
-  PR-scoped tags.
+  tests, local build, smoke check and immutability guard pass. Published tag:
+  `ghcr.io/<owner>/<repo>:<full-40-char-commit-sha>` only; never moves
+  `latest`.
+- Release builds: `validate` runs first with `contents: read` and accepts only
+  stable `vMAJOR.MINOR.PATCH` tags on commits reachable from `main`. The shared
+  workflow then publishes only the versioned tag
+  `ghcr.io/<owner>/<repo>:<tag>` after tests, local build, smoke check and the
+  immutability guard pass.
+- `latest` promotion: runs only after a successful release build and publish,
+  with only `packages: write` and built-in `github.actor`/`github.token`
+  credentials. It uses `docker buildx imagetools create` with the published
+  digest so `latest` resolves to the exact same digest as the versioned image.
+- Never created or moved by PR builds, main-commit builds, failed checks,
+  malformed tags or off-main tags: `latest` and semantic-version tags. `latest`
+  appears only in the release promotion job.
 
 ## Local build, test and smoke check
 
@@ -176,7 +247,7 @@ An exit trap always force-removes the container.
 
 ## Out of scope
 
-Semantic-version releases and moving `latest` (handled by the later release
-slice, issue #8), deployment to a runtime environment, and feature work on the
-investigator API. This slice publishes only immutable full-commit-SHA images on
-pushes to `main`.
+Automatic GitHub Releases or changelogs, source version bumps, deployment to a
+runtime environment, pre-release channels and feature work on the investigator
+API. Pre-release tags are rejected by release validation rather than
+published.
