@@ -8,6 +8,9 @@ usage() {
 REVISION=""
 OUTPUT_FILE="${GITHUB_OUTPUT:-}"
 REQUESTED_TAGS=()
+# Word/context-bounded auth failure markers; avoids matching image names or
+# tags that merely contain substrings like "token", "credential", "401" or "403".
+AUTH_ERROR_PATTERN='(^|[^0-9A-Za-z_./:-])((unauthori[sz]ed|unauthenticated|forbidden|denied|authori[sz](e|es|ed|ing|ation|ations)|authenticat(e|es|ed|ing|ion|ions)|permission|401|403)|((token|credentials?)[[:space:]]+([A-Za-z]+[[:space:]]+){0,2}(expired|invalid|missing|required|denied|rejected|failed|bad|unavailable))|((invalid|missing|rejected|expired|bad|unavailable|denied|failed)[[:space:]]+(token|credentials?)))([^0-9A-Za-z_./-]|\.([[:space:]]|$)|$)'
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -132,6 +135,10 @@ for tag in "${REQUESTED_TAGS[@]}"; do
     :
   else
     inspect_error="$(cat "$inspect_error_file")"
+    if grep -Eiq "$AUTH_ERROR_PATTERN" <<<"$inspect_error"; then
+      echo "ERROR: failed to inspect existing tag ${tag}: ${inspect_error}" >&2
+      exit 1
+    fi
     if grep -Eiq \
       '((^|[[:space:]:])(manifest unknown|no such manifest)([[:space:]:]|$))|((^|:)[[:space:]]?not found$)' \
       <<<"$inspect_error"; then

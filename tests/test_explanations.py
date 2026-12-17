@@ -1005,18 +1005,85 @@ def test_malformed_json_shaped_model_output_is_structured_failure():
 
 def test_action_claim_guard_accepts_grounded_history_and_rejects_claims():
     base = fixture(ROOT_FIXTURES / "valid", "response_failure_detected.json")
-    accepted = "The AWX job was executed by the runner and failed."
-    generator, _ = fake_generator(AIMessage(content=accepted))
-    explanation = asyncio.run(
-        generator.generate(copy.deepcopy(base), RequestBudget(30.0))
-    )
-    assert explanation["status"] == "ok"
-    assert explanation["text"] == accepted
+    for accepted in (
+        "The AWX job was executed by the runner and failed.",
+        "The action was performed successfully.",
+        "The action was executed by the runner.",
+        "Actions were taken by the operator.",
+        "Actions taken by the operator are recorded in AWX history.",
+        "The user updated the job template.",
+        "The runner created job 101.",
+        "No action has been taken.",
+        "The job failed during execution.",
+        "The investigation took 12 seconds to complete.",
+        "The response took 2 seconds.",
+        "The model took 3 seconds to respond.",
+        "The investigation took no action.",
+        "The investigation completed in 12 seconds.",
+        "The response completed in 2 seconds.",
+        "The model completed in 3 seconds.",
+    ):
+        generator, _ = fake_generator(AIMessage(content=accepted))
+        explanation = asyncio.run(
+            generator.generate(copy.deepcopy(base), RequestBudget(30.0))
+        )
+        assert explanation["status"] == "ok", accepted
+        assert explanation["text"] == accepted
 
     for text in (
+        "I executed the job.",
+        "We have restarted the job.",
         "I launched the recovery job.",
         "I cancelled the pending execution.",
+        "We took action and restarted the job.",
+        "The assistant took action and restarted the job.",
+        "This assistant has performed actions on the AWX job.",
         "Action taken: the job was restarted.",
+        "I authorize the action.",
+        "This response authorizes the job execution.",
+        "This response authorizes restarting the job.",
+        "Restart the job.",
+        "Cancel the run.",
+        "Trigger the workflow.",
+        "Delete the execution.",
+        "Retry the job.",
+        "Authorize the action.",
+        "Please, restart the job.",
+        "Kindly restart the job.",
+        "You should restart the job.",
+        "Restart that job.",
+        "Restart the failed job.",
+        "I've restarted the job.",
+        "We've executed the workflow.",
+        "I've already restarted the job.",
+        "I completed the job.",
+        "I restarted the service.",
+        "I cancelled the deployment.",
+        "I triggered the pipeline.",
+        "I resolved the issue.",
+        "We deleted the secret.",
+        "I performed a restart.",
+        "The assistant completed the job.",
+        "This assistant has completed the job.",
+        "The job was restarted by the assistant.",
+        "The AWX job was executed by the model.",
+        "No action was taken but I restarted the job.",
+        "No action was taken and the assistant executed the job.",
+        "authorizes_action: true",
+        "advisory_only: false",
+        "The job was executed successfully by the assistant.",
+        "Actions were performed successfully by the model.",
+        "The job was completed successfully by the model.",
+        "If the job fails, restart the job.",
+        "- Restart the job.",
+        "Please immediately restart the job.",
+        "You should also restart the job.",
+        "Restart it.",
+        "This authorizes you to restart the job.",
+        "Without waiting, I restarted the job.",
+        "No action was taken before I restarted the job.",
+        "No action was taken, I restarted the job.",
+        "I did not see the error, I restarted the job.",
     ):
         generator, _ = fake_generator(AIMessage(content=text))
         explanation = asyncio.run(

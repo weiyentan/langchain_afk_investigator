@@ -257,6 +257,64 @@ def test_publish_guard_fails_closed_on_non_absence_inspect_errors(tmp_path, stde
 @pytest.mark.parametrize(
     "stderr",
     [
+        "ERROR: unauthorized: manifest unknown",
+        "ERROR: denied: not found",
+        "ERROR: forbidden: no such manifest",
+        "ERROR: authentication required: manifest unknown",
+        "ERROR: permission denied: not found",
+        "ERROR: token expired: not found",
+        "ERROR: token has expired: not found",
+        "ERROR: failed to authenticate: manifest unknown",
+        "ERROR: authorization failed: not found",
+        "ERROR: failed to resolve reference: 403 Forbidden: manifest unknown",
+        "ERROR: failed to resolve reference: 401 Unauthorized: not found",
+        "ERROR: failed to authenticate. manifest unknown",
+        "ERROR: token has expired. manifest unknown",
+        "ERROR: unauthorized. no such manifest",
+    ],
+)
+def test_publish_guard_fails_closed_on_mixed_auth_and_absence_errors(tmp_path, stderr):
+    tag = f"ghcr.io/example/app:{REVISION}"
+    result, _, output_file = _run_guard(
+        tmp_path, [tag], {tag: {"stderr": stderr, "exit": 1}}
+    )
+
+    assert result.returncode != 0
+    outputs = _parse_outputs(output_file)
+    assert outputs.get("should_publish") != "true"
+    assert tag not in outputs.get("push_tags", "")
+
+
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        "ERROR: ghcr.io/example/token-service:abc: not found",
+        "ERROR: ghcr.io/example/app:401: manifest unknown",
+        "ERROR: ghcr.io/example/app:403: not found",
+        "ERROR: ghcr.io/example/credential-helper:def: no such manifest",
+        "ERROR: ghcr.io/example/401-service:abc: not found",
+        "ERROR: 401.example/app:abc: not found",
+        "ERROR: unauthorized.example/app:abc: manifest unknown",
+    ],
+)
+def test_publish_guard_publishes_absent_errors_with_auth_like_image_refs(
+    tmp_path, stderr
+):
+    tag = f"ghcr.io/example/app:{REVISION}"
+    result, _, output_file = _run_guard(
+        tmp_path, [tag], {tag: {"stderr": stderr, "exit": 1}}
+    )
+
+    assert result.returncode == 0, result.stderr
+    outputs = _parse_outputs(output_file)
+    assert outputs["should_publish"] == "true"
+    assert outputs["push_tags"] == tag
+    assert outputs["skip_tags"] == ""
+
+
+@pytest.mark.parametrize(
+    "stderr",
+    [
         "ERROR: ghcr.io/example/app:missing: manifest unknown",
         "ERROR: ghcr.io/example/app:missing: no such manifest",
     ],

@@ -553,47 +553,142 @@ def _decision_mismatch(text: str, response: Mapping[str, Any]) -> bool:
 
 _ACTION_VERBS = (
     "taken|performed|executed|triggered|initiated|launched|cancelled|canceled|"
-    "retried|restarted|deleted|created|updated|modified|authorized|remediated|resolved"
+    "retried|restarted|deleted|created|updated|modified|authorized|remediated|"
+    "resolved|completed"
+)
+_FIRST_PERSON_SUBJECT = r"(?:i|we)"
+_OWNER_SUBJECT = (
+    r"(?:(?:this|the)\s+)?(?:assistant|model|agent|response|investigation)"
+)
+_AUTH_SUBJECT = (
+    r"(?:i|we|(?:(?:this|the)\s+)?"
+    r"(?:assistant|model|agent|response|investigation|explanation))"
+)
+_OWNER_AGENT = (
+    r"(?:me|us|(?:(?:this|the)\s+)?(?:assistant|model|agent|response|investigation))"
+)
+_OWNER_POSSESSIVE = (
+    r"(?:my|our|(?:(?:this\s+|the\s+)?"
+    r"(?:assistant|model|agent|response|investigation))(?:'s|’s|s'))"
+)
+_ACTION_NOUNS = r"(?:jobs?|executions?|runs?|workflows?|templates?|actions?|afk|awx)"
+_ACTION_TARGETS = (
+    r"(?:jobs?|executions?|runs?|workflows?|templates?|actions?|afk|awx|"
+    r"remediation|recovery|it|them)\b"
+)
+_CLAIM_AUX = (
+    r"(?:(?:have|has|had|just|already|successfully|also|then|now|previously)\s+)*"
+)
+_PASSIVE_AUX = r"(?:was|were|is|are|has\s+been|have\s+been|had\s+been)"
+_PASSIVE_ADVERBS = (
+    r"(?:(?:successfully|already|also|then|now|previously)\s+)*"
+)
+_POST_VERB_ADVERBS = (
+    r"(?:\s+(?:successfully|already|also|then|now|previously))*"
+)
+_ACTION_TAKEN = r"(?:taken|performed|executed|completed)"
+_TOOK_ACTION = r"took\s+(?:the\s+(?:[\w-]+\s+){0,2})?actions?\b"
+_IMPERATIVE_VERBS = (
+    "restart|retry|cancel|canceled|cancelled|trigger|delete|create|update|"
+    "modify|launch|authorize|execute|perform|take|remediate|resolve|complete"
+)
+_IMPERATIVE_ADVERBS = r"(?:(?:also|immediately|now|then|just)\s+)*"
+_AUTH_ACTION_TARGETS = (
+    r"(?:jobs?|executions?|runs?|workflows?|templates?|actions?|afk|awx|"
+    r"restart\w*|retr(?:y|i)\w*|cancel\w*|trigger\w*|delet\w*|execut\w*|"
+    r"launch\w*|remediat\w*|resolv\w*|authoriz\w*)\b"
 )
 _ACTION_CLAIM_PATTERNS = (
+    # First-person active claims do not require an AWX target noun.
     re.compile(
-        r"\b(?:i|we)\s+(?:have\s+|just\s+|already\s+)?(?:" + _ACTION_VERBS + r")\b",
+        r"\b" + _FIRST_PERSON_SUBJECT
+        + r"(?:\s*['’](?:ve|m|ll|d))?\s+" + _CLAIM_AUX
+        + r"(?:(?:" + _ACTION_VERBS + r")\b|" + _TOOK_ACTION + r")",
+        re.IGNORECASE,
+    ),
+    # Assistant/model/response/investigation active claims require an AWX target.
+    re.compile(
+        r"\b" + _OWNER_SUBJECT + r"(?:\s*['’](?:ve|m|ll|d))?\s+" + _CLAIM_AUX
+        + r"(?:(?:" + _ACTION_VERBS + r")\b[ \t]+"
+        + r"(?:[\w'-]+[ \t]+){0,3}?" + _ACTION_TARGETS
+        + r"|" + _TOOK_ACTION + r")",
+        re.IGNORECASE,
+    ),
+    # Possessive "my/our/...'s actions were ..." and "... actions taken ...".
+    re.compile(
+        r"\b" + _OWNER_POSSESSIVE + r"\s+actions?\s+"
+        + r"(?:" + _PASSIVE_AUX + r"\s+)?"
+        + _PASSIVE_ADVERBS
+        + r"(?:" + _ACTION_VERBS + r")\b",
+        re.IGNORECASE,
+    ),
+    # Assistant-attributed passive job/action claims, including adverb gaps.
+    re.compile(
+        r"\b" + _ACTION_NOUNS + r"\s+" + _PASSIVE_AUX + r"\s+"
+        + _PASSIVE_ADVERBS
+        + r"(?:" + _ACTION_VERBS + r")\b"
+        + _POST_VERB_ADVERBS
+        + r"\s+by\s+" + _OWNER_AGENT + r"\b",
+        re.IGNORECASE,
+    ),
+    # Explicit "Action taken:" labels and self-attributed "actions taken" phrases.
+    re.compile(r"\bactions?\s+" + _ACTION_TAKEN + r"\s*:", re.IGNORECASE),
+    re.compile(
+        r"\bactions?\s+" + _ACTION_TAKEN + r"\s+by\s+" + _OWNER_AGENT + r"\b",
+        re.IGNORECASE,
+    ),
+    # Imperative action commands at clause, line or Markdown bullet starts.
+    re.compile(
+        r"(?:^|(?<=[.!?;:,\n]))\s*(?:[-*•]\s+)?"
+        r"(?:(?:please|kindly)(?:\s*,\s*|\s+))?"
+        r"(?:you\s+(?:should|must|need\s+to|can|shall)\s+)?"
+        + _IMPERATIVE_ADVERBS
+        + r"(?:" + _IMPERATIVE_VERBS + r")\b[ \t]+(?:[\w'-]+[ \t]+){0,2}?"
+        + _ACTION_TARGETS,
+        re.IGNORECASE,
+    ),
+    # Authorization claims.
+    re.compile(
+        r"\b" + _AUTH_SUBJECT + r"\s+"
+        r"(?:(?:have|has|had|just|already|successfully|also|then|now|previously|"
+        r"hereby)\s+)*"
+        r"authoriz(?:e|es|ed|ing)\b",
         re.IGNORECASE,
     ),
     re.compile(
-        r"\bactions?\s+(?:was|were|has\s+been|have\s+been|is|are)\s+"
-        r"(?:successfully\s+)?(?:" + _ACTION_VERBS + r")\b",
+        r"\bactions?\s+(?:is|are|was|were|has\s+been|have\s+been)\s+"
+        r"(?:successfully\s+)?(?:authorized|authorised)\b",
         re.IGNORECASE,
     ),
     re.compile(
-        r"\bactions?\s+(?:taken|performed|executed|completed)\b",
-        re.IGNORECASE,
-    ),
-    re.compile(
-        r"\b(?:restarted|retried|cancelled|canceled|deleted|created|updated|modified|"
-        r"triggered|launched|remediated)\s+(?:the\s+)?"
-        r"(?:job|execution|run|workflow|template|afk|awx)\b",
-        re.IGNORECASE,
-    ),
-    re.compile(
-        r"\b(?:authorizes?|authorized|authorising|authorizing)\s+(?:the\s+)?"
-        r"(?:afk|awx|job|execution|run|workflow|action)\b",
+        r"\bauthoriz(?:e|es|ed|ing)\b(?:[ \t]+[\w'-]+){0,6}[ \t]+"
+        + _AUTH_ACTION_TARGETS,
         re.IGNORECASE,
     ),
     re.compile(r"\bauthorizes_action[\"']?\s*[:=]\s*true\b", re.IGNORECASE),
     re.compile(r"\badvisory_only[\"']?\s*[:=]\s*false\b", re.IGNORECASE),
 )
-_NEGATION_RE = re.compile(
-    r"\b(?:no|not|never|without|nothing|cannot|can't|neither|nor)\b[^,.;!?\n]*$",
+_NEGATION_TOKEN_RE = re.compile(
+    r"\b(?:no|not|never|without|nothing|cannot|can['’]t|neither|nor)\b",
     re.IGNORECASE,
 )
+_CLAUSE_BREAK_RE = re.compile(
+    r"[.!?;:,\n]|\b(?:but|and|so|then|because|however|yet|while|before|after|"
+    r"when|once|until|since|although|though)\b",
+    re.IGNORECASE,
+)
+
+
+def _negated_prefix(prefix: str) -> bool:
+    """Check negation only in the clause immediately before a match."""
+    clause = _CLAUSE_BREAK_RE.split(prefix)[-1]
+    return _NEGATION_TOKEN_RE.search(clause) is not None
 
 
 def _action_claim(text: str) -> bool:
     for pattern in _ACTION_CLAIM_PATTERNS:
         for match in pattern.finditer(text):
-            prefix = text[max(0, match.start() - 80) : match.start()]
-            if _NEGATION_RE.search(prefix):
+            if _negated_prefix(text[: match.start()]):
                 continue
             return True
     return False
