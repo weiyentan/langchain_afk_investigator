@@ -1,0 +1,111 @@
+name: Container build and test
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: Git ref or commit SHA to check out, build and test
+        required: false
+        type: string
+        default: ${{ github.sha }}
+      revision:
+        description: Revision recorded in the OCI image revision label
+        required: false
+        type: string
+        default: ${{ github.sha }}
+      publish:
+        description: Publish the tested image to the requested registry tags
+        required: false
+        type: boolean
+        default: false
+      tags:
+        description: Registry image tags to publish when publish is true
+        required: false
+        type: string
+        default: ""
+    outputs:
+      digest:
+        description: Digest of the published image
+        value: ${{ jobs.container-build-and-test.outputs.digest }}
+      image_tags:
+        description: Image tags published by this run
+        value: ${{ jobs.container-build-and-test.outputs.image_tags }}
+
+jobs:
+  container-build-and-test:
+    name: Build, test and smoke check container
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      digest: ${{ steps.publish.outputs.digest }}
+      image_tags: ${{ steps.guard.outputs.push_tags }}
+    env:
+      IMAGE_REVISION: ${{ inputs.revision }}
+      IMAGE_SOURCE: ${{ github.server_url }}/${{ github.repository }}
+    steps:
+      - name: Check out requested ref
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install project and test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e . pytest
+
+      - name: Run repository test suite
+        run: python -m pytest -q
+
+      - name: Build container image locally
+        run: |
+          docker build --file Dockerfile --tag afk-investigator:ci \
+            --label "org.opencontainers.image.revision=${IMAGE_REVISION}" \
+            --label "org.opencontainers.image.source=${IMAGE_SOURCE}" \
+            .
+
+      - name: Run container smoke check
+        run: bash scripts/container-smoke.sh afk-investigator:ci
+
+      - name: Log in to GitHub Container Registry
+        if: ${{ inputs.publish }}
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Check requested image tags are immutable
+        id: guard
+        if: ${{ inputs.publish }}
+        env:
+          REQUESTED_TAGS: ${{ inputs.tags }}
+        run: |
+          mapfile -t requested_tags < <(
+            printf '%s\n' "$REQUESTED_TAGS" | sed '/^[[:space:]]*$/d'
+          )
+          bash scripts/container-publish-guard.sh \
+            --revision "$IMAGE_REVISION" \
+            "${requested_tags[@]}"
+
+      - name: Set up Docker Buildx
+        if: ${{ inputs.publish && steps.guard.outputs.push_tags != '' }}
+        uses: docker/setup-buildx-action@v3
+
+      - name: Publish immutable commit image
+        id: publish
+        if: ${{ inputs.publish && steps.guard.outputs.push_tags != '' }}
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          push: true
+          tags: ${{ steps.guard.outputs.push_tags || inputs.tags }}
+          labels: |
+            org.opencontainers.image.revision=${{ inputs.revision }}
+            org.opencontainers.image.source=${{ env.IMAGE_SOURCE }}
