@@ -298,6 +298,13 @@ def test_release_validate_job_runs_validator_from_trusted_origin_main():
     assert extraction is not None
     trusted_path = extraction.group(1).strip("\"'")
     assert trusted_path
+    assert re.search(
+        r"if\s+\[\[\s*!\s+-s\s+[\"']?"
+        + re.escape(trusted_path)
+        + r"[\"']?\s*\]\]",
+        run,
+    )
+    assert "trusted release validator is missing or empty" in run
 
     python_invocation = re.search(
         r"python3\s+[\"']?" + re.escape(trusted_path) + r"[\"']?(?:\s|$)",

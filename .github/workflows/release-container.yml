@@ -38,6 +38,10 @@ jobs:
         run: |
           set -euo pipefail
           git show origin/main:scripts/validate_release_tag.py > /tmp/validate_release_tag.py
+          if [[ ! -s /tmp/validate_release_tag.py ]]; then
+            echo "ERROR: trusted release validator is missing or empty." >&2
+            exit 1
+          fi
           python3 /tmp/validate_release_tag.py \
             --repo . \
             --tag "$RELEASE_TAG" \

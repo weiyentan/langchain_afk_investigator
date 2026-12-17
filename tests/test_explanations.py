@@ -1003,6 +1003,40 @@ def test_malformed_json_shaped_model_output_is_structured_failure():
         assert len(chains) == 1, content
 
 
+def test_fenced_and_bom_json_shaped_model_output_is_structured_failure():
+    base = fixture(ROOT_FIXTURES / "valid", "response_failure_detected.json")
+    cases = (
+        ('```json\n{"text": "truncated\n```', "malformed_output"),
+        ("```\n[1, 2\n```", "malformed_output"),
+        (
+            '```json\n{"tool_calls": [{"name": "restart_job"}]}\n```',
+            "tool_call_rejected",
+        ),
+        ("```json\n{\"category\": \"no_failure_detected\"}\n```", "decision_mismatch"),
+        ('\ufeff{"text": "truncated', "malformed_output"),
+    )
+    for content, expected_code in cases:
+        generator, chains = fake_generator(AIMessage(content=content))
+        explanation = asyncio.run(
+            generator.generate(copy.deepcopy(base), RequestBudget(30.0))
+        )
+        assert explanation["status"] == "failed", content
+        assert explanation["failure"]["code"] == expected_code, content
+        assert explanation["failure"]["detail"], content
+        assert explanation["text"], content
+        assert content not in explanation["text"], content
+        assert len(chains) == 1, content
+
+    for content in ("```\nThe job failed.\n```", "```text\nThe job failed.\n```"):
+        generator, chains = fake_generator(AIMessage(content=content))
+        explanation = asyncio.run(
+            generator.generate(copy.deepcopy(base), RequestBudget(30.0))
+        )
+        assert explanation["status"] == "ok", content
+        assert explanation["text"] == "The job failed.", content
+        assert len(chains) == 1, content
+
+
 def test_action_claim_guard_accepts_grounded_history_and_rejects_claims():
     base = fixture(ROOT_FIXTURES / "valid", "response_failure_detected.json")
     for accepted in (
@@ -1026,6 +1060,18 @@ def test_action_claim_guard_accepts_grounded_history_and_rejects_claims():
         "The investigation has performed no action.",
         "I did not restart the job.",
         "I have not restarted the job.",
+        "The action was authorized by the operator.",
+        "The actions were authorized by the operator.",
+        "Restart of the job was requested by the operator.",
+        "Update of the job template was performed by the operator.",
+        "History: restart of the job was requested by the operator.",
+        "The job was executed by the model runner.",
+        "The job was executed by the agent service.",
+        "The operator authorized the job restart.",
+        "The operator authorized the restart.",
+        "Never have I restarted the job.",
+        "At no point have I restarted the job.",
+        "Under no circumstances have I restarted the job.",
     ):
         generator, _ = fake_generator(AIMessage(content=accepted))
         explanation = asyncio.run(
@@ -1097,6 +1143,35 @@ def test_action_claim_guard_accepts_grounded_history_and_rejects_claims():
         "Cancelled the deployment.",
         "Deleted the secret.",
         "Resolved the incident.",
+        "The assistant restarted the job no more than once.",
+        "The job was restarted by the assistant not the operator.",
+        "Action taken: no changes were made.",
+        "Actions taken by the assistant no further changes were needed.",
+        "Restarted the job no more than once.",
+        "With no delay I restarted the job.",
+        "No doubt the assistant executed the job.",
+        "In no time we cancelled the workflow.",
+        "I will restart the job.",
+        "I am restarting the job.",
+        "I'm restarting the job.",
+        "The assistant is restarting the job.",
+        "The assistant will restart the job.",
+        "The job was restarted by the assistant successfully.",
+        "The job was restarted by the assistant in AWX.",
+        "Actions taken by the assistant were recorded in AWX history.",
+        "The action was authorized by the assistant successfully.",
+        "The assistant was authorized to restart the job.",
+        "The assistant has been authorized to restart the job.",
+        "The operator was authorized by the assistant to restart the job.",
+        "The assistant will authorize the restart.",
+        "The assistant is authorizing the restart.",
+        "I will be restarting the job.",
+        "The assistant will be restarting the job.",
+        "I was restarting the job.",
+        "The assistant has been restarting the job.",
+        "I am going to restart the job.",
+        "I'm going to restart the job.",
+        "The assistant is going to restart the job.",
     ):
         generator, _ = fake_generator(AIMessage(content=text))
         explanation = asyncio.run(

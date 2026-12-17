@@ -135,13 +135,14 @@ for tag in "${REQUESTED_TAGS[@]}"; do
     :
   else
     inspect_error="$(cat "$inspect_error_file")"
-    if grep -Eiq "$AUTH_ERROR_PATTERN" <<<"$inspect_error"; then
+    classification_error="$(sed -E 's/(^|[[:space:]])[Ee][Rr][Rr][Oo][Rr]:[[:space:]]*/\1/g' <<<"$inspect_error")"
+    if grep -Eiq "$AUTH_ERROR_PATTERN" <<<"$classification_error"; then
       echo "ERROR: failed to inspect existing tag ${tag}: ${inspect_error}" >&2
       exit 1
     fi
     if grep -Eiq \
-      '((^|[[:space:]:])(manifest unknown|no such manifest)([[:space:]:]|$))|((^|:)[[:space:]]?not found$)' \
-      <<<"$inspect_error"; then
+      '((^|[[:space:]:])(manifest unknown|no such manifest)([[:space:]:]|$))|((^|[[:space:]])(([A-Za-z0-9._-]+(:[0-9]+)?([/.][A-Za-z0-9._-]+)+(:[A-Za-z0-9._-]+)?)|([A-Za-z0-9._-]+:[A-Za-z0-9._-]+)):[[:space:]]?not found[[:space:]]*$)' \
+      <<<"$classification_error"; then
       echo "Tag ${tag} is not present in the registry yet; it will be published."
       push_tags+=("$tag")
       continue

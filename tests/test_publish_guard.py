@@ -308,6 +308,30 @@ def test_publish_guard_fails_closed_on_mixed_auth_and_absence_errors(tmp_path, s
 @pytest.mark.parametrize(
     "stderr",
     [
+        "ERROR:unauthorized: not found",
+        "ERROR:403: not found",
+        "ERROR:denied: manifest unknown",
+        "ERROR:failed: not found",
+        "ERROR: failed to resolve reference: not found",
+    ],
+)
+def test_publish_guard_fails_closed_on_unlabeled_or_generic_not_found_errors(
+    tmp_path, stderr
+):
+    tag = f"ghcr.io/example/app:{REVISION}"
+    result, _, output_file = _run_guard(
+        tmp_path, [tag], {tag: {"stderr": stderr, "exit": 1}}
+    )
+
+    assert result.returncode != 0
+    outputs = _parse_outputs(output_file)
+    assert outputs.get("should_publish") != "true"
+    assert tag not in outputs.get("push_tags", "")
+
+
+@pytest.mark.parametrize(
+    "stderr",
+    [
         "ERROR: ghcr.io/example/token-service:abc: not found",
         "ERROR: ghcr.io/example/app:401: manifest unknown",
         "ERROR: ghcr.io/example/app:403: not found",
@@ -322,6 +346,8 @@ def test_publish_guard_fails_closed_on_mixed_auth_and_absence_errors(tmp_path, s
         "ERROR: authentication-service:latest manifest unknown",
         "ERROR: ghcr.io/example/authentication-service:latest: not found",
         "ERROR: auth-failed:latest: not found",
+        "ERROR: localhost:5000/app:tag: not found",
+        "ERROR: registry.example:5000/team/app:1.0: not found",
     ],
 )
 def test_publish_guard_publishes_absent_errors_with_auth_like_image_refs(

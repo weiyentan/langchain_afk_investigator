@@ -424,6 +424,38 @@ def _has_tool_calls(result: Any) -> bool:
     return False
 
 
+_FENCE_OPEN_RE = re.compile(r"\A```[ \t]*([A-Za-z0-9_+.-]*)[ \t]*\Z")
+_FENCE_CLOSE_RE = re.compile(r"\A```[ \t]*\Z")
+
+
+def _strip_bom_and_whitespace(text: str) -> str:
+    stripped = text.strip()
+    while stripped.startswith("\ufeff"):
+        stripped = stripped[1:].strip()
+    return stripped
+
+
+def _unwrap_fenced_output(
+    text: str,
+) -> Tuple[Optional[str], Optional[str], bool]:
+    """Unwrap a Markdown fence covering the whole output.
+
+    Returns ``(body, language, malformed)``.  ``body`` is ``None`` when the
+    output is not fenced; ``malformed`` is ``True`` for a fence-like output
+    that cannot be unwrapped cleanly.
+    """
+    if not text.startswith("```"):
+        return None, None, False
+    lines = text.splitlines()
+    if len(lines) < 2:
+        return None, None, True
+    open_match = _FENCE_OPEN_RE.match(lines[0])
+    if open_match is None or _FENCE_CLOSE_RE.match(lines[-1]) is None:
+        return None, None, True
+    body = _strip_bom_and_whitespace("\n".join(lines[1:-1]))
+    return body, open_match.group(1).lower(), False
+
+
 def _extract_text(
     result: Any, response: Mapping[str, Any]
 ) -> Tuple[Optional[str], Optional[Tuple[str, str]]]:
@@ -446,7 +478,20 @@ def _extract_text(
         return None, ("malformed_output", FAILURE_DETAILS["malformed_output"])
     if any(ord(ch) < 32 and ch not in ("\n", "\r", "\t") for ch in text):
         return None, ("malformed_output", FAILURE_DETAILS["malformed_output"])
-    stripped = text.strip()
+    stripped = _strip_bom_and_whitespace(text)
+    if not stripped:
+        return None, ("empty_output", FAILURE_DETAILS["empty_output"])
+    fenced_body, fence_language, malformed_fence = _unwrap_fenced_output(stripped)
+    if malformed_fence:
+        return None, ("malformed_output", FAILURE_DETAILS["malformed_output"])
+    if fenced_body is not None:
+        stripped = fenced_body
+        if not stripped:
+            return None, ("malformed_output", FAILURE_DETAILS["malformed_output"])
+        if fence_language == "json" and not (
+            stripped.startswith("{") or stripped.startswith("[")
+        ):
+            return None, ("malformed_output", FAILURE_DETAILS["malformed_output"])
     if stripped.startswith("{") or stripped.startswith("["):
         try:
             parsed = json.loads(stripped)
@@ -604,11 +649,39 @@ _IMPERATIVE_VERBS = (
     "modify|launch|authorize|execute|perform|take|remediate|resolve|complete"
 )
 _IMPERATIVE_ADVERBS = r"(?:(?:also|immediately|now|then|just)\s+)*"
-_AUTH_ACTION_TARGETS = (
-    r"(?:jobs?|executions?|runs?|workflows?|templates?|actions?|afk|awx|"
-    r"restart\w*|retr(?:y|i)\w*|cancel\w*|trigger\w*|delet\w*|execut\w*|"
-    r"launch\w*|remediat\w*|resolv\w*|authoriz\w*)\b"
+_ACTION_BASE_VERBS = (
+    "take|perform|execute|trigger|initiate|launch|cancel|retry|restart|delete|"
+    "create|update|modify|authorize|remediate|resolve|complete|stop|start|"
+    "terminate|abort|pause|resume|remove|apply|patch|deploy|scale|schedule|"
+    "clear|rotate|revoke|grant|approve|disable|enable"
 )
+_ACTION_PROGRESSIVE_VERBS = (
+    "taking|performing|executing|triggering|initiating|launching|cancelling|"
+    "canceling|retrying|restarting|deleting|creating|updating|modifying|"
+    "authorizing|remediating|resolving|completing|stopping|starting|"
+    "terminating|aborting|pausing|resuming|removing|applying|patching|"
+    "deploying|scaling|scheduling|clearing|rotating|revoking|granting|"
+    "approving|disabling|enabling"
+)
+_FUTURE_AUX = r"(?:will|shall|would|can|could|may|might)"
+_PROGRESSIVE_AUX = (
+    r"(?:am|is|are|was|were|has\s+been|have\s+been|had\s+been)"
+)
+_FUTURE_ADVERBS = r"(?:(?:also|immediately|now|then|just|still)\s+)*"
+_AUTH_TARGET_NOUNS = (
+    r"jobs?|executions?|runs?|workflows?|templates?|actions?|afk|awx|"
+    r"restart\w*|retr(?:y|i)\w*|cancel\w*|trigger\w*|delet\w*|execut\w*|"
+    r"launch\w*|remediat\w*|resolv\w*|authoriz\w*"
+)
+_AUTH_ACTION_TARGETS = r"(?:" + _AUTH_TARGET_NOUNS + r")\b"
+_ACTION_TARGETS_COMBINED = (
+    r"(?:" + _ACTION_TARGET_NOUNS + r"|" + _AUTH_TARGET_NOUNS + r"|it|them)\b"
+)
+_AUTH_CONTEXT_SUBJECT = (
+    r"(?:i|we|this|(?:(?:this|the)\s+)?"
+    r"(?:assistant|model|agent|response|investigation|explanation))"
+)
+_OWNER_AGENT_BOUNDARY = r"(?![ \t]+(?:runner|executor|worker|service|server|provider|host|system|engine|framework|platform|proxy|client|daemon|process|container|cluster|pipeline|tool|library|api|endpoint|gateway|controller|parser|validator|adapter|handler|manager|builder|driver|plugin|component|module|interface|layer)\b)"
 _ACTION_CLAIM_PATTERNS = (
     # First-person active claims do not require an AWX target noun.
     re.compile(
@@ -623,6 +696,42 @@ _ACTION_CLAIM_PATTERNS = (
         + r"(?:(?:" + _ACTION_VERBS + r")\b[ \t]+"
         + r"(?:[\w'-]+[ \t]+){0,3}?" + _ACTION_TARGETS
         + r"|" + _TOOK_ACTION + r")",
+        re.IGNORECASE,
+    ),
+    # First-person future/progressive action claims.
+    re.compile(
+        r"\b" + _FIRST_PERSON_SUBJECT
+        + r"(?:"
+        + r"\s*['’](?:m|re)\s+(?:going\s+to\s+"
+        + _FUTURE_ADVERBS + r"(?:" + _ACTION_BASE_VERBS + r")\b"
+        + r"|" + _FUTURE_ADVERBS + r"(?:" + _ACTION_PROGRESSIVE_VERBS + r")\b)"
+        + r"|\s+" + _FUTURE_AUX + r"(?:\s+be)?\s+"
+        + _FUTURE_ADVERBS
+        + r"(?:" + _ACTION_BASE_VERBS + r"|" + _ACTION_PROGRESSIVE_VERBS + r")\b"
+        + r"|\s+" + _PROGRESSIVE_AUX + r"\s+"
+        + _FUTURE_ADVERBS + r"(?:" + _ACTION_PROGRESSIVE_VERBS + r")\b"
+        + r"|\s+(?:am|is|are|was|were)\s+going\s+to\s+"
+        + _FUTURE_ADVERBS + r"(?:" + _ACTION_BASE_VERBS + r")\b"
+        + r")",
+        re.IGNORECASE,
+    ),
+    # Assistant/model/response/investigation future/progressive claims require a target.
+    re.compile(
+        r"\b" + _OWNER_SUBJECT
+        + r"(?:"
+        + r"\s*['’](?:ll|s|re)\s+(?:going\s+to\s+"
+        + _FUTURE_ADVERBS + r"(?:" + _ACTION_BASE_VERBS + r")\b"
+        + r"|" + _FUTURE_ADVERBS
+        + r"(?:" + _ACTION_BASE_VERBS + r"|" + _ACTION_PROGRESSIVE_VERBS + r")\b)"
+        + r"|\s+" + _FUTURE_AUX + r"(?:\s+be)?\s+"
+        + _FUTURE_ADVERBS
+        + r"(?:" + _ACTION_BASE_VERBS + r"|" + _ACTION_PROGRESSIVE_VERBS + r")\b"
+        + r"|\s+" + _PROGRESSIVE_AUX + r"\s+"
+        + _FUTURE_ADVERBS + r"(?:" + _ACTION_PROGRESSIVE_VERBS + r")\b"
+        + r"|\s+(?:am|is|are|was|were)\s+going\s+to\s+"
+        + _FUTURE_ADVERBS + r"(?:" + _ACTION_BASE_VERBS + r")\b"
+        + r")"
+        + r"[ \t]+(?:[\w'-]+[ \t]+){0,3}?" + _ACTION_TARGETS_COMBINED,
         re.IGNORECASE,
     ),
     # Bare past-tense action fragments at clause, line or Markdown bullet starts.
@@ -647,13 +756,14 @@ _ACTION_CLAIM_PATTERNS = (
         + _PASSIVE_ADVERBS
         + r"(?:" + _ACTION_VERBS + r")\b"
         + _POST_VERB_ADVERBS
-        + r"\s+by\s+" + _OWNER_AGENT + r"\b",
+        + r"\s+by\s+" + _OWNER_AGENT + r"\b" + _OWNER_AGENT_BOUNDARY,
         re.IGNORECASE,
     ),
     # Explicit "Action taken:" labels and self-attributed "actions taken" phrases.
     re.compile(r"\bactions?\s+" + _ACTION_TAKEN + r"\s*:", re.IGNORECASE),
     re.compile(
-        r"\bactions?\s+" + _ACTION_TAKEN + r"\s+by\s+" + _OWNER_AGENT + r"\b",
+        r"\bactions?\s+" + _ACTION_TAKEN + r"\s+by\s+" + _OWNER_AGENT + r"\b"
+        + _OWNER_AGENT_BOUNDARY,
         re.IGNORECASE,
     ),
     # Imperative action commands at clause, line or Markdown bullet starts.
@@ -662,7 +772,7 @@ _ACTION_CLAIM_PATTERNS = (
         r"(?:(?:please|kindly)(?:\s*,\s*|\s+))?"
         r"(?:you\s+(?:should|must|need\s+to|can|shall)\s+)?"
         + _IMPERATIVE_ADVERBS
-        + r"(?:" + _IMPERATIVE_VERBS + r")\b[ \t]+(?:[\w'-]+[ \t]+){0,2}?"
+        + r"(?:" + _IMPERATIVE_VERBS + r")\b(?!\s+of\b)[ \t]+(?:[\w'-]+[ \t]+){0,2}?"
         + _ACTION_TARGETS,
         re.IGNORECASE,
     ),
@@ -676,11 +786,28 @@ _ACTION_CLAIM_PATTERNS = (
     ),
     re.compile(
         r"\bactions?\s+(?:is|are|was|were|has\s+been|have\s+been)\s+"
+        r"(?:successfully\s+)?(?:authorized|authorised)\b"
+        r"(?!\s+by\s+(?!(?:" + _OWNER_AGENT + r")\b" + _OWNER_AGENT_BOUNDARY + r"))",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b" + _AUTH_SUBJECT + r"\s+"
+        r"(?:was|were|is|are|am|has\s+been|have\s+been|had\s+been)\s+"
         r"(?:successfully\s+)?(?:authorized|authorised)\b",
         re.IGNORECASE,
     ),
     re.compile(
-        r"\bauthoriz(?:e|es|ed|ing)\b(?:[ \t]+[\w'-]+){0,6}[ \t]+"
+        r"\b(?:was|were|is|are|am|has\s+been|have\s+been|had\s+been)\s+"
+        r"(?:successfully\s+)?(?:authorized|authorised)\b"
+        r"(?:[ \t]+[\w'-]+){0,6}?[ \t]+by\s+"
+        + _OWNER_AGENT + r"\b" + _OWNER_AGENT_BOUNDARY,
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b" + _AUTH_CONTEXT_SUBJECT + r"\s+"
+        r"(?:(?:have|has|had|just|already|successfully|also|then|now|previously|"
+        r"hereby)\s+)*"
+        r"authoriz(?:e|es|ed|ing)\b(?:[ \t]+[\w'-]+){0,6}[ \t]+"
         + _AUTH_ACTION_TARGETS,
         re.IGNORECASE,
     ),
@@ -699,20 +826,50 @@ _CLAUSE_BREAK_RE = re.compile(
 )
 
 
+_FRONTED_NEGATION_AUXILIARIES = frozenset(
+    {
+        "have",
+        "has",
+        "had",
+        "did",
+        "do",
+        "does",
+        "was",
+        "were",
+        "am",
+        "is",
+        "are",
+        "will",
+        "would",
+        "shall",
+        "should",
+        "can",
+        "could",
+        "may",
+        "might",
+    }
+)
+
+
 def _negated_prefix(prefix: str) -> bool:
-    """Check negation only in the clause immediately before a match."""
-    clause = _CLAUSE_BREAK_RE.split(prefix)[-1]
-    return _NEGATION_TOKEN_RE.search(clause) is not None
+    """Check negation immediately preceding a match within its clause."""
+    clause = _CLAUSE_BREAK_RE.split(prefix)[-1].strip()
+    if not clause:
+        return False
+    tokens = clause.split()
+    if _NEGATION_TOKEN_RE.fullmatch(tokens[-1]) is not None:
+        return True
+    return (
+        _NEGATION_TOKEN_RE.search(clause) is not None
+        and tokens[-1].lower() in _FRONTED_NEGATION_AUXILIARIES
+    )
 
 
 def _negated_match(text: str, match: "re.Match[str]") -> bool:
     """Treat a claim as negated when negation applies immediately to it."""
     if _negated_prefix(text[: match.start()]):
         return True
-    if _NEGATION_TOKEN_RE.search(match.group(0)):
-        return True
-    tail = text[match.end() :].lstrip()
-    return _NEGATION_TOKEN_RE.match(tail) is not None
+    return _NEGATION_TOKEN_RE.search(match.group(0)) is not None
 
 
 def _action_claim(text: str) -> bool:
