@@ -181,12 +181,16 @@ def test_reusable_workflow_runs_tests_build_and_smoke_before_guarded_publish():
         r"docker build\b[^\n]*--file Dockerfile[^\n]*--tag afk-investigator:ci\b",
         run,
     )
+    assert len(re.findall(r"docker build\b", run)) == 1
     assert "org.opencontainers.image.revision" in run
     assert "org.opencontainers.image.source" in run
     assert re.search(
         r"(?:bash\s+)?scripts/container-smoke\.sh\s+afk-investigator:ci\b", run
     )
     assert "scripts/container-publish-guard.sh" in run
+    workflow_text = _text(REUSABLE_WORKFLOW)
+    assert "docker/build-push-action" not in workflow_text
+    assert "docker/setup-buildx-action" not in workflow_text
 
     test_index = _step_index(
         steps, lambda step: "python -m pytest -q" in str(step.get("run", ""))
@@ -207,12 +211,7 @@ def test_reusable_workflow_runs_tests_build_and_smoke_before_guarded_publish():
         lambda step: "scripts/container-publish-guard.sh"
         in str(step.get("run", "")),
     )
-    publish_index = _step_index(
-        steps,
-        lambda step: str(step.get("uses", "")).startswith(
-            "docker/build-push-action@"
-        ),
-    )
+    publish_index = _step_index(steps, lambda step: step.get("id") == "publish")
     assert (
         test_index
         < build_index
@@ -233,16 +232,35 @@ def test_reusable_workflow_runs_tests_build_and_smoke_before_guarded_publish():
     assert "${{ inputs.publish }}" in str(login["if"])
     assert "${{ inputs.publish }}" in str(guard["if"])
     assert "inputs.publish" in str(publish["if"])
-    assert "steps.guard.outputs.push_tags" in str(publish["if"])
+    assert "steps.guard.outputs.push_tags != ''" in str(publish["if"])
     assert guard.get("id") == "guard"
     assert publish.get("id") == "publish"
-    assert publish.get("with", {}).get("push") is True
-    publish_tags = str(publish.get("with", {}).get("tags", ""))
-    assert "steps.guard.outputs.push_tags" in publish_tags
-    assert "inputs.tags" in publish_tags
-    labels = str(publish.get("with", {}).get("labels", ""))
-    assert "org.opencontainers.image.revision=${{ inputs.revision }}" in labels
-    assert "org.opencontainers.image.source=" in labels
+    assert "uses" not in publish
+    publish_env = publish.get("env", {})
+    assert publish_env.get("PUSH_TAGS") == (
+        "${{ steps.guard.outputs.push_tags }}"
+    )
+
+    publish_run = str(publish.get("run", ""))
+    assert "set -euo pipefail" in publish_run
+    assert "afk-investigator:ci" in publish_run
+    assert "docker tag" in publish_run
+    assert "docker push" in publish_run
+    assert "docker build" not in publish_run
+    assert "docker/build-push-action" not in yaml.safe_dump(publish)
+    assert "docker image inspect" in publish_run
+    assert "{{.Id}}" in publish_run
+    assert "org.opencontainers.image.revision" in publish_run
+    assert "GITHUB_OUTPUT" in publish_run
+    assert "digest=" in publish_run
+    assert "sha256:" in publish_run
+
+    build_step = next(
+        step for step in steps if "docker build" in str(step.get("run", ""))
+    )
+    build_run = str(build_step.get("run", ""))
+    assert "org.opencontainers.image.revision=${IMAGE_REVISION}" in build_run
+    assert "org.opencontainers.image.source=${IMAGE_SOURCE}" in build_run
 
     for step in steps[login_index:]:
         if "if" in step:
@@ -269,13 +287,12 @@ def test_reusable_workflow_uses_builtin_short_lived_token_and_no_persisted_secre
         "password": "${{ github.token }}",
     }
 
-    build_push = next(
-        step
-        for step in steps
-        if str(step.get("uses", "")).startswith("docker/build-push-action@")
-    )
-    assert "build-args" not in build_push.get("with", {})
-    assert "secrets" not in build_push.get("with", {})
+    publish = next(step for step in steps if step.get("id") == "publish")
+    assert "uses" not in publish
+    publish_dump = yaml.safe_dump(publish)
+    assert "build-args" not in publish_dump
+    assert "secrets" not in publish_dump.lower()
+    assert "docker/build-push-action" not in text
 
     for forbidden in (
         "OPENAI_API_KEY",

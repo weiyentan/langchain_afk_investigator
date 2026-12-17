@@ -57,14 +57,13 @@ request, main-commit and release runs:
 - Steps always run in this order: check out `inputs.ref` with
   `persist-credentials: false`; set up Python 3.11; install the project and
   `pytest`; run `python -m pytest -q`; build the local neutral image
-  `afk-investigator:ci` with `docker build --file Dockerfile` and OCI labels
-  `org.opencontainers.image.revision=<inputs.revision>` and
+  `afk-investigator:ci` exactly once with `docker build --file Dockerfile`
+  and OCI labels `org.opencontainers.image.revision=<inputs.revision>` and
   `org.opencontainers.image.source=<github.server_url>/<github.repository>`;
   run `bash scripts/container-smoke.sh afk-investigator:ci`.
-- Publish steps occur only after the test suite, build and smoke check pass in
-  the same job, and every publish path is guarded by `inputs.publish`. For
-  `publish: false` none of login, guard, Docker Buildx setup or image push
-  runs.
+- Publish steps occur only after the test suite, local build and smoke check
+  pass in the same job, and every publish path is guarded by `inputs.publish`.
+  For `publish: false` none of login, guard or publish steps run.
 - The reusable workflow declares no `permissions` of its own and references no
   `secrets.*` values. It inherits the caller's `GITHUB_TOKEN` permissions, so
   the PR caller grants only `contents: read`, the main and release build
@@ -74,10 +73,16 @@ request, main-commit and release runs:
   username `${{ github.actor }}` and password `${{ github.token }}`. That is
   GitHub's built-in short-lived token, bounded by the caller's permissions; no
   long-lived personal access token or repository secret is used.
-- Image publication uses `docker/build-push-action@v6` with `push: true` only
-  when `inputs.publish` is true and the immutability guard reports tags to
-  publish. No credentials or model secrets are passed as build arguments or
-  baked into the image.
+- Image publication occurs only when `inputs.publish` is true and the
+  immutability guard reports tags to publish. The publish step does not
+  rebuild the image: it tags the smoke-tested local `afk-investigator:ci`
+  image for each tag, verifies with `docker image inspect` that the image ID
+  is unchanged and the `org.opencontainers.image.revision` label matches
+  `inputs.revision`, pushes each tag with `docker push`, verifies every push
+  reports the same `sha256` digest (failing closed on missing or disagreeing
+  digests), and writes `digest=<sha256:...>` to `$GITHUB_OUTPUT`. No
+  credentials or model secrets are passed as build arguments or baked into
+  the image.
 
 ## Pull request workflow
 
@@ -167,7 +172,8 @@ shared `.github/workflows/container-build-test.yml` with `publish: true`,
 `ghcr.io/${{ github.repository }}:${{ github.ref_name }}`. The shared workflow
 runs the repository tests, local image build and container smoke check before
 the immutability guard and push, publishes only the stable versioned tag
-(never `latest`) and exposes the published image digest as its workflow output.
+(never `latest`) from the same smoke-tested local image, and exposes the
+published image digest as its workflow output.
 A failed test, build, smoke check, guard check or publish fails the job and
 prevents promotion.
 
