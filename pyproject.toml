@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "afk-investigator"
+version = "0.1.0"
+description = "Versioned JSON contract and deterministic rules for read-only AFK run investigations"
+requires-python = ">=3.9"
+dependencies = ["jsonschema>=4.18"]
+
+[project.scripts]
+afk-investigator-validate = "afk_investigator.validate:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+afk_investigator = ["schemas/*.json"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

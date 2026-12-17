@@ -1,0 +1,21 @@
+{
+  "schema_version": "1.0",
+  "afk_run_id": "run-2026-001",
+  "evidence": [],
+  "execution_bindings": [],
+  "failure_stage": {
+    "status": "unknown",
+    "value": null,
+    "evidence_ids": []
+  },
+  "decision": {
+    "category": "unknown",
+    "recommended_action": "manual_review",
+    "advisory_only": true,
+    "authorizes_action": false,
+    "rule_id": "unknown.fail_closed",
+    "basis_evidence_ids": []
+  },
+  "source_states": [],
+  "uncertainties": []
+}

@@ -1,0 +1,219 @@
+# AFK Investigation JSON Contract 1.0
+
+This repository slice defines the machine-validated JSON contract and the
+deterministic AWX-facing decision rules for a read-only investigation of one
+AFK run. It contains no Gateway/AWX client, HTTP server, LangChain call,
+container build or state-changing action.
+
+The contract is versioned with `"schema_version": "1.0"`. The authoritative
+JSON Schema (Draft 2020-12) is:
+
+- `src/afk_investigator/schemas/contract-1.0.schema.json`
+
+It defines three document kinds under `$defs`: `request`, `response`, and
+`error` (the error/rejection document). Every object is strict
+(`additionalProperties: false`).
+
+## Request
+
+Exactly one field, the AFK run identity:
+
+```json
+{"afk_run_id": "run-2026-001"}
+```
+
+`afk_run_id` is a non-empty, non-whitespace string (max 256 characters). It is
+the only input; extra, missing, malformed or ambiguous input is rejected by the
+schema.
+
+## Response
+
+Required top-level fields:
+
+| Field | Meaning |
+| --- | --- |
+| `schema_version` | Constant `"1.0"`. |
+| `afk_run_id` | The investigated AFK run; must match every evidence identity and execution binding. |
+| `evidence` | Source-linked facts about the run or an execution. |
+| `execution_bindings` | Recorded association between the run, an execution, and a job or session. |
+| `failure_stage` | `{"status": "established"|"unknown", "value": "gateway"|"awx"|"afk_run"|"execution"|"none"|null, "evidence_ids": [...]}`. Unknown has `value: null`. |
+| `decision` | Deterministic advisory classification: `category`, `recommended_action`, `advisory_only: true`, `authorizes_action: false`, `rule_id`, sorted `basis_evidence_ids`. |
+| `source_states` | One state per queried source (`gateway`, `awx`). |
+| `uncertainties` | Explicit facts that are not established, missing, conflicting or ambiguous. |
+| `explanation` | Optional slot; may be absent, `null`, or `{"text", "provider"?, "model"?}`. Never read by the rules. |
+
+### Evidence
+
+Each evidence item includes `evidence_id`, `source` (`gateway` or `awx`),
+`source_link` (URI), `identity` (`afk_run_id` and `execution_id`; `null` for
+run-level facts), `observed_at` (RFC 3339 date-time), `fact_kind`,
+`fact_state`, and `fact_value`.
+
+- `fact_kind`: `run_status`, `execution_status`, `failure_stage`.
+- `fact_state`: `established`, `unknown`, `not_established`, `conflicting`,
+  `ambiguous`.
+- Only `fact_state: "established"` may have a non-null `fact_value` (validated
+  by the schema). Unsupported or non-established values cannot become a
+  confirmed fact.
+- `run_status` values: `succeeded`, `failed`, `running`, `pending`, `cancelled`.
+- `execution_status` values: `succeeded`, `failed`, `running`, `pending`,
+  `cancelled`, `timed_out`.
+- `failure_stage` values: `gateway`, `awx`, `afk_run`, `execution`, `none`.
+- `execution_status` evidence requires a non-null `execution_id`; `run_status`
+  requires `execution_id: null`.
+
+### Execution bindings
+
+`execution_bindings[]` has `binding_id`, `afk_run_id`, `execution_id`,
+`job_id`, `session_id`, `status` (`established`, `missing`, `unknown`,
+`conflicting`, `ambiguous`), `source`, `source_link`, and `evidence_ids`.
+An established binding requires at least one of `job_id`/`session_id`, a URI
+source link and at least one evidence reference. Non-established bindings must
+leave `job_id`, `session_id` and `source_link` null so no binding is guessed.
+
+### Three distinct absence/failure states
+
+The contract keeps these separate:
+
+1. **Source answered with no match**: `source_states[].status` is
+   `answered_no_match` (the source was reached and returned no matching
+   evidence).
+2. **Source unavailable/failed/timed out**: `source_states[].status` is
+   `unavailable`, `failed`, or `timed_out`.
+3. **Fact exists but is unknown or not established**: an evidence item has
+   `fact_state` `unknown`/`not_established`/`conflicting`/`ambiguous` with
+   `fact_value: null`, or an `uncertainties[]` entry records the topic and
+   state (`unknown`, `not_established`, `missing`, `conflicting`,
+   `ambiguous`).
+
+Missing, conflicting, ambiguous or non-established evidence is never rendered
+as a confirmed fact. Conflicting facts for the same subject and fact kind,
+conflicting bindings, conflicting source states and conflict/ambiguity markers
+all fail closed. The validator also recomputes `decision` and `failure_stage`
+from the response evidence; a response that claims a confirmed/healthy outcome
+over conflicting evidence is rejected.
+
+### Decision
+
+`decision` is a stable advisory classification, not an instruction to mutate
+AFK or AWX:
+
+- `no_failure_detected` → `no_action`
+- `failure_detected` → `inspect_failure`
+- `execution_timed_out` → `inspect_timeout`
+- `execution_in_progress` → `monitor_execution`
+- `insufficient_evidence` → `collect_missing_evidence`
+- `conflicting_evidence` → `manual_review`
+- `unknown` → `manual_review`
+
+`advisory_only` is always `true` and `authorizes_action` is always `false`
+(constrained by the schema and produced by every rule).
+
+### Error / rejection
+
+```json
+{
+  "schema_version": "1.0",
+  "error": {
+    "code": "invalid_request",
+    "kind": "rejection",
+    "message": "Request must contain only a non-empty afk_run_id string.",
+    "details": [{"field": "afk_run_id", "issue": "required"}]
+  }
+}
+```
+
+`code` is `invalid_request`, `unsupported_schema_version`, `not_found`, or
+`internal_error`; `kind` is `rejection` or `error`; optional `afk_run_id` and
+`details[]` (`field`, `issue`) are allowed. Extra fields such as raw stack
+traces are rejected.
+
+## Deterministic rule table
+
+Rules live in `src/afk_investigator/rules.py` and are pure Python: no network,
+model, filesystem, clock, random or write access. They inspect evidence,
+bindings, source states and uncertainties only; explanation is never an input.
+Tables are evaluated in priority order and the first matching rule wins:
+
+| Priority | `rule_id` | Condition | `category` | `recommended_action` |
+| --- | --- | --- | --- | --- |
+| 1 | `conflict.fail_closed` | Conflicting values for the same subject/kind, conflicting failure stages, conflicting/ambiguous bindings, source states or uncertainty markers. | `conflicting_evidence` | `manual_review` |
+| 2 | `unsupported.fail_closed` | Malformed or unsupported evidence/binding/uncertainty/source-state values. | `unknown` | `manual_review` |
+| 3 | `failure.detected` | Established failed execution, failed run or non-none failure stage. A failed execution remains failed even if another execution recovers the run. | `failure_detected` | `inspect_failure` |
+| 4 | `execution.timed_out` | Established timed-out execution. | `execution_timed_out` | `inspect_timeout` |
+| 5 | `source.unavailable` | Any source `unavailable`, `failed` or `timed_out`. | `insufficient_evidence` | `collect_missing_evidence` |
+| 6 | `evidence.unresolved` | Evidence is `unknown`/`not_established`, or an uncertainty is `unknown`/`not_established`/`missing`, or a binding is `missing`/`unknown`. | `unknown` | `manual_review` |
+| 7 | `source.no_match` | Any source answered `answered_no_match`. | `insufficient_evidence` | `collect_missing_evidence` |
+| 8 | `execution.in_progress` | Established `running`/`pending` execution or run, all queried sources `answered_with_match`, and no higher-priority condition. | `execution_in_progress` | `monitor_execution` |
+| 9 | `no_failure.clean` | All queried sources `answered_with_match`, no unresolved/conflicting/unsupported evidence, and all established status values are `succeeded`. | `no_failure_detected` | `no_action` |
+| 10 | `unknown.fail_closed` | Fallback for unsupported/insufficient combinations (including empty evidence). | `unknown` | `manual_review` |
+
+`basis_evidence_ids` is always sorted and de-duplicated, so rule output is
+independent of input list order. Repeating evaluation with the same evidence
+always yields the same decision and failure stage.
+
+### Failure stage derivation
+
+- Conflicting/unsupported/unknown conditions → `{"status": "unknown", "value": null, "evidence_ids": []}`.
+- Established explicit non-none `failure_stage` evidence → that value.
+- Established failed or timed-out execution → `execution`.
+- Established failed run without execution failure → `afk_run`.
+- All-status-succeeded clean investigation → `none`.
+- Otherwise (e.g. running/in-progress or insufficient evidence) → `unknown`.
+
+## ADR 0001 boundary
+
+Per `docs/adr/0001-deterministic-investigation-decisions.md`, deterministic
+rules — not LangChain or model output — select `decision.category`,
+`decision.recommended_action` and `failure_stage`. The optional `explanation`
+slot may be absent or null and is ignored by rule evaluation and validation.
+An explanation can neither change deterministic fields nor authorize an AFK/AWX
+state change; the schema pins `advisory_only: true` and
+`authorizes_action: false`, and validation recomputes the deterministic fields
+from evidence regardless of any supplied explanation.
+
+## Validation entry point
+
+Reusable Python API (`src/afk_investigator/validate.py`):
+
+- `validate_document(document, kind=None)` — returns the detected/validated
+  kind (`request`, `response`, `error`) or raises `ContractValidationError`.
+- `validation_errors(document, kind=None)` — returns a list of violation
+  strings (empty means valid).
+
+CLI:
+
+```bash
+PYTHONPATH=src python3 -m afk_investigator.validate fixtures/valid/*.json
+PYTHONPATH=src python3 -m afk_investigator.validate fixtures/invalid/*.json
+# Directory arguments are supported; process exits nonzero on any invalid file.
+PYTHONPATH=src python3 -m afk_investigator.validate fixtures/valid
+```
+
+After `pip install -e .`, `python -m afk_investigator.validate` and the
+`afk-investigator-validate` console script work without `PYTHONPATH`.
+
+Validation runs JSON Schema validation (including formats) and, for responses,
+semantic checks: run identity consistency, unique evidence/binding IDs, valid
+evidence references, one state per source, and deterministic equality of
+`decision` and `failure_stage`.
+
+## Fixtures and tests
+
+- `fixtures/valid/` — request, error and one response fixture for every
+  supported decision category/action, plus source-failure, no-match,
+  not-established, conflicting, empty and explanation-present responses.
+- `fixtures/invalid/` — extra-property, non-advisory decision, unknown source
+  state, mismatched run identity, missing error code, and a conflicting
+  evidence response falsely claiming `no_failure_detected`.
+- `scripts/generate_fixtures.py` — deterministic fixture generator.
+- `tests/test_contract.py` — covers every category/action, unknown and
+  insufficient paths, conflicts/ambiguity/unsupported input, source-failure
+  distinctions, failure-stage derivation, order-independent repeatability,
+  explanation isolation, invalid fixture rejection and CLI exit behavior.
+
+Run tests from the repository worktree root:
+
+```bash
+python3 -m pytest -q
+```

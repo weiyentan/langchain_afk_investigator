@@ -1,0 +1,7 @@
+{
+  "schema_version": "1.0",
+  "error": {
+    "kind": "rejection",
+    "message": "Missing code."
+  }
+}

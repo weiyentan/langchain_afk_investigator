@@ -1,0 +1,44 @@
+{
+  "schema_version": "1.0",
+  "afk_run_id": "run-2026-001",
+  "evidence": [
+    {
+      "evidence_id": "ev-gw-run",
+      "source": "gateway",
+      "source_link": "https://gateway.example.invalid/api/v1/afk-runs/run-2026-001",
+      "identity": {
+        "afk_run_id": "run-2026-001",
+        "execution_id": null
+      },
+      "observed_at": "2026-12-18T03:37:00Z",
+      "fact_kind": "run_status",
+      "fact_state": "established",
+      "fact_value": "succeeded"
+    }
+  ],
+  "execution_bindings": [],
+  "failure_stage": {
+    "status": "unknown",
+    "value": null,
+    "evidence_ids": []
+  },
+  "decision": {
+    "category": "insufficient_evidence",
+    "recommended_action": "collect_missing_evidence",
+    "advisory_only": true,
+    "authorizes_action": false,
+    "rule_id": "source.unavailable",
+    "basis_evidence_ids": []
+  },
+  "source_states": [
+    {
+      "source": "gateway",
+      "status": "answered_with_match"
+    },
+    {
+      "source": "awx",
+      "status": "timed_out"
+    }
+  ],
+  "uncertainties": []
+}
