@@ -283,7 +283,7 @@ Explanation guardrails:
 
 - The model is prompted to explain only the supplied deterministic JSON as plain text, with no invented facts, evidence IDs, source links, statuses or action claims.
 - Output is rejected (`failed` with the corresponding code) for tool/function calls (`tool_call_rejected`), empty or malformed/oversized/JSON-structured output (`empty_output`, `malformed_output`), contradicting or overriding deterministic fields (`decision_mismatch`), claiming or implying an action was taken/authorized (`action_claim`), or referencing `ev-...` IDs/URLs not present in the supplied evidence (`ungrounded_output`). Output longer than 8000 characters is rejected as `malformed_output`, not truncated. Negated statements such as "No action has been taken" are allowed.
-- Explanation output is validated against the response contract and a safe structured fallback is used if needed. Deterministic fields are snapshotted and restored defensively; only the explanation text is taken from the generator.
+- Explanation output is validated against the response contract and a safe structured fallback is used if needed. Deterministic fields are snapshotted and restored defensively; only the `explanation` field is populated from the generator's output.
 - The model has no tools, no write access and no retry loop. `advisory_only` remains `true` and `authorizes_action` remains `false`.
 
 ## Read-only and no-mutation guarantees
@@ -303,7 +303,7 @@ The root `Dockerfile` is a multi-stage build on `python:3.11-slim`:
 
 - **Builder stage:** copies only `pyproject.toml` and `src/`, creates `/opt/venv` and installs the project with its dependencies (including LangChain).
 - **Runtime stage:** copies only `/opt/venv`, creates and runs as non-root user `10001:10001` (`investigator`), sets `WORKDIR /app`, exposes port `8000`, and starts `uvicorn afk_investigator.api:app --host 0.0.0.0 --port 8000`.
-- The image contains no credentials, API keys, model secrets or repository metadata. `.dockerignore` excludes `.git`, `.status`, `.worktrees`, `.opencode`, `.env*`, keys/certificates, SSH/AWS/Netrc material, caches, tests, fixtures, docs, workflows, scripts and Markdown files from the build context.
+- The image contains no credentials, API keys, model secrets or repository metadata. `.dockerignore` excludes `.git`, `.status`, `.worktrees`, `.opencode`, `.env`, `.env.*`, keys/certificates, SSH/AWS/Netrc material, caches, tests, fixtures, docs, workflows, scripts and Markdown files from the build context.
 - Starting the image without runtime credentials is supported; `GET /healthz` returns HTTP 200 `{"status":"ok"}`.
 
 ### Shared build/test/smoke workflow
