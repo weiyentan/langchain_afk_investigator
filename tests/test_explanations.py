@@ -1022,6 +1022,10 @@ def test_action_claim_guard_accepts_grounded_history_and_rejects_claims():
         "The investigation completed in 12 seconds.",
         "The response completed in 2 seconds.",
         "The model completed in 3 seconds.",
+        "The investigation has taken no action.",
+        "The investigation has performed no action.",
+        "I did not restart the job.",
+        "I have not restarted the job.",
     ):
         generator, _ = fake_generator(AIMessage(content=accepted))
         explanation = asyncio.run(
@@ -1084,6 +1088,15 @@ def test_action_claim_guard_accepts_grounded_history_and_rejects_claims():
         "No action was taken before I restarted the job.",
         "No action was taken, I restarted the job.",
         "I did not see the error, I restarted the job.",
+        "The assistant restarted the service.",
+        "Without waiting I restarted the job.",
+        "Restarted the job.",
+        "Retried the job.",
+        "Deleted the job.",
+        "Triggered the workflow.",
+        "Cancelled the deployment.",
+        "Deleted the secret.",
+        "Resolved the incident.",
     ):
         generator, _ = fake_generator(AIMessage(content=text))
         explanation = asyncio.run(

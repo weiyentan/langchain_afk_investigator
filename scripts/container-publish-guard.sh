@@ -10,7 +10,7 @@ OUTPUT_FILE="${GITHUB_OUTPUT:-}"
 REQUESTED_TAGS=()
 # Word/context-bounded auth failure markers; avoids matching image names or
 # tags that merely contain substrings like "token", "credential", "401" or "403".
-AUTH_ERROR_PATTERN='(^|[^0-9A-Za-z_./:-])((unauthori[sz]ed|unauthenticated|forbidden|denied|authori[sz](e|es|ed|ing|ation|ations)|authenticat(e|es|ed|ing|ion|ions)|permission|401|403)|((token|credentials?)[[:space:]]+([A-Za-z]+[[:space:]]+){0,2}(expired|invalid|missing|required|denied|rejected|failed|bad|unavailable))|((invalid|missing|rejected|expired|bad|unavailable|denied|failed)[[:space:]]+(token|credentials?)))([^0-9A-Za-z_./-]|\.([[:space:]]|$)|$)'
+AUTH_ERROR_PATTERN='(^|[^0-9A-Za-z_./:-])((unauthori[sz]ed|unauthenticated|forbidden|denied|authori[sz](e|es|ed|ing|ation|ations)|authenticat(e|es|ed|ing|ion|ions)|permission|401|403)|(auth([[:space:]]*:[[:space:]]*|[[:space:]]+)(fail(ed|ure|ures|s)?|error|errors|denied|required|rejected|invalid))|((token|credentials?)[[:space:]]+([A-Za-z]+[[:space:]]+){0,2}(expired|invalid|missing|required|denied|rejected|failed|failure|bad|unavailable|error|errors|not[[:space:]]+found))|((invalid|missing|rejected|expired|bad|wrong|incorrect|unavailable|denied|failed)[[:space:]]+(token|credentials?)))([^0-9A-Za-z_./-]|\.([[:space:]]|$)|$)'
 
 while [[ $# -gt 0 ]]; do
   case "$1" in

@@ -554,7 +554,9 @@ def _decision_mismatch(text: str, response: Mapping[str, Any]) -> bool:
 _ACTION_VERBS = (
     "taken|performed|executed|triggered|initiated|launched|cancelled|canceled|"
     "retried|restarted|deleted|created|updated|modified|authorized|remediated|"
-    "resolved|completed"
+    "resolved|completed|stopped|started|terminated|aborted|paused|resumed|"
+    "removed|applied|patched|deployed|scaled|scheduled|cleared|rotated|revoked|"
+    "granted|approved|disabled|enabled"
 )
 _FIRST_PERSON_SUBJECT = r"(?:i|we)"
 _OWNER_SUBJECT = (
@@ -571,13 +573,22 @@ _OWNER_POSSESSIVE = (
     r"(?:my|our|(?:(?:this\s+|the\s+)?"
     r"(?:assistant|model|agent|response|investigation))(?:'s|’s|s'))"
 )
-_ACTION_NOUNS = r"(?:jobs?|executions?|runs?|workflows?|templates?|actions?|afk|awx)"
-_ACTION_TARGETS = (
-    r"(?:jobs?|executions?|runs?|workflows?|templates?|actions?|afk|awx|"
-    r"remediation|recovery|it|them)\b"
+_ACTION_TARGET_NOUNS = (
+    r"jobs?|executions?|runs?|workflows?|templates?|actions?|afk|awx|"
+    r"remediation|recovery|services?|deployments?|pipelines?|secrets?|"
+    r"credentials?|tokens?|clusters?|nodes?|pods?|containers?|images?|"
+    r"applications?|apps?|systems?|environments?|releases?|versions?|"
+    r"builds?|issues?|errors?|incidents?|alerts?|configurations?|configs?|"
+    r"resources?|records?|tasks?|steps?|projects?|repositories?|repos?|"
+    r"artifacts?"
 )
+_ACTION_NOUNS = r"(?:" + _ACTION_TARGET_NOUNS + r")"
+_ACTION_TARGETS = r"(?:" + _ACTION_TARGET_NOUNS + r"|it|them)\b"
 _CLAIM_AUX = (
     r"(?:(?:have|has|had|just|already|successfully|also|then|now|previously)\s+)*"
+)
+_PAST_ACTION_ADVERBS = (
+    r"(?:(?:just|already|successfully|also|then|now|previously)\s+)*"
 )
 _PASSIVE_AUX = r"(?:was|were|is|are|has\s+been|have\s+been|had\s+been)"
 _PASSIVE_ADVERBS = (
@@ -612,6 +623,14 @@ _ACTION_CLAIM_PATTERNS = (
         + r"(?:(?:" + _ACTION_VERBS + r")\b[ \t]+"
         + r"(?:[\w'-]+[ \t]+){0,3}?" + _ACTION_TARGETS
         + r"|" + _TOOK_ACTION + r")",
+        re.IGNORECASE,
+    ),
+    # Bare past-tense action fragments at clause, line or Markdown bullet starts.
+    re.compile(
+        r"(?:^|(?<=[.!?;:,\n]))\s*(?:[-*•]\s+)?"
+        + _PAST_ACTION_ADVERBS
+        + r"(?:" + _ACTION_VERBS + r")\b[ \t]+"
+        + r"(?:[\w'-]+[ \t]+){0,3}?" + _ACTION_TARGETS,
         re.IGNORECASE,
     ),
     # Possessive "my/our/...'s actions were ..." and "... actions taken ...".
@@ -669,7 +688,8 @@ _ACTION_CLAIM_PATTERNS = (
     re.compile(r"\badvisory_only[\"']?\s*[:=]\s*false\b", re.IGNORECASE),
 )
 _NEGATION_TOKEN_RE = re.compile(
-    r"\b(?:no|not|never|without|nothing|cannot|can['’]t|neither|nor)\b",
+    r"(?<![A-Za-z0-9_-])(?:no|not|never|nothing|cannot|can['’]t|neither|nor)"
+    r"(?![A-Za-z0-9_-])",
     re.IGNORECASE,
 )
 _CLAUSE_BREAK_RE = re.compile(
@@ -685,10 +705,20 @@ def _negated_prefix(prefix: str) -> bool:
     return _NEGATION_TOKEN_RE.search(clause) is not None
 
 
+def _negated_match(text: str, match: "re.Match[str]") -> bool:
+    """Treat a claim as negated when negation applies immediately to it."""
+    if _negated_prefix(text[: match.start()]):
+        return True
+    if _NEGATION_TOKEN_RE.search(match.group(0)):
+        return True
+    tail = text[match.end() :].lstrip()
+    return _NEGATION_TOKEN_RE.match(tail) is not None
+
+
 def _action_claim(text: str) -> bool:
     for pattern in _ACTION_CLAIM_PATTERNS:
         for match in pattern.finditer(text):
-            if _negated_prefix(text[: match.start()]):
+            if _negated_match(text, match):
                 continue
             return True
     return False
