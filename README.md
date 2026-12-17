@@ -1,0 +1,397 @@
+# AFK Run Investigator
+
+Read-only investigation service for a single AFK run. It gathers source-linked evidence from a Gateway and AWX, applies deterministic decision rules, and returns a versioned JSON contract response. Optional LangChain-generated explanations explain the result but never choose or change deterministic fields.
+
+**Boundary (ADR 0001):** decision categories, recommended actions and failure stage are selected only by deterministic rules. Explanations are advisory text; the contract pins `advisory_only: true` and `authorizes_action: false`. The service performs no AFK or AWX mutations and executes no actions.
+
+## Key capabilities
+
+- **Versioned JSON contract 1.0** (`src/afk_investigator/schemas/contract-1.0.schema.json`): strict request, response and error documents with re-usable schema + semantic validation (`afk_investigator.validate`).
+- **Deterministic rules** (`src/afk_investigator/rules.py`): pure-Python, priority-ordered rule table that computes `decision` and `failure_stage` from evidence, execution bindings, source states and uncertainties only. Explanation output is never an input.
+- **FastAPI HTTP API** (`src/afk_investigator/api.py`): `POST /v1/investigations` for one `afk_run_id` and `GET /healthz`. Responses are validated against the contract before returning.
+- **Read-only Gateway and AWX evidence**: one HTTP `GET` per configured source, with proven execution bindings and structured handling for missing, conflicting, ambiguous, failed, unavailable, timed-out and no-match evidence.
+- **Shared request budget**: one monotonic 60-second default budget bounds Gateway, AWX and optional explanation generation together. Partial source results are retained and failures degrade to structured states rather than failing the investigation.
+- **Optional LangChain explanations**: OpenAI, OpenCode Go and OpenRouter providers via `ChatOpenAI` with no tools, no retries, output guardrails and structured fallback (`ok` / `failed` / `unknown`). Unconfigured explanations return a structured `unknown`/`not_configured` state.
+- **Container and CI/CD**: multi-stage non-root image, PR build/test/smoke checks without publishing, immutable full-SHA GHCR tags on `main`, and validated semantic-version releases with digest-verified `latest` promotion.
+
+## Repository layout
+
+| Path | Purpose |
+| --- | --- |
+| `src/afk_investigator/` | Service package: `api.py`, `service.py`, `gateway.py`, `awx.py`, `rules.py`, `budget.py`, `explanations.py`, `validate.py`, `schemas/contract-1.0.schema.json`. |
+| `tests/` | Pytest suite, including local stub-server tests and recorded `tests/fixtures/gateway/` and `tests/fixtures/awx/` fixtures. |
+| `fixtures/valid/` | Valid request, error and response fixtures covering every decision category, source failure, no-match, unknown/not-established, conflicting, empty and explanation states. |
+| `fixtures/invalid/` | Deliberately invalid fixtures used to verify rejection behavior. |
+| `scripts/` | `generate_fixtures.py` (deterministic fixture generator), `container-smoke.sh`, `container-publish-guard.sh`, `validate_release_tag.py`. |
+| `docs/` | Contract, integration, deadline, explanation and container/release documentation; ADR in `docs/adr/`. |
+| `.github/workflows/` | Reusable container build/test/smoke workflow plus PR, main-commit and release workflows. |
+| `Dockerfile`, `.dockerignore` | Multi-stage image definition and build-context exclusions. |
+| `pyproject.toml` | Package metadata, dependencies, console scripts and pytest configuration. |
+| `GLOSSARY.md` | Domain language for AFK runs, executions, evidence, decisions and recommended actions. |
+
+## Quick start and local development
+
+Requires Python >= 3.9 (`pyproject.toml`); the container and CI use Python 3.11.
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install -e . pytest
+```
+
+### Run the API
+
+```bash
+export AFK_GATEWAY_BASE_URL="https://gateway.internal.example"
+export AFK_GATEWAY_TOKEN="..."  # inject from a secret store at runtime
+
+# After `pip install -e .`, either:
+afk-investigator-api
+# or directly via uvicorn:
+uvicorn afk_investigator.api:create_app --factory
+# or the module-level app:
+uvicorn afk_investigator.api:app
+```
+
+`afk-investigator-api` listens on `AFK_INVESTIGATOR_HOST` (default `127.0.0.1`) and `AFK_INVESTIGATOR_PORT` (default `8000`). The container starts `uvicorn afk_investigator.api:app --host 0.0.0.0 --port 8000`.
+
+Optional AWX evidence is enabled with the AWX runtime variables below. Without AWX configuration, only the Gateway is queried.
+
+### Example request and response outline
+
+```bash
+curl -sS -X POST http://127.0.0.1:8000/v1/investigations \
+  -H 'Content-Type: application/json' \
+  -d '{"afk_run_id": "run-2026-001"}'
+```
+
+`GET /healthz` returns HTTP 200 `{"status": "ok"}` without contacting any source.
+
+The request body must contain only a non-empty, non-whitespace `afk_run_id` (max 256 characters):
+
+```json
+{"afk_run_id": "run-2026-001"}
+```
+
+A successful HTTP 200 response is a contract 1.0 response document. The example below uses the response from `fixtures/valid/response_failure_detected.json` and adds the structured `unknown`/`not_configured` explanation state that API responses include when no explanation provider is configured:
+
+```json
+{
+  "schema_version": "1.0",
+  "afk_run_id": "run-2026-001",
+  "evidence": [
+    {
+      "evidence_id": "ev-gw-run",
+      "source": "gateway",
+      "source_link": "https://gateway.example.invalid/api/v1/afk-runs/run-2026-001",
+      "identity": {
+        "afk_run_id": "run-2026-001",
+        "execution_id": null
+      },
+      "observed_at": "2026-12-18T03:37:00Z",
+      "fact_kind": "run_status",
+      "fact_state": "established",
+      "fact_value": "succeeded"
+    },
+    {
+      "evidence_id": "ev-awx-exec-1",
+      "source": "awx",
+      "source_link": "https://awx.example.invalid/api/v2/jobs/101/",
+      "identity": {
+        "afk_run_id": "run-2026-001",
+        "execution_id": "exec-1"
+      },
+      "observed_at": "2026-12-18T03:37:00Z",
+      "fact_kind": "execution_status",
+      "fact_state": "established",
+      "fact_value": "failed"
+    },
+    {
+      "evidence_id": "ev-awx-exec-2",
+      "source": "awx",
+      "source_link": "https://awx.example.invalid/api/v2/jobs/102/",
+      "identity": {
+        "afk_run_id": "run-2026-001",
+        "execution_id": "exec-2"
+      },
+      "observed_at": "2026-12-18T03:37:00Z",
+      "fact_kind": "execution_status",
+      "fact_state": "established",
+      "fact_value": "succeeded"
+    }
+  ],
+  "execution_bindings": [
+    {
+      "binding_id": "binding-1",
+      "afk_run_id": "run-2026-001",
+      "execution_id": "exec-1",
+      "job_id": "job-101",
+      "session_id": null,
+      "status": "established",
+      "source": "awx",
+      "source_link": "https://awx.example.invalid/api/v2/jobs/job-101/",
+      "evidence_ids": ["ev-awx-exec-1"]
+    },
+    {
+      "binding_id": "binding-2",
+      "afk_run_id": "run-2026-001",
+      "execution_id": "exec-2",
+      "job_id": "job-102",
+      "session_id": null,
+      "status": "established",
+      "source": "awx",
+      "source_link": "https://awx.example.invalid/api/v2/jobs/job-102/",
+      "evidence_ids": ["ev-awx-exec-2"]
+    }
+  ],
+  "failure_stage": {
+    "status": "established",
+    "value": "execution",
+    "evidence_ids": ["ev-awx-exec-1"]
+  },
+  "decision": {
+    "category": "failure_detected",
+    "recommended_action": "inspect_failure",
+    "advisory_only": true,
+    "authorizes_action": false,
+    "rule_id": "failure.detected",
+    "basis_evidence_ids": ["ev-awx-exec-1"]
+  },
+  "source_states": [
+    {"source": "gateway", "status": "answered_with_match"},
+    {"source": "awx", "status": "answered_with_match"}
+  ],
+  "uncertainties": [],
+  "explanation": {
+    "text": "Explanation unavailable: The explanation provider is not configured. Deterministic evidence and advisory decision are unchanged.",
+    "status": "unknown",
+    "failure": {
+      "code": "not_configured",
+      "detail": "The explanation provider is not configured."
+    }
+  }
+}
+```
+
+See `docs/contract.md` for every field and value constraint.
+
+### Validate fixtures
+
+```bash
+# After `pip install -e .`:
+afk-investigator-validate fixtures/valid
+
+# Without installing (PYTHONPATH form shown in docs):
+PYTHONPATH=src python3 -m afk_investigator.validate fixtures/valid
+PYTHONPATH=src python3 -m afk_investigator.validate fixtures/valid/*.json
+
+# Confirm the intentionally invalid fixtures are rejected (expected nonzero exit):
+PYTHONPATH=src python3 -m afk_investigator.validate fixtures/invalid/*.json
+```
+
+Directory arguments are supported; the CLI exits nonzero if any file is invalid. `--kind {request,response,error}` can force the document kind when auto-detection is not desired. Validation runs JSON Schema checks (including formats) and, for responses, semantic checks: run identity consistency, unique evidence/binding IDs, valid evidence references, one state per source, and deterministic equality of `decision` and `failure_stage`.
+
+### Run tests
+
+```bash
+python3 -m pytest -q
+```
+
+Tests use local stub HTTP servers on `127.0.0.1`, recorded fixtures and injected transports/clocks; no live credentials are required.
+
+## Configuration
+
+All configuration is supplied at runtime through environment variables (or explicitly injected config/generator objects in tests and embedders). Nothing is committed or hardcoded.
+
+### Gateway
+
+| Variable | Meaning |
+| --- | --- |
+| `AFK_GATEWAY_BASE_URL` | Gateway base URL. Must be `http`/`https` with no userinfo, query or fragment; a trailing `/` is normalized away. Missing/invalid configuration produces a structured `failed` Gateway source state with no request. |
+| `AFK_GATEWAY_TOKEN` | Bearer credential. Sent only in the `Authorization` header; never returned, logged or included in errors or source links. |
+
+The Gateway per-source timeout defaults to 5 seconds (`GatewayConfig.timeout_seconds`, injectable; no environment variable). The effective timeout is `min(configured_source_timeout, remaining_shared_budget)`.
+
+### AWX
+
+| Variable | Meaning |
+| --- | --- |
+| `AFK_AWX_BASE_URL` | AWX API base URL. Must be `http`/`https` with no userinfo, query or fragment; trailing `/` normalized, optional path prefix preserved. |
+| `AFK_AWX_TOKEN` | Bearer credential. Sent only in the `Authorization` header; never returned, logged or included in errors or source links. |
+| `AFK_AWX_TIMEOUT_SECONDS` | Optional positive float per-source timeout; defaults to `5`. Invalid or non-positive values use the default. |
+
+If neither `AFK_AWX_BASE_URL` nor `AFK_AWX_TOKEN` is set, AWX is not queried and no `awx` entry is added to `source_states`. Partial or invalid AWX configuration (for example, a base URL without a token) is treated as an explicit `failed` AWX source state rather than silently omitted.
+
+### Shared request budget
+
+| Variable | Meaning |
+| --- | --- |
+| `AFK_INVESTIGATION_DEADLINE_SECONDS` | Positive finite whole-request budget in seconds; defaults to `60`. Invalid, non-finite, zero or negative values fall back to `60`. |
+
+One budget is created when a request is accepted and reused for Gateway, AWX and any later explanation step; starting a source or the model call never resets the deadline. Gateway and AWX run concurrently. When the deadline expires, pending work is cancelled, unfinished sources become structured `timed_out` states, and a contract-valid response is still returned. Sources that failed or timed out contribute `uncertainties`; evidence from any successful source is retained. No retries are issued.
+
+### Explanation providers
+
+| Variable | Meaning |
+| --- | --- |
+| `AFK_EXPLANATION_PROVIDER` | Provider selector: `openai`, `opencode_go`, `openrouter` or `none`. Normalization strips whitespace, lowercases, maps hyphens/spaces to underscores, maps `opencode` to `opencode_go`, and treats empty/`disabled`/`off` as `none`. |
+| `AFK_EXPLANATION_MODEL` | Model identifier supplied at runtime; required when a provider is selected. |
+| `OPENAI_BASE_URL` | OpenAI-compatible API base URL (`http`/`https`, no userinfo, query or fragment); required for `openai`. |
+| `OPENAI_API_KEY` | OpenAI runtime API key; never committed, returned or logged. |
+| `OPENCODE_GO_BASE_URL` | OpenCode Go API base URL; required for `opencode_go`. |
+| `OPENCODE_GO_API_KEY` | OpenCode Go runtime API key; never committed, returned or logged. |
+| `OPENROUTER_BASE_URL` | OpenRouter API base URL; required for `openrouter`. |
+| `OPENROUTER_API_KEY` | OpenRouter runtime API key; never committed, returned or logged. |
+
+Explanation behavior:
+
+- **Unconfigured:** when none of the eight explanation variables is present (and no config/generator is injected), no model or provider call is made and the response includes `explanation.status: "unknown"` with `failure.code: "not_configured"`; deterministic fields and evidence are unchanged.
+- **Any explanation variable present:** provider resolution runs. Explicit `none` (or `disabled`/`off`, or an empty value), or explanation variables present without `AFK_EXPLANATION_PROVIDER`, yields `unknown`/`not_configured`. An unrecognized provider or a missing/invalid model, base URL or API key yields `failed`/`invalid_configuration` rather than failing the investigation.
+- **Configured attempt:** the deterministic response is computed and validated first, then a deep copy is given to the explanation generator with the same shared budget. `ChatOpenAI` is built with the configured `base_url`, `api_key`, `model`, `temperature=0`, `max_retries=0`, no bound tools and a timeout equal to the remaining budget; the call is also bounded with `asyncio.wait_for` and cancelled at the deadline. If no budget remains, the model is not called and the explanation is `unknown`/`deadline_exceeded`.
+- **Provider fallback:** authentication failures, rate limits, provider errors, transport failures, timeouts, empty/malformed output and policy violations all become structured failure explanations with fixed sanitized details; the deterministic response fields remain unchanged. Provider base URLs and API keys are never returned or logged, and third-party HTTP client logging is suppressed during model calls.
+- **Failure codes:** `not_configured`, `invalid_configuration`, `credential_rejected`, `rate_limited`, `provider_error`, `unavailable`, `timed_out`, `deadline_exceeded`, `empty_output`, `malformed_output`, `policy_violation`, `decision_mismatch`, `action_claim`, `tool_call_rejected`, `ungrounded_output`, `unexpected_error`.
+- **Response shape:** `explanation` has `text`, optional `provider`/`model`, and `status` (`ok`, `failed` or `unknown`). `failure` (`code`, `detail`) is required for `failed`/`unknown` and forbidden for `ok`. API responses always include `status`; the schema also allows the explanation slot to be absent or `null` and accepts a status-less explanation object for backward compatibility (see `docs/explanations.md` and the contract schema).
+
+### Service process settings
+
+| Variable | Meaning |
+| --- | --- |
+| `AFK_INVESTIGATOR_HOST` | Host for the `afk-investigator-api` console entry; default `127.0.0.1`. |
+| `AFK_INVESTIGATOR_PORT` | Port for the `afk-investigator-api` console entry; default `8000`. |
+
+## Deterministic decisions and explanation guardrails
+
+The rule table is evaluated in priority order and the first matching rule wins. `basis_evidence_ids` is always sorted and de-duplicated, so evaluation is repeatable and independent of input list order.
+
+| Priority | `rule_id` | Category | Recommended action |
+| --- | --- | --- | --- |
+| 1 | `conflict.fail_closed` | `conflicting_evidence` | `manual_review` |
+| 2 | `unsupported.fail_closed` | `unknown` | `manual_review` |
+| 3 | `failure.detected` | `failure_detected` | `inspect_failure` |
+| 4 | `execution.timed_out` | `execution_timed_out` | `inspect_timeout` |
+| 5 | `source.unavailable` | `insufficient_evidence` | `collect_missing_evidence` |
+| 6 | `evidence.unresolved` | `unknown` | `manual_review` |
+| 7 | `source.no_match` | `insufficient_evidence` | `collect_missing_evidence` |
+| 8 | `execution.in_progress` | `execution_in_progress` | `monitor_execution` |
+| 9 | `no_failure.clean` | `no_failure_detected` | `no_action` |
+| 10 | `unknown.fail_closed` | `unknown` | `manual_review` |
+
+A failed execution remains failed even if a later execution recovers the run. A no-match is never reported as `no_failure_detected`. Conflicting, ambiguous, malformed or unsupported evidence fails closed. The validator recomputes both `decision` and `failure_stage` from response evidence and rejects responses that disagree or claim a clean outcome over conflicting evidence.
+
+Explanation guardrails:
+
+- The model is prompted to explain only the supplied deterministic JSON as plain text, with no invented facts, evidence IDs, source links, statuses or action claims.
+- Output is rejected (`failed` with the corresponding code) for tool/function calls (`tool_call_rejected`), empty or malformed/oversized/JSON-structured output (`empty_output`, `malformed_output`), contradicting or overriding deterministic fields (`decision_mismatch`), claiming or implying an action was taken/authorized (`action_claim`), or referencing `ev-...` IDs/URLs not present in the supplied evidence (`ungrounded_output`). Output longer than 8000 characters is rejected as `malformed_output`, not truncated. Negated statements such as "No action has been taken" are allowed.
+- Explanation output is validated against the response contract and a safe structured fallback is used if needed. Deterministic fields are snapshotted and restored defensively; only the explanation text is taken from the generator.
+- The model has no tools, no write access and no retry loop. `advisory_only` remains `true` and `authorizes_action` remains `false`.
+
+## Read-only and no-mutation guarantees
+
+- Gateway issues exactly `GET <base>/api/v1/afk-runs/<encoded afk_run_id>`; AWX issues exactly `GET <base>/api/v2/jobs/?afk_run_id=<encoded afk_run_id>`.
+- Only `GET` is ever sent. There is no code path to create, launch, retry, cancel, edit or delete any AFK or AWX resource.
+- `afk_run_id` is percent-encoded (path segments also encode dots) and caller input cannot supply a URL, path, header, credential or HTTP method.
+- Redirects are not followed and environment proxies are ignored (`follow_redirects=False`, `trust_env=False`) so bearer tokens cannot be forwarded elsewhere.
+- Source links are constructed only from the configured base URL and encoded identifiers; URLs from upstream responses are never trusted.
+- The explanation model receives no tools and cannot authorize or perform actions.
+
+## Container and CI/CD
+
+### Container image
+
+The root `Dockerfile` is a multi-stage build on `python:3.11-slim`:
+
+- **Builder stage:** copies only `pyproject.toml` and `src/`, creates `/opt/venv` and installs the project with its dependencies (including LangChain).
+- **Runtime stage:** copies only `/opt/venv`, creates and runs as non-root user `10001:10001` (`investigator`), sets `WORKDIR /app`, exposes port `8000`, and starts `uvicorn afk_investigator.api:app --host 0.0.0.0 --port 8000`.
+- The image contains no credentials, API keys, model secrets or repository metadata. `.dockerignore` excludes `.git`, `.status`, `.worktrees`, `.opencode`, `.env*`, keys/certificates, SSH/AWS/Netrc material, caches, tests, fixtures, docs, workflows, scripts and Markdown files from the build context.
+- Starting the image without runtime credentials is supported; `GET /healthz` returns HTTP 200 `{"status":"ok"}`.
+
+### Shared build/test/smoke workflow
+
+`.github/workflows/container-build-test.yml` is triggered only by `workflow_call` and is the single definition used by PR, main and release runs. Inputs are `ref`, `revision`, `publish` (default `false`) and `tags`; outputs are `digest` and `image_tags`. In order, one job:
+
+1. Checks out `inputs.ref` with `persist-credentials: false`.
+2. Sets up Python 3.11, installs the project and `pytest`, and runs `python -m pytest -q`.
+3. Builds `afk-investigator:ci` locally exactly once from `Dockerfile` with OCI labels `org.opencontainers.image.revision=<inputs.revision>` and `org.opencontainers.image.source=<github.server_url>/<github.repository>`.
+4. Runs `bash scripts/container-smoke.sh afk-investigator:ci`.
+5. Only after tests, build and smoke pass in the same job, and only when `inputs.publish` is true, logs in to GHCR, runs the immutability guard and publishes from that same smoke-tested image.
+
+The reusable workflow declares no `permissions` and references no `secrets.*`; it inherits the caller's `GITHUB_TOKEN` permissions. Registry login uses `docker/login-action@v3` with `ghcr.io`, `github.actor` and the built-in short-lived `github.token` (no long-lived PAT or repository secret). No credentials are passed as build arguments or baked into the image.
+
+**Single-build, smoke-tested artifact guarantee:** the publish step never rebuilds. It tags the local `afk-investigator:ci` image for each requested tag, verifies with `docker image inspect` that the image ID is unchanged and the revision label matches `inputs.revision`, pushes each tag, verifies every push reports the same `sha256` digest (failing closed on missing or disagreeing digests), verifies the image was unchanged during publication, and writes `digest=<sha256:...>` to `$GITHUB_OUTPUT`.
+
+### Pull request workflow
+
+`.github/workflows/pr-container.yml` triggers only on `pull_request` (never `pull_request_target` or `push`), declares only `permissions: contents: read`, and calls the shared workflow with `ref`/`revision` set to `${{ github.event.pull_request.head.sha }}` and `publish: false`. It has no registry login, no push, no `packages: write`, no `secrets.*` references and no build/test steps of its own. Fork PRs follow the same path without registry credentials; PR builds never create or move `latest` or version tags. PR checks cover tests, build and smoke; the immutability guard and publish steps are skipped (`publish: false`), and on publish-enabled runs failures in the guard or publish steps fail the job.
+
+### Main commit publishing workflow
+
+`.github/workflows/main-container.yml` triggers only on `push` to `main`, with `permissions: contents: read` and `packages: write`, and concurrency keyed to repository + commit SHA (`cancel-in-progress: false`). It calls the shared workflow with `ref` and `revision` set to `${{ github.sha }}` and `tags: ghcr.io/${{ github.repository }}:${{ github.sha }}`. It publishes only the immutable full 40-character commit SHA tag and never creates or moves `latest`, branch aliases or version tags.
+
+### Release workflow, tag validation and `latest` promotion
+
+`.github/workflows/release-container.yml` is the only workflow that creates semantic-version tags or moves `latest`. It triggers on all tag pushes (`tags: ["**"]`), serializes per tag with `cancel-in-progress: false`, and runs:
+
+1. **`validate`** (`permissions: contents: read`): checks out the tagged commit with full history (`fetch-depth: 0`, `persist-credentials: false`) and fetches `origin/main`. It extracts the validator from the trusted `origin/main` tree via `git show origin/main:scripts/validate_release_tag.py` into a temporary runner path and runs that copy with `--repo .`, rather than executing code from the tagged checkout. The validator accepts only stable semantic-version tags matching `^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$` (no leading zeros, pre-release suffixes such as `-rc.1`/`-beta`, or build metadata such as `+build`) and uses `git merge-base --is-ancestor` to verify the tagged commit is reachable from `origin/main`. Malformed or off-main tags fail before any build or publish.
+2. **`build-test-publish`** (`needs: validate`; `contents: read`, `packages: write`): calls the shared workflow with `publish: true`, `ref`/`revision` set to `${{ github.sha }}`, and `tags: ghcr.io/${{ github.repository }}:${{ github.ref_name }}`. Tests, local build, smoke check and guard run before publishing only the versioned tag (never `latest`) from the smoke-tested image; the published digest is exposed as a workflow output.
+3. **`promote-latest`** (`needs: build-test-publish`; `permissions: packages: write` only): logs in to GHCR with the built-in actor/token, reads the published digest (or resolves the digest of the existing versioned image on an idempotent retry where republishing was skipped), verifies the digest format and that the versioned tag resolves to that digest, runs `docker buildx imagetools create -t ghcr.io/<owner>/<repo>:latest ghcr.io/<owner>/<repo>@<digest>`, and verifies `latest` resolves to the exact same digest. A missing, invalid or mismatched digest fails promotion.
+
+### Immutability guard
+
+`scripts/container-publish-guard.sh` runs after tests/smoke and GHCR login, before any push. Given `--revision` and one or more tags, it inspects each tag's `org.opencontainers.image.revision` label via `docker buildx imagetools inspect --platform ${GUARD_INSPECT_PLATFORM:-linux/amd64}`:
+
+- Tag absent: added to `push_tags`, `should_publish=true`.
+- Tag exists with the same revision: skipped idempotently (`skip_tags`), not republished.
+- Tag exists with a different revision, no revision label, or inspect fails unexpectedly: exits nonzero and emits no push tags; a batch with any conflicting tag publishes nothing.
+- Writes `should_publish`, `push_tags` and `skip_tags` to `GITHUB_OUTPUT` (or stdout without it).
+
+## Testing and validation
+
+```bash
+# Repository test suite (uses pythonpath = ["src"], testpaths = ["tests"] from pyproject.toml)
+python3 -m pytest -q
+
+# Fixture validation
+PYTHONPATH=src python3 -m afk_investigator.validate fixtures/valid
+# or after `pip install -e .`:
+afk-investigator-validate fixtures/valid
+
+# Local container build and smoke check (no credentials required)
+docker build --file Dockerfile --tag afk-investigator:ci .
+bash scripts/container-smoke.sh afk-investigator:ci
+# Optional host port (default 18080):
+bash scripts/container-smoke.sh afk-investigator:ci 18080
+```
+
+- `scripts/container-smoke.sh` runs the image detached with no credential environment variables, polls `GET http://127.0.0.1:<port>/healthz` until HTTP 200 with JSON `{"status":"ok"}`, prints container logs on failure, and always removes the container. Optional script variables: `CONTAINER_SMOKE_TIMEOUT_SECONDS` (positive integer, default `30`) and `CONTAINER_SMOKE_POLL_INTERVAL_SECONDS` (positive number, default `1`).
+- The optional live-provider test in `tests/test_explanations.py::test_optional_live_provider_explanation_check` is skipped unless `AFK_EXPLANATION_LIVE_TEST=1` and a valid runtime provider configuration (`AFK_EXPLANATION_PROVIDER`, `AFK_EXPLANATION_MODEL`, the selected provider's `*_BASE_URL` and `*_API_KEY`) are present. All other explanation tests use local OpenAI-compatible stubs and fake chain hooks.
+- Gateway and AWX tests use recorded fixtures served by local stub HTTP servers/transports and injected clocks; no live credentials are used.
+- `scripts/validate_release_tag.py` can be run locally against a tag and commit SHA (`--tag`, `--sha`, `--main-ref`, `--repo`, or `GITHUB_REF_NAME`/`GITHUB_SHA` defaults) to check the stable semver format and main ancestry.
+
+## Security notes
+
+- **Secret redaction:** Gateway, AWX and provider tokens/API keys are read only from runtime configuration, excluded from config `repr`, used only in the `Authorization` header (for Gateway/AWX), and never placed in response bodies, contract errors, source links, uncertainty details, logs or exception text. Logs contain fixed messages; raw upstream bodies, exception text and stack traces are never copied into results or errors.
+- **URL safety:** Base URLs with userinfo, query or fragment are rejected. Redirects are not followed and environment proxies are ignored. Source links are built only from configured base URLs and encoded identifiers.
+- **Bounded input and errors:** Request bodies are capped at 64 KiB (`MAX_REQUEST_BODY_BYTES`) and oversized bodies get HTTP 413 with `invalid_request`/`body_too_large`. Malformed JSON, invalid UTF-8, duplicate JSON object keys and non-standard constants get HTTP 400; schema failures and unexpected query parameters get HTTP 422. Rejection details are bounded to 20 entries (`MAX_REQUEST_DETAILS`) and field names truncated to 64 characters. API docs/OpenAPI/Swagger/ReDoc endpoints are disabled. Unexpected failures return HTTP 500 `internal_error` with the fixed message `Internal server error.` and no internal detail. Missing, malformed or ambiguous input makes zero Gateway/AWX requests.
+- **Error documents:** contract `error.code` is one of `invalid_request`, `unsupported_schema_version`, `not_found`, `internal_error`; `kind` is `rejection` or `error`; only optional `afk_run_id` and bounded `details[]` (`field`, `issue`) are allowed. Extra fields such as raw stack traces are rejected by the schema.
+- **Fork-safe workflows and least privilege:** PR workflow runs only on `pull_request` with `contents: read`, no registry credentials, no publish and no repository secrets. Main/release workflows receive `packages: write` only where publishing requires it; promotion has only `packages: write`. Checkout uses `persist-credentials: false`; publish guards verify immutability; release validation executes only the validator from trusted `origin/main`; no `continue-on-error` or publish-before-test paths exist.
+- **No credential-bearing image:** The Dockerfile has no secret `ARG`/`ENV` values and copies only `pyproject.toml`, `src/`, and the built virtual environment; `.dockerignore` excludes credential material.
+
+## Limitations and out of scope
+
+- **Advisory only:** investigations never mutate AFK or AWX state, never execute recommended actions and never grant the explanation model tools or write access. `authorizes_action` is always `false`.
+- **One run per request:** the only request input is a single `afk_run_id`; there is no batch or listing API and no caller-supplied URL, header, credential or query parameters.
+- **Read-only, bounded lookups:** one GET per configured source, no retries, no redirects; AWX uses a single-page assumed response shape and does not follow pagination (`next` links are not followed in this slice).
+- **Model output is not authoritative:** explanation generation may fail or be unconfigured; deterministic fields are already final and are preserved in structured fallback states. Newly recognized failure patterns require an explicit deterministic rule update (trade-off documented in ADR 0001).
+- **Container/release scope:** automatic GitHub Releases/changelogs, source version bumps, deployment to a runtime environment, pre-release channels and additional investigator API features are out of scope. PR builds never publish; failed, malformed or off-main release tags publish nothing and never move `latest`.
+
+## Documentation index
+
+- [`GLOSSARY.md`](GLOSSARY.md) — domain language (AFK run, execution, execution binding, investigation, evidence, failure stage, decision category, recommended action).
+- [`docs/adr/0001-deterministic-investigation-decisions.md`](docs/adr/0001-deterministic-investigation-decisions.md) — why decision categories stay deterministic and LangChain only explains.
+- [`docs/contract.md`](docs/contract.md) — JSON contract 1.0, request/response/error documents, evidence and bindings, deterministic rule table, failure-stage derivation and validator.
+- [`docs/gateway-integration.md`](docs/gateway-integration.md) — FastAPI endpoints, Gateway runtime configuration, read-only request, wire shape, response mapping and HTTP/source-state handling.
+- [`docs/awx-integration.md`](docs/awx-integration.md) — AWX runtime configuration, read-only job lookup, status mapping, execution-binding proof and conflict/missing/ambiguous handling.
+- [`docs/deadline-and-degradation.md`](docs/deadline-and-degradation.md) — shared request budget, concurrent sources, cancellation, timeout states, degradation/absence states and remaining-budget contract.
+- [`docs/explanations.md`](docs/explanations.md) — LangChain providers, configuration, response shape, failure codes, fallback flow, explanation-only guard and tests.
+- [`docs/container-builds.md`](docs/container-builds.md) — multi-stage image, shared reusable workflow, PR/main/release workflows, tag validation, immutability guard, digest-based `latest` promotion and local smoke checks.
