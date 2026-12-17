@@ -10,6 +10,11 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from .awx import AwxClient, AwxConfig
+from .budget import (
+    RequestBudget,
+    deadline_seconds_from_env,
+    normalize_deadline_seconds,
+)
 from .gateway import GatewayClient, GatewayConfig
 from .service import (
     DEFAULT_REJECTION_MESSAGE,
@@ -84,6 +89,9 @@ def create_app(
     clock: Optional[Callable[[], str]] = None,
     transport: Optional[Any] = None,
     awx_transport: Optional[Any] = None,
+    deadline_seconds: Optional[float] = None,
+    monotonic_clock: Optional[Callable[[], float]] = None,
+    budget_factory: Optional[Callable[[], RequestBudget]] = None,
 ) -> FastAPI:
     """Create the service application with runtime Gateway and AWX configuration."""
     if client is None:
@@ -104,7 +112,18 @@ def create_app(
             else None
         )
 
-    service = InvestigationService(gateway_client, awx_client=resolved_awx_client)
+    resolved_deadline_seconds = (
+        normalize_deadline_seconds(deadline_seconds)
+        if deadline_seconds is not None
+        else deadline_seconds_from_env()
+    )
+    service = InvestigationService(
+        gateway_client,
+        awx_client=resolved_awx_client,
+        deadline_seconds=resolved_deadline_seconds,
+        monotonic_clock=monotonic_clock,
+        budget_factory=budget_factory,
+    )
     app = FastAPI(
         title="AFK Investigator",
         version="0.1.0",
@@ -113,6 +132,7 @@ def create_app(
         openapi_url=None,
     )
     app.state.investigation_service = service
+    app.state.deadline_seconds = resolved_deadline_seconds
 
     @app.exception_handler(Exception)
     async def unhandled_error_handler(request: Request, exc: Exception) -> JSONResponse:
@@ -125,6 +145,7 @@ def create_app(
 
     @app.post("/v1/investigations")
     async def create_investigation(request: Request) -> JSONResponse:
+        budget = service.create_budget()
         if request.query_params:
             details = [
                 {
@@ -167,7 +188,8 @@ def create_app(
                 ),
             )
         try:
-            response = service.investigate(payload)
+            context = await service.investigate_with_context(payload, budget=budget)
+            response = context.response
         except InvalidInvestigationRequest as exc:
             return JSONResponse(status_code=exc.status_code, content=exc.error_document)
         except ContractValidationError:

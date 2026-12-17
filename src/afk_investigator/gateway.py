@@ -7,6 +7,7 @@ errors or logs.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import re
@@ -16,6 +17,8 @@ from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Tupl
 from urllib.parse import quote, urlsplit, urlunsplit
 
 import httpx
+
+from .budget import RequestBudget, resolve_timeout
 
 logger = logging.getLogger(__name__)
 
@@ -374,42 +377,9 @@ class GatewayClient:
             else self.config.timeout_seconds
         )
 
-    def fetch_run(self, afk_run_id: str) -> GatewayFetchResult:
-        base_url = normalize_base_url(self.config.base_url)
-        if base_url is None:
-            logger.warning(
-                "Gateway request skipped: base URL is not configured or invalid"
-            )
-            return _failure(
-                "failed", "Gateway base URL is not configured or invalid."
-            )
-        if not _valid_token(self.config.token):
-            logger.warning("Gateway request skipped: credentials are not configured")
-            return _failure("failed", "Gateway credentials are not configured.")
-
-        url = build_run_url(base_url, afk_run_id)
-        headers = {
-            "Authorization": "Bearer {}".format(self.config.token),
-            "Accept": "application/json",
-        }
-        try:
-            with httpx.Client(
-                transport=self._transport,
-                timeout=httpx.Timeout(float(self._timeout_seconds)),
-                follow_redirects=False,
-                trust_env=False,
-            ) as http_client:
-                response = http_client.get(url, headers=headers)
-        except httpx.TimeoutException:
-            logger.warning("Gateway request timed out")
-            return _failure("timed_out", "Gateway request timed out.")
-        except httpx.RequestError:
-            logger.warning("Gateway request failed before a response was received")
-            return _failure("unavailable", "Gateway could not be reached.")
-        except Exception:
-            logger.warning("Gateway request failed unexpectedly")
-            return _failure("failed", "Gateway request failed.")
-
+    def _map_response(
+        self, response: httpx.Response, base_url: str, afk_run_id: str
+    ) -> GatewayFetchResult:
         status_code = response.status_code
         if status_code == 404:
             return GatewayFetchResult(
@@ -440,3 +410,100 @@ class GatewayClient:
                 "failed", "Gateway returned a response that was not valid JSON."
             )
         return _map_wire_payload(afk_run_id, base_url, payload, self._now)
+
+    def fetch_run(
+        self, afk_run_id: str, *, budget: Optional[RequestBudget] = None
+    ) -> GatewayFetchResult:
+        base_url = normalize_base_url(self.config.base_url)
+        if base_url is None:
+            logger.warning(
+                "Gateway request skipped: base URL is not configured or invalid"
+            )
+            return _failure(
+                "failed", "Gateway base URL is not configured or invalid."
+            )
+        if not _valid_token(self.config.token):
+            logger.warning("Gateway request skipped: credentials are not configured")
+            return _failure("failed", "Gateway credentials are not configured.")
+
+        timeout_seconds = resolve_timeout(self._timeout_seconds, budget)
+        if timeout_seconds is None:
+            logger.warning("Gateway request skipped: request deadline exceeded")
+            return _failure("timed_out", "Gateway request timed out.")
+
+        url = build_run_url(base_url, afk_run_id)
+        headers = {
+            "Authorization": "Bearer {}".format(self.config.token),
+            "Accept": "application/json",
+        }
+        try:
+            with httpx.Client(
+                transport=self._transport,
+                timeout=httpx.Timeout(float(timeout_seconds)),
+                follow_redirects=False,
+                trust_env=False,
+            ) as http_client:
+                response = http_client.get(url, headers=headers)
+        except httpx.TimeoutException:
+            logger.warning("Gateway request timed out")
+            return _failure("timed_out", "Gateway request timed out.")
+        except httpx.RequestError:
+            logger.warning("Gateway request failed before a response was received")
+            return _failure("unavailable", "Gateway could not be reached.")
+        except Exception:
+            logger.warning("Gateway request failed unexpectedly")
+            return _failure("failed", "Gateway request failed.")
+        return self._map_response(response, base_url, afk_run_id)
+
+    async def fetch_run_async(
+        self, afk_run_id: str, *, budget: Optional[RequestBudget] = None
+    ) -> GatewayFetchResult:
+        base_url = normalize_base_url(self.config.base_url)
+        if base_url is None:
+            logger.warning(
+                "Gateway request skipped: base URL is not configured or invalid"
+            )
+            return _failure(
+                "failed", "Gateway base URL is not configured or invalid."
+            )
+        if not _valid_token(self.config.token):
+            logger.warning("Gateway request skipped: credentials are not configured")
+            return _failure("failed", "Gateway credentials are not configured.")
+
+        timeout_seconds = resolve_timeout(self._timeout_seconds, budget)
+        if timeout_seconds is None:
+            logger.warning("Gateway request skipped: request deadline exceeded")
+            return _failure("timed_out", "Gateway request timed out.")
+
+        url = build_run_url(base_url, afk_run_id)
+        headers = {
+            "Authorization": "Bearer {}".format(self.config.token),
+            "Accept": "application/json",
+        }
+
+        async def _send() -> httpx.Response:
+            async with httpx.AsyncClient(
+                transport=self._transport,
+                timeout=httpx.Timeout(float(timeout_seconds)),
+                follow_redirects=False,
+                trust_env=False,
+            ) as http_client:
+                return await http_client.get(url, headers=headers)
+
+        try:
+            response = await asyncio.wait_for(_send(), timeout=timeout_seconds)
+        except asyncio.TimeoutError:
+            logger.warning("Gateway request timed out")
+            return _failure("timed_out", "Gateway request timed out.")
+        except httpx.TimeoutException:
+            logger.warning("Gateway request timed out")
+            return _failure("timed_out", "Gateway request timed out.")
+        except httpx.RequestError:
+            logger.warning("Gateway request failed before a response was received")
+            return _failure("unavailable", "Gateway could not be reached.")
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning("Gateway request failed unexpectedly")
+            return _failure("failed", "Gateway request failed.")
+        return self._map_response(response, base_url, afk_run_id)

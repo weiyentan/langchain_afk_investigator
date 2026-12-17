@@ -8,6 +8,7 @@ declares the requested AFK run and an execution identity.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 from dataclasses import dataclass, field
@@ -16,6 +17,7 @@ from urllib.parse import quote
 
 import httpx
 
+from .budget import RequestBudget, resolve_timeout
 from .gateway import (
     DEFAULT_TIMEOUT_SECONDS,
     _encode_segment,
@@ -300,38 +302,9 @@ class AwxClient:
             else self.config.timeout_seconds
         )
 
-    def fetch_run(self, afk_run_id: str) -> AwxFetchResult:
-        base_url = normalize_base_url(self.config.base_url)
-        if base_url is None:
-            logger.warning("AWX request skipped: base URL is not configured or invalid")
-            return _failure("failed", "AWX base URL is not configured or invalid.")
-        if not _valid_token(self.config.token):
-            logger.warning("AWX request skipped: credentials are not configured")
-            return _failure("failed", "AWX credentials are not configured.")
-
-        url = build_jobs_url(base_url, afk_run_id)
-        headers = {
-            "Authorization": "Bearer {}".format(self.config.token),
-            "Accept": "application/json",
-        }
-        try:
-            with httpx.Client(
-                transport=self._transport,
-                timeout=httpx.Timeout(float(self._timeout_seconds)),
-                follow_redirects=False,
-                trust_env=False,
-            ) as http_client:
-                response = http_client.get(url, headers=headers)
-        except httpx.TimeoutException:
-            logger.warning("AWX request timed out")
-            return _failure("timed_out", "AWX request timed out.")
-        except httpx.RequestError:
-            logger.warning("AWX request failed before a response was received")
-            return _failure("unavailable", "AWX could not be reached.")
-        except Exception:
-            logger.warning("AWX request failed unexpectedly")
-            return _failure("failed", "AWX request failed.")
-
+    def _map_response(
+        self, response: httpx.Response, base_url: str, afk_run_id: str
+    ) -> AwxFetchResult:
         status_code = response.status_code
         if status_code == 404:
             return AwxFetchResult(
@@ -365,3 +338,92 @@ class AwxClient:
                 "failed", "AWX returned a response that was not valid JSON."
             )
         return _map_wire_payload(afk_run_id, base_url, payload, self._now)
+
+    def fetch_run(
+        self, afk_run_id: str, *, budget: Optional[RequestBudget] = None
+    ) -> AwxFetchResult:
+        base_url = normalize_base_url(self.config.base_url)
+        if base_url is None:
+            logger.warning("AWX request skipped: base URL is not configured or invalid")
+            return _failure("failed", "AWX base URL is not configured or invalid.")
+        if not _valid_token(self.config.token):
+            logger.warning("AWX request skipped: credentials are not configured")
+            return _failure("failed", "AWX credentials are not configured.")
+
+        timeout_seconds = resolve_timeout(self._timeout_seconds, budget)
+        if timeout_seconds is None:
+            logger.warning("AWX request skipped: request deadline exceeded")
+            return _failure("timed_out", "AWX request timed out.")
+
+        url = build_jobs_url(base_url, afk_run_id)
+        headers = {
+            "Authorization": "Bearer {}".format(self.config.token),
+            "Accept": "application/json",
+        }
+        try:
+            with httpx.Client(
+                transport=self._transport,
+                timeout=httpx.Timeout(float(timeout_seconds)),
+                follow_redirects=False,
+                trust_env=False,
+            ) as http_client:
+                response = http_client.get(url, headers=headers)
+        except httpx.TimeoutException:
+            logger.warning("AWX request timed out")
+            return _failure("timed_out", "AWX request timed out.")
+        except httpx.RequestError:
+            logger.warning("AWX request failed before a response was received")
+            return _failure("unavailable", "AWX could not be reached.")
+        except Exception:
+            logger.warning("AWX request failed unexpectedly")
+            return _failure("failed", "AWX request failed.")
+        return self._map_response(response, base_url, afk_run_id)
+
+    async def fetch_run_async(
+        self, afk_run_id: str, *, budget: Optional[RequestBudget] = None
+    ) -> AwxFetchResult:
+        base_url = normalize_base_url(self.config.base_url)
+        if base_url is None:
+            logger.warning("AWX request skipped: base URL is not configured or invalid")
+            return _failure("failed", "AWX base URL is not configured or invalid.")
+        if not _valid_token(self.config.token):
+            logger.warning("AWX request skipped: credentials are not configured")
+            return _failure("failed", "AWX credentials are not configured.")
+
+        timeout_seconds = resolve_timeout(self._timeout_seconds, budget)
+        if timeout_seconds is None:
+            logger.warning("AWX request skipped: request deadline exceeded")
+            return _failure("timed_out", "AWX request timed out.")
+
+        url = build_jobs_url(base_url, afk_run_id)
+        headers = {
+            "Authorization": "Bearer {}".format(self.config.token),
+            "Accept": "application/json",
+        }
+
+        async def _send() -> httpx.Response:
+            async with httpx.AsyncClient(
+                transport=self._transport,
+                timeout=httpx.Timeout(float(timeout_seconds)),
+                follow_redirects=False,
+                trust_env=False,
+            ) as http_client:
+                return await http_client.get(url, headers=headers)
+
+        try:
+            response = await asyncio.wait_for(_send(), timeout=timeout_seconds)
+        except asyncio.TimeoutError:
+            logger.warning("AWX request timed out")
+            return _failure("timed_out", "AWX request timed out.")
+        except httpx.TimeoutException:
+            logger.warning("AWX request timed out")
+            return _failure("timed_out", "AWX request timed out.")
+        except httpx.RequestError:
+            logger.warning("AWX request failed before a response was received")
+            return _failure("unavailable", "AWX could not be reached.")
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning("AWX request failed unexpectedly")
+            return _failure("failed", "AWX request failed.")
+        return self._map_response(response, base_url, afk_run_id)
