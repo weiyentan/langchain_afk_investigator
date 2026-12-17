@@ -142,7 +142,10 @@ The `validate` job runs first with `permissions: contents: read`:
 
 - It checks out the tagged commit with full history (`fetch-depth: 0`,
   `persist-credentials: false`) and fetches `origin/main`.
-- It runs `scripts/validate_release_tag.py`, which accepts only stable
+- It extracts the validator from the trusted `origin/main` tree
+  (`git show origin/main:scripts/validate_release_tag.py`) into a temporary
+  runner path and runs that copy with `--repo .`, rather than executing code
+  from the tagged checkout. The validator accepts only stable
   semantic-version tags in the documented format `vMAJOR.MINOR.PATCH`,
   matching
   `^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$`. Tags missing the

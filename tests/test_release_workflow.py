@@ -276,11 +276,41 @@ def test_release_validate_job_checks_stable_tag_and_main_ancestry():
     assert "origin" in run
     assert "main" in run
     assert "scripts/validate_release_tag.py" in run
+    assert "git show origin/main:scripts/validate_release_tag.py" in run
+    assert "python3 scripts/validate_release_tag.py" not in run
+    assert "set -euo pipefail" in run
     assert "--main-ref origin/main" in run
     assert "|| true" not in run
     job_text = yaml.safe_dump(job)
     assert "${{ github.ref_name }}" in job_text
     assert "${{ github.sha }}" in job_text
+
+
+def test_release_validate_job_runs_validator_from_trusted_origin_main():
+    data = _load_yaml(RELEASE_WORKFLOW)
+    run = _run_text(data["jobs"]["validate"])
+
+    extraction = re.search(
+        r"git show origin/main:scripts/validate_release_tag\.py\s*>"
+        r"\s*(\S+)",
+        run,
+    )
+    assert extraction is not None
+    trusted_path = extraction.group(1).strip("\"'")
+    assert trusted_path
+
+    python_invocation = re.search(
+        r"python3\s+[\"']?" + re.escape(trusted_path) + r"[\"']?(?:\s|$)",
+        run,
+    )
+    assert python_invocation is not None
+    assert "python3 scripts/validate_release_tag.py" not in run
+    assert "--repo ." in run
+    assert '--tag "$RELEASE_TAG"' in run
+    assert '--sha "$RELEASE_SHA"' in run
+    assert "--main-ref origin/main" in run
+    assert "set -euo pipefail" in run
+    assert "|| true" not in run
 
 
 def test_release_build_job_reuses_shared_workflow_for_versioned_image_only():

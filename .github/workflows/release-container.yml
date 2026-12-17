@@ -36,7 +36,10 @@ jobs:
           RELEASE_TAG: ${{ github.ref_name }}
           RELEASE_SHA: ${{ github.sha }}
         run: |
-          python3 scripts/validate_release_tag.py \
+          set -euo pipefail
+          git show origin/main:scripts/validate_release_tag.py > /tmp/validate_release_tag.py
+          python3 /tmp/validate_release_tag.py \
+            --repo . \
             --tag "$RELEASE_TAG" \
             --sha "$RELEASE_SHA" \
             --main-ref origin/main
