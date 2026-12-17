@@ -10,6 +10,10 @@ from pathlib import Path
 import pytest
 
 from afk_investigator import rules
+from afk_investigator.service import (
+    InvalidInvestigationRequest,
+    validate_request_payload,
+)
 from afk_investigator.validate import (
     ContractValidationError,
     validate_document,
@@ -160,6 +164,19 @@ def test_request_rejects_missing_malformed_and_extra_input():
         assert validation_errors(payload, kind="request"), payload
 
     assert validation_errors({"afk_run_id": "run-1"}, kind="request") == []
+
+
+def test_request_rejects_whitespace_including_trailing_newline():
+    assert validation_errors({"afk_run_id": "run-1"}, kind="request") == []
+    assert validate_request_payload({"afk_run_id": "run-1"}) == "run-1"
+    for value in ("abc\n", "abc ", " abc", "\tabc", "run\nid", "   "):
+        payload = {"afk_run_id": value}
+        assert validation_errors(payload, kind="request"), repr(value)
+        assert validation_errors(payload), repr(value)
+        with pytest.raises(ContractValidationError):
+            validate_document(payload)
+        with pytest.raises(InvalidInvestigationRequest):
+            validate_request_payload(payload)
 
 
 def test_rule_table_covers_every_supported_category_and_action():

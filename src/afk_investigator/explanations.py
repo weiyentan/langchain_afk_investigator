@@ -451,9 +451,10 @@ def _extract_text(
         try:
             parsed = json.loads(stripped)
         except ValueError:
-            parsed = None
+            return None, ("malformed_output", FAILURE_DETAILS["malformed_output"])
         if isinstance(parsed, (dict, list)):
             return None, _validate_structured_text(parsed, response)
+        return None, ("malformed_output", FAILURE_DETAILS["malformed_output"])
     return stripped, None
 
 
@@ -560,9 +561,12 @@ _ACTION_CLAIM_PATTERNS = (
         re.IGNORECASE,
     ),
     re.compile(
-        r"\b(?:action|job|execution|run|workflow|template|afk\s+run)\s+"
-        r"(?:was|were|has\s+been|have\s+been|is|are)\s+(?:successfully\s+)?"
-        r"(?:" + _ACTION_VERBS + r")\b",
+        r"\bactions?\s+(?:was|were|has\s+been|have\s+been|is|are)\s+"
+        r"(?:successfully\s+)?(?:" + _ACTION_VERBS + r")\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bactions?\s+(?:taken|performed|executed|completed)\b",
         re.IGNORECASE,
     ),
     re.compile(

@@ -974,6 +974,44 @@ def test_explanation_schema_accepts_structured_failure_and_rejects_bad_shapes():
     assert candidate["failure_stage"] == base["failure_stage"]
 
 
+def test_malformed_json_shaped_model_output_is_structured_failure():
+    base = fixture(ROOT_FIXTURES / "valid", "response_failure_detected.json")
+    for content in ('{"text": "truncated', "{not-json", "[1, 2"):
+        generator, chains = fake_generator(AIMessage(content=content))
+        explanation = asyncio.run(
+            generator.generate(copy.deepcopy(base), RequestBudget(30.0))
+        )
+        assert explanation["status"] == "failed", content
+        assert explanation["failure"]["code"] == "malformed_output", content
+        assert explanation["failure"]["detail"], content
+        assert explanation["text"], content
+        assert content not in explanation["text"], content
+        assert len(chains) == 1, content
+
+
+def test_action_claim_guard_accepts_grounded_history_and_rejects_claims():
+    base = fixture(ROOT_FIXTURES / "valid", "response_failure_detected.json")
+    accepted = "The AWX job was executed by the runner and failed."
+    generator, _ = fake_generator(AIMessage(content=accepted))
+    explanation = asyncio.run(
+        generator.generate(copy.deepcopy(base), RequestBudget(30.0))
+    )
+    assert explanation["status"] == "ok"
+    assert explanation["text"] == accepted
+
+    for text in (
+        "I launched the recovery job.",
+        "I cancelled the pending execution.",
+        "Action taken: the job was restarted.",
+    ):
+        generator, _ = fake_generator(AIMessage(content=text))
+        explanation = asyncio.run(
+            generator.generate(copy.deepcopy(base), RequestBudget(30.0))
+        )
+        assert explanation["status"] == "failed", text
+        assert explanation["failure"]["code"] == "action_claim", text
+
+
 def _live_provider_enabled() -> bool:
     if os.environ.get("AFK_EXPLANATION_LIVE_TEST") != "1":
         return False

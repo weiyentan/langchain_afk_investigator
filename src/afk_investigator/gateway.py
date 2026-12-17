@@ -91,7 +91,7 @@ class GatewayConfig:
     """Runtime Gateway configuration (normally loaded from the environment)."""
 
     base_url: str = ""
-    token: Optional[str] = None
+    token: Optional[str] = field(default=None, repr=False)
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
 
     @classmethod

@@ -7,6 +7,8 @@ import subprocess
 from pathlib import Path
 from typing import Dict, List, Tuple
 
+import pytest
+
 ROOT = Path(__file__).resolve().parent.parent
 GUARD_SCRIPT = ROOT / "scripts" / "container-publish-guard.sh"
 
@@ -225,6 +227,51 @@ def test_publish_guard_fails_closed_on_unexpected_inspect_error(tmp_path):
     outputs = _parse_outputs(output_file)
     assert outputs.get("should_publish") != "true"
     assert tag not in outputs.get("push_tags", "")
+
+
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        "ERROR: failed to resolve reference: 403 Forbidden",
+        "ERROR: failed to resolve reference: denied",
+        "ERROR: failed to resolve reference: unauthorized",
+        "ERROR: failed to resolve reference: authentication required",
+        "ERROR: failed to resolve reference: dial tcp 10.0.0.1:443: i/o timeout",
+        "ERROR: upstream returned 404 page not found",
+        "ERROR: failed to resolve reference: HTTP 404 Not Found",
+    ],
+)
+def test_publish_guard_fails_closed_on_non_absence_inspect_errors(tmp_path, stderr):
+    tag = f"ghcr.io/example/app:{REVISION}"
+    result, docker_log, output_file = _run_guard(
+        tmp_path, [tag], {tag: {"stderr": stderr, "exit": 1}}
+    )
+
+    assert result.returncode != 0
+    outputs = _parse_outputs(output_file)
+    assert outputs.get("should_publish") != "true"
+    assert tag not in outputs.get("push_tags", "")
+    assert "imagetools inspect" in docker_log.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        "ERROR: ghcr.io/example/app:missing: manifest unknown",
+        "ERROR: ghcr.io/example/app:missing: no such manifest",
+    ],
+)
+def test_publish_guard_publishes_explicit_absent_manifest_errors(tmp_path, stderr):
+    tag = f"ghcr.io/example/app:{REVISION}"
+    result, _, output_file = _run_guard(
+        tmp_path, [tag], {tag: {"stderr": stderr, "exit": 1}}
+    )
+
+    assert result.returncode == 0, result.stderr
+    outputs = _parse_outputs(output_file)
+    assert outputs["should_publish"] == "true"
+    assert outputs["push_tags"] == tag
+    assert outputs["skip_tags"] == ""
 
 
 def test_publish_guard_script_is_executable_valid_bash_and_checks_oci_revision():

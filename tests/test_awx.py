@@ -44,6 +44,8 @@ def test_awx_config_loads_runtime_environment_and_defaults():
     assert config.base_url == BASE + "/"
     assert config.token == TOKEN
     assert config.timeout_seconds == 2.5
+    assert TOKEN not in repr(config)
+    assert TOKEN not in repr(AwxConfig(base_url=BASE, token=TOKEN))
 
     default = AwxConfig.from_env({})
     assert default.base_url == ""

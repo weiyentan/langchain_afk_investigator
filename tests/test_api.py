@@ -109,6 +109,9 @@ def test_invalid_inputs_return_contract_errors_and_make_no_gateway_request():
                 {"afk_run_id": ""},
                 {"afk_run_id": "   "},
                 {"afk_run_id": "run 1"},
+                {"afk_run_id": "abc\n"},
+                {"afk_run_id": "abc "},
+                {"afk_run_id": " abc"},
                 {"afk_run_id": 123},
                 {"afk_run_id": RUN_ID, "extra": True},
                 {"afk_run_id": RUN_ID, "gateway_base_url": "http://attacker.invalid"},
@@ -149,6 +152,44 @@ def test_invalid_inputs_return_contract_errors_and_make_no_gateway_request():
             assert query_response.status_code == 422
             assert validate_document(query_response.json()) == "error"
 
+        assert stub.requests == []
+
+
+def test_oversized_request_body_is_rejected_without_contacting_sources():
+    with StubGateway(lambda r: (200, fixture("run_success.json"))) as stub:
+        with TestClient(make_app(stub.base_url)) as client:
+            oversized = json.dumps(
+                {"afk_run_id": "x" * (65 * 1024)}
+            ).encode("utf-8")
+            response = client.post(
+                "/v1/investigations",
+                content=oversized,
+                headers={"content-type": "application/json"},
+            )
+        assert response.status_code == 413
+        body = response.json()
+        assert validate_document(body) == "error"
+        assert body["error"]["code"] == "invalid_request"
+        assert body["error"]["kind"] == "rejection"
+        assert body["error"]["details"]
+        assert stub.requests == []
+
+
+def test_request_rejection_details_are_bounded():
+    with StubGateway(lambda r: (200, fixture("run_success.json"))) as stub:
+        with TestClient(make_app(stub.base_url)) as client:
+            payload = {"afk_run_id": RUN_ID}
+            payload.update({"extra_{}".format(index): True for index in range(100)})
+            payload["a" * 500] = True
+            response = client.post("/v1/investigations", json=payload)
+        assert response.status_code == 422
+        body = response.json()
+        assert validate_document(body) == "error"
+        assert body["error"]["code"] == "invalid_request"
+        details = body["error"]["details"]
+        assert 0 < len(details) <= 20
+        assert all(len(item["field"]) <= 64 for item in details)
+        assert any(len(item["field"]) == 64 for item in details)
         assert stub.requests == []
 
 

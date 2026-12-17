@@ -24,6 +24,8 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_REJECTION_MESSAGE = "Request must contain only a non-empty afk_run_id string."
 FAILED_SOURCE_STATUSES = frozenset(("unavailable", "failed", "timed_out"))
+MAX_REQUEST_DETAILS = 20
+MAX_REQUEST_DETAIL_FIELD_CHARS = 64
 
 
 class InvalidInvestigationRequest(ValueError):
@@ -56,14 +58,28 @@ def build_error_document(
     return document
 
 
+def _request_detail_field(key: Any) -> str:
+    if not isinstance(key, str) or not key:
+        return "unknown"
+    if len(key) > MAX_REQUEST_DETAIL_FIELD_CHARS:
+        return key[: MAX_REQUEST_DETAIL_FIELD_CHARS - 3] + "..."
+    return key
+
+
 def _request_details(payload: Any) -> List[Dict[str, str]]:
     if not isinstance(payload, dict):
         return [{"field": "body", "issue": "must_be_object"}]
     details: List[Dict[str, str]] = []
+    truncated = False
     for key in sorted(payload.keys(), key=str):
-        if key != "afk_run_id":
-            field = key if isinstance(key, str) and key else "unknown"
-            details.append({"field": field, "issue": "unknown_field"})
+        if key == "afk_run_id":
+            continue
+        if len(details) >= MAX_REQUEST_DETAILS - 2:
+            truncated = True
+            continue
+        details.append(
+            {"field": _request_detail_field(key), "issue": "unknown_field"}
+        )
     if "afk_run_id" not in payload:
         details.append({"field": "afk_run_id", "issue": "required"})
     else:
@@ -80,6 +96,10 @@ def _request_details(payload: Any) -> List[Dict[str, str]]:
             details.append(
                 {"field": "afk_run_id", "issue": "must_be_at_most_256_characters"}
             )
+    if truncated:
+        details.append({"field": "body", "issue": "too_many_fields"})
+    if len(details) > MAX_REQUEST_DETAILS:
+        details = details[:MAX_REQUEST_DETAILS]
     if not details:
         details.append({"field": "afk_run_id", "issue": "invalid"})
     return details
@@ -87,7 +107,19 @@ def _request_details(payload: Any) -> List[Dict[str, str]]:
 
 def validate_request_payload(payload: Any) -> str:
     """Validate a parsed request body with the versioned request schema."""
-    if validation_errors(payload, kind="request"):
+    errors = validation_errors(payload, kind="request")
+    if not errors and isinstance(payload, dict):
+        afk_run_id = payload.get("afk_run_id")
+        if (
+            not isinstance(afk_run_id, str)
+            or not afk_run_id
+            or any(ch.isspace() for ch in afk_run_id)
+            or len(afk_run_id) > 256
+        ):
+            errors = [
+                "semantic: afk_run_id must be a non-empty non-whitespace string"
+            ]
+    if errors:
         raise InvalidInvestigationRequest(
             build_error_document(
                 "invalid_request",
@@ -98,7 +130,6 @@ def validate_request_payload(payload: Any) -> str:
             status_code=422,
         )
     return payload["afk_run_id"]
-
 
 @dataclass
 class InvestigationContext:

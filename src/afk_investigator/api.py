@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import logging
 import os
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
@@ -30,6 +30,7 @@ from .service import (
 from .validate import ContractValidationError
 
 logger = logging.getLogger(__name__)
+MAX_REQUEST_BODY_BYTES = 64 * 1024
 
 
 class _BodyError(ValueError):
@@ -40,6 +41,10 @@ class _BodyError(ValueError):
 
 
 class _DuplicateKeyError(ValueError):
+    pass
+
+
+class _BodyTooLargeError(Exception):
     pass
 
 
@@ -74,6 +79,25 @@ def _parse_json_body(raw_body: bytes) -> Any:
         )
     except ValueError:
         raise _BodyError("Request body must be valid JSON.", "invalid_json")
+
+
+async def _read_request_body(request: Request, max_bytes: int) -> bytes:
+    content_length = request.headers.get("content-length")
+    if content_length is not None:
+        try:
+            declared_length = int(content_length)
+        except ValueError:
+            declared_length = None
+        if declared_length is not None and declared_length > max_bytes:
+            raise _BodyTooLargeError()
+    chunks: List[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > max_bytes:
+            raise _BodyTooLargeError()
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def _internal_error_response() -> JSONResponse:
@@ -183,7 +207,19 @@ def create_app(
                 ),
             )
         try:
-            raw_body = await request.body()
+            raw_body = await _read_request_body(request, MAX_REQUEST_BODY_BYTES)
+        except _BodyTooLargeError:
+            return JSONResponse(
+                status_code=413,
+                content=build_error_document(
+                    "invalid_request",
+                    "rejection",
+                    "Request body must not exceed {} bytes.".format(
+                        MAX_REQUEST_BODY_BYTES
+                    ),
+                    details=[{"field": "body", "issue": "body_too_large"}],
+                ),
+            )
         except Exception:
             return JSONResponse(
                 status_code=400,

@@ -23,6 +23,17 @@ def test_normalize_base_url_strips_trailing_slash_and_rejects_unsafe_shapes():
     assert normalize_base_url("https://gateway.example.invalid/#frag") is None
 
 
+def test_gateway_config_repr_redacts_token():
+    config = GatewayConfig(base_url=BASE, token=TOKEN)
+    assert config.token == TOKEN
+    assert TOKEN not in repr(config)
+    env_config = GatewayConfig.from_env(
+        {"AFK_GATEWAY_BASE_URL": BASE, "AFK_GATEWAY_TOKEN": TOKEN}
+    )
+    assert env_config.token == TOKEN
+    assert TOKEN not in repr(env_config)
+
+
 def test_client_requires_valid_base_url_and_token_before_any_request():
     calls = []
 

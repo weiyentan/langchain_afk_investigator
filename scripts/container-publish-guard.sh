@@ -133,7 +133,7 @@ for tag in "${REQUESTED_TAGS[@]}"; do
   else
     inspect_error="$(cat "$inspect_error_file")"
     if grep -Eiq \
-      '(not found|manifest unknown|no such manifest|name unknown|404|403|denied|unauthorized)' \
+      '((^|[[:space:]:])(manifest unknown|no such manifest)([[:space:]:]|$))|((^|:)[[:space:]]?not found$)' \
       <<<"$inspect_error"; then
       echo "Tag ${tag} is not present in the registry yet; it will be published."
       push_tags+=("$tag")
