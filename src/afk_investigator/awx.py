@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 from urllib.parse import quote
@@ -62,8 +63,35 @@ def build_job_url(base_url: str, job_id: str) -> str:
     return "{}/api/v2/jobs/{}/".format(base_url, _encode_segment(job_id))
 
 
-APPROVED_INSPECTION_TEMPLATE_IDS = frozenset((500,))
-APPROVED_INSPECTION_QUERIES = {500: frozenset(("cluster_overview",))}
+APPROVED_INSPECTION_TEMPLATE_IDS = frozenset((219, 500))
+APPROVED_INSPECTION_QUERIES = {
+    219: frozenset(("opencode_activity",)),
+    500: frozenset(("cluster_overview",)),
+}
+APPROVED_INSPECTION_EXTRA_VARS = {
+    219: frozenset(("query", "database_path", "session_id")),
+    500: frozenset(("query", "cluster_context")),
+}
+_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
+_DATABASE_PATH_RE = re.compile(r"^/[A-Za-z0-9][A-Za-z0-9_.:/-]{0,255}$")
+
+
+def validate_inspection_session_id(value: Any) -> Optional[str]:
+    """Validate a proven OpenCode session identifier for template #219."""
+    if not isinstance(value, str) or not value or len(value) > 128:
+        return None
+    if not _SESSION_ID_RE.match(value) or ".." in value:
+        return None
+    return value
+
+
+def validate_inspection_database_path(value: Any) -> Optional[str]:
+    """Validate the trusted OpenCode database path for template #219."""
+    if not isinstance(value, str) or not value or len(value) > 256:
+        return None
+    if not _DATABASE_PATH_RE.match(value) or ".." in value:
+        return None
+    return value
 
 
 def build_template_launch_url(base_url: str, template_id: int) -> str:
@@ -111,6 +139,7 @@ class AwxConfig:
     token: Optional[str] = field(default=None, repr=False)
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
     cluster_context: str = ""
+    opencode_database_path: str = ""
 
     @classmethod
     def from_env(cls, environ: Optional[Mapping[str, str]] = None) -> "AwxConfig":
@@ -129,6 +158,9 @@ class AwxConfig:
             token=env.get("AFK_AWX_TOKEN"),
             timeout_seconds=timeout_seconds,
             cluster_context=env.get("AFK_AWX_CLUSTER_CONTEXT", ""),
+            opencode_database_path=env.get(
+                "AFK_AWX_OPENCODE_DATABASE_PATH", ""
+            ),
         )
 
     @property
@@ -554,20 +586,36 @@ class AwxClient:
         allowed_queries = APPROVED_INSPECTION_QUERIES.get(
             template_id, frozenset()
         )
+        allowed_keys = APPROVED_INSPECTION_EXTRA_VARS.get(
+            template_id, frozenset()
+        )
         if not isinstance(extra_vars, Mapping):
             raise AwxInspectionError("unapproved_template")
-        if set(extra_vars.keys()) != {"query", "cluster_context"}:
+        if set(extra_vars.keys()) != set(allowed_keys):
             raise AwxInspectionError("unapproved_template")
         query = extra_vars.get("query")
-        cluster_context = extra_vars.get("cluster_context")
         if query not in allowed_queries:
             raise AwxInspectionError("unapproved_template")
-        if (
-            not isinstance(cluster_context, str)
-            or not cluster_context
-            or any(ch.isspace() for ch in cluster_context)
-        ):
-            raise AwxInspectionError("unapproved_template")
+        if template_id == 500:
+            cluster_context = extra_vars.get("cluster_context")
+            if (
+                not isinstance(cluster_context, str)
+                or not cluster_context
+                or any(ch.isspace() for ch in cluster_context)
+            ):
+                raise AwxInspectionError("unapproved_template")
+        elif template_id == 219:
+            if (
+                validate_inspection_database_path(
+                    extra_vars.get("database_path")
+                )
+                is None
+                or validate_inspection_session_id(
+                    extra_vars.get("session_id")
+                )
+                is None
+            ):
+                raise AwxInspectionError("unapproved_template")
         base_url = normalize_base_url(self.config.base_url)
         if base_url is None:
             raise AwxInspectionError("unavailable")

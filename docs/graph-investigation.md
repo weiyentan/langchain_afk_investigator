@@ -6,10 +6,14 @@
 > template #500 with an explicitly configured public-cluster context
 > (`AFK_AWX_CLUSTER_CONTEXT`), the shared result envelope, the 3-call /
 > 180-second / 50-record limits, and deterministic normalization to
-> informational `inspection_result` evidence. OpenCode activity, OpenCode
-> runner and FastAPI gateway inspection families remain follow-up
-> implementation work. The existing `POST /v1/investigations` endpoint and
-> `{"afk_run_id": "..."}` request shape remain unchanged.
+> informational `inspection_result` evidence. Issue #21 adds the OpenCode
+> activity family (`opencode_activity`) through read-only AWX template #219 and
+> its `session_activity.yml` playbook, pinned to `AFK_AWX_OPENCODE_DATABASE_PATH`
+> and a proven session binding for the requested AFK run, normalized into
+> bounded activity and cost summary evidence. OpenCode runner and FastAPI
+> gateway inspection families remain follow-up implementation work. The existing
+> `POST /v1/investigations` endpoint and `{"afk_run_id": "..."}` request shape
+> remain unchanged.
 
 ## Boundary and verdict invariance
 
@@ -206,6 +210,31 @@ job-event JSON; live AWX launches are not part of normal CI.
   Envelopes are exposed to the model as `tool_results` and on
   `GraphInvestigationResult.inspections`; raw AWX payloads, stdout,
   credentials and exception text are never exposed.
+
+## OpenCode activity implementation notes
+
+- The allowlisted tool `opencode_activity` is exposed only when AWX is
+  configured with a valid trusted absolute `AFK_AWX_OPENCODE_DATABASE_PATH`.
+  The model may pass `{}` or `{"query": "opencode_activity"}`; any template,
+  playbook, database path, session, target, command or write argument is
+  rejected before any AWX launch.
+- The adapter requires an established execution binding for the requested
+  `afk_run_id` whose referenced baseline AWX evidence matches the binding's
+  execution identity and that identifies exactly one proven session. Missing,
+  ambiguous or foreign bindings are rejected with a sanitized envelope warning
+  and no AWX launch.
+- Only template #219 with the fixed `query`, configured `database_path` and
+  proven `session_id` extra vars is launched, within the shared 3-call limit,
+  180-second graph hard deadline and 50-record response cap. Forced task results
+  are matched on query, database path and session.
+- Activity records are normalized using an allowlist of bounded scalar fields
+  (kind, role, tool, status, model and numeric token/duration/cost metrics);
+  sensitive command arguments, raw logs/content, stdout and credentials are
+  ignored. Output is capped at 50 activity records and total inspection evidence
+  at 50 records, with deterministic activity and cost summary evidence records
+  and AWX source links. Rules ignore informational `inspection_result` evidence.
+- Tests use the offline API-level graph harness with scripted models, fake AWX
+  clients and `tests/fixtures/awx/job_events_opencode_activity.json`.
 
 ## Required test coverage
 

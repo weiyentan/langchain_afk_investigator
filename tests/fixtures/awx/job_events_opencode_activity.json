@@ -1,0 +1,72 @@
+{
+  "count": 2,
+  "results": [
+    {
+      "id": 10,
+      "job": 43,
+      "event": "runner_on_ok",
+      "counter": 1,
+      "started": "2026-12-18T03:38:01Z",
+      "finished": "2026-12-18T03:38:02Z",
+      "stdout": "raw-sensitive-log: test-awx-token-not-a-live-credential",
+      "event_data": {
+        "task": "opencode_activity",
+        "playbook": "session_activity.yml",
+        "res": {
+          "query": "opencode_activity",
+          "database_path": "/var/lib/opencode/opencode.db",
+          "session_id": "session-101",
+          "activity": [
+            {
+              "id": "act-001",
+              "timestamp": "2026-12-18T03:37:10Z",
+              "kind": "tool_call",
+              "role": "assistant",
+              "tool": "read_file",
+              "status": "completed",
+              "tokens": 120,
+              "cost_usd": 0.0012,
+              "command": "curl -H 'Authorization: Bearer raw-sensitive-command-arg-must-not-escape'",
+              "args": {"secret": "must-not-escape"},
+              "content": "raw-sensitive-log: must-not-escape"
+            },
+            {
+              "id": "act-002",
+              "timestamp": "2026-12-18T03:37:20Z",
+              "kind": "message",
+              "role": "user",
+              "status": "completed",
+              "tokens": 30,
+              "cost_usd": 0.0003
+            }
+          ],
+          "cost_summary": {
+            "input_tokens": 1000,
+            "output_tokens": 250,
+            "total_tokens": 1250,
+            "total_cost_usd": 0.0123,
+            "raw_secret": "must-not-escape"
+          },
+          "raw_secret": "must-not-escape"
+        },
+        "hosts": {
+          "runner-1": {
+            "ansible_facts": {
+              "secret": "must-not-escape"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": 11,
+      "job": 43,
+      "event": "playbook_on_stats",
+      "counter": 2,
+      "finished": "2026-12-18T03:38:03Z",
+      "event_data": {
+        "playbook": "session_activity.yml"
+      }
+    }
+  ]
+}

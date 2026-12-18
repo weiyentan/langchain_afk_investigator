@@ -37,7 +37,12 @@ prototype, the adapter may issue `POST
 `query` and configured `cluster_context` extra vars), then `GET
 <base>/api/v2/jobs/<job_id>/` and `GET
 <base>/api/v2/jobs/<job_id>/events/?page_size=50`; no other template, target,
-URL, command, namespace or write endpoint is reachable.
+URL, command, namespace or write endpoint is reachable. For OpenCode activity,
+the adapter may issue `POST <base>/api/v2/job_templates/219/launch/` only with
+the fixed `opencode_activity` query, the configured trusted `database_path`
+extra var, and a `session_id` proven from the requested run's established
+execution bindings (matching baseline evidence), followed by the same status and
+bounded event reads; the model never supplies the database path or session.
 
 ## Runtime configuration
 
@@ -47,6 +52,7 @@ URL, command, namespace or write endpoint is reachable.
 | `AFK_AWX_TOKEN` | Bearer credential supplied at runtime. Sent only in the `Authorization` header; never returned, logged or included in errors or source links. |
 | `AFK_AWX_TIMEOUT_SECONDS` | Optional positive float request timeout; defaults to 5 seconds. Invalid/non-positive values use the default. |
 | `AFK_AWX_CLUSTER_CONTEXT` | Explicit configured public-cluster context for the allowlisted Kubernetes `cluster_overview` supplemental inspection (template #500). Required to expose the `cluster_overview` model tool; never supplied by the model. |
+| `AFK_AWX_OPENCODE_DATABASE_PATH` | Trusted absolute database path pinned for the allowlisted OpenCode session-activity supplemental inspection (template #219, `session_activity.yml` playbook). Required to expose the `opencode_activity` model tool; never supplied by the model. |
 
 Tests and embedders can inject configuration, a client or a transport:
 

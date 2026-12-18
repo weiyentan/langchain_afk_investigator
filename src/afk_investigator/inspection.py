@@ -1,13 +1,16 @@
 """Allowlisted, bounded, read-only supplemental AWX inspection.
 
-This slice ships exactly one fixed inspection: the Kubernetes
-``cluster_overview`` query through the approved read-only AWX job template
-#500 against an explicitly configured public-cluster context.  The model may
-name the tool and optionally repeat the fixed query name; templates, URLs,
-targets, contexts, namespaces, commands and write operations never come from
-model input.  AWX job-event JSON is deterministically normalized into the
-existing evidence contract, and raw event payloads, logs, credentials and
-exception text never leave the adapter.
+Two fixed inspections are approved: the Kubernetes ``cluster_overview`` query
+through read-only AWX job template #500 against an explicitly configured
+public-cluster context, and the OpenCode session-activity inspection through
+read-only AWX job template #219 using a trusted configured database path and a
+proven session binding for the requested AFK run.  The model may name an
+allowlisted tool and optionally repeat its fixed query name; templates, URLs,
+targets, contexts, database paths, sessions, namespaces, commands and write
+operations never come from model input.  AWX job-event JSON is deterministically
+normalized into the existing evidence contract, and raw event payloads, logs,
+sensitive command arguments, credentials and exception text never leave the
+adapter.
 """
 from __future__ import annotations
 
@@ -22,7 +25,12 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
-from .awx import AwxInspectionError, build_job_url
+from .awx import (
+    AwxInspectionError,
+    build_job_url,
+    validate_inspection_database_path,
+    validate_inspection_session_id,
+)
 from .budget import RequestBudget
 from .gateway import _is_valid_timestamp, normalize_base_url, utc_now_iso
 
@@ -31,7 +39,11 @@ logger = logging.getLogger(__name__)
 KUBERNETES_TEMPLATE_ID = 500
 KUBERNETES_CLUSTER_OVERVIEW_QUERY = "cluster_overview"
 CLUSTER_OVERVIEW_TOOL_NAME = "cluster_overview"
+OPENCODE_TEMPLATE_ID = 219
+OPENCODE_ACTIVITY_QUERY = "opencode_activity"
+OPENCODE_ACTIVITY_TOOL_NAME = "opencode_activity"
 MAX_SUPPLEMENTAL_CALLS = 3
+MAX_ACTIVITY_RECORDS = 50
 MAX_INSPECTION_EVIDENCE = 50
 MAX_ENVELOPE_WARNINGS = 20
 MAX_JOB_POLLS = 600
@@ -44,6 +56,7 @@ INSPECTION_STATUSES = ("ok", "partial", "unavailable", "error")
 _CLUSTER_CONTEXT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]*$")
 _FACT_VALUE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:+-]{0,63}$")
 _JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$")
+_ACTIVITY_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:+-]{0,63}$")
 
 CLUSTER_OVERVIEW_FACT_NAMES = frozenset(
     (
@@ -64,6 +77,20 @@ CLUSTER_OVERVIEW_FACT_NAMES = frozenset(
         "kubernetes_version",
     )
 )
+OPENCODE_ACTIVITY_STRING_FIELDS = ("kind", "role", "tool", "status", "model")
+OPENCODE_ACTIVITY_NUMBER_FIELDS = (
+    "tokens",
+    "input_tokens",
+    "output_tokens",
+    "duration_ms",
+    "cost_usd",
+)
+OPENCODE_COST_SUMMARY_FIELDS = (
+    "input_tokens",
+    "output_tokens",
+    "total_tokens",
+    "total_cost_usd",
+)
 
 
 @dataclass(frozen=True)
@@ -72,6 +99,7 @@ class InspectionAllowlistEntry:
     tool_name: str
     template_id: int
     query: str
+    playbook: str = ""
 
 
 KUBERNETES_CLUSTER_OVERVIEW_ENTRY = InspectionAllowlistEntry(
@@ -79,35 +107,72 @@ KUBERNETES_CLUSTER_OVERVIEW_ENTRY = InspectionAllowlistEntry(
     tool_name=CLUSTER_OVERVIEW_TOOL_NAME,
     template_id=KUBERNETES_TEMPLATE_ID,
     query=KUBERNETES_CLUSTER_OVERVIEW_QUERY,
+    playbook="cluster_overview.yml",
+)
+OPENCODE_ACTIVITY_ENTRY = InspectionAllowlistEntry(
+    family="opencode_activity",
+    tool_name=OPENCODE_ACTIVITY_TOOL_NAME,
+    template_id=OPENCODE_TEMPLATE_ID,
+    query=OPENCODE_ACTIVITY_QUERY,
+    playbook="session_activity.yml",
 )
 INSPECTION_ALLOWLIST: Dict[str, InspectionAllowlistEntry] = {
-    KUBERNETES_CLUSTER_OVERVIEW_ENTRY.tool_name: KUBERNETES_CLUSTER_OVERVIEW_ENTRY
+    KUBERNETES_CLUSTER_OVERVIEW_ENTRY.tool_name: KUBERNETES_CLUSTER_OVERVIEW_ENTRY,
+    OPENCODE_ACTIVITY_ENTRY.tool_name: OPENCODE_ACTIVITY_ENTRY,
 }
 
 
-def available_tool_specs() -> List[Dict[str, Any]]:
-    """Return model-facing metadata for the single approved tool."""
-    return [
-        {
-            "name": CLUSTER_OVERVIEW_TOOL_NAME,
-            "description": (
-                "Run the fixed read-only Kubernetes cluster_overview inspection "
-                "through approved AWX job template #500 against the configured "
-                "public-cluster context. No target, template, context, command, "
-                "namespace or write options are accepted."
-            ),
-            "parameters": {
-                "type": "object",
-                "additionalProperties": False,
-                "properties": {
-                    "query": {
-                        "type": "string",
-                        "enum": [KUBERNETES_CLUSTER_OVERVIEW_QUERY],
-                    }
+def available_tool_specs(
+    include_cluster: bool = True, include_opencode: bool = False
+) -> List[Dict[str, Any]]:
+    """Return model-facing metadata for configured approved tools."""
+    specs: List[Dict[str, Any]] = []
+    if include_cluster:
+        specs.append(
+            {
+                "name": CLUSTER_OVERVIEW_TOOL_NAME,
+                "description": (
+                    "Run the fixed read-only Kubernetes cluster_overview inspection "
+                    "through approved AWX job template #500 against the configured "
+                    "public-cluster context. No target, template, context, command, "
+                    "namespace or write options are accepted."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "query": {
+                            "type": "string",
+                            "enum": [KUBERNETES_CLUSTER_OVERVIEW_QUERY],
+                        }
+                    },
                 },
-            },
-        }
-    ]
+            }
+        )
+    if include_opencode:
+        specs.append(
+            {
+                "name": OPENCODE_ACTIVITY_TOOL_NAME,
+                "description": (
+                    "Run the fixed read-only OpenCode session-activity inspection "
+                    "through approved AWX job template #219 using the configured "
+                    "database path and the proven session binding for the requested "
+                    "AFK run. No target, template, database path, session, command or "
+                    "write options are accepted."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "query": {
+                            "type": "string",
+                            "enum": [OPENCODE_ACTIVITY_QUERY],
+                        }
+                    },
+                },
+            }
+        )
+    return specs
 
 
 def validate_tool_arguments(tool_name: Any, arguments: Any) -> bool:
@@ -363,6 +428,280 @@ def normalize_cluster_overview_events(
     return evidence, assumed_now, _finalize_warnings(warnings), malformed, matched
 
 
+def _coerce_activity_string(value: Any) -> Optional[str]:
+    if isinstance(value, str) and _FACT_VALUE_RE.match(value):
+        return value
+    return None
+
+
+def _coerce_activity_number(value: Any) -> Optional[str]:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        if value < 0:
+            return None
+        text = str(value)
+        return text if len(text) <= 32 else None
+    if isinstance(value, float):
+        if not math.isfinite(value) or value < 0.0:
+            return None
+        text = format(value, ".6g")
+        return text if len(text) <= 32 else None
+    return None
+
+
+def normalize_opencode_activity_events(
+    afk_run_id: str,
+    execution_id: str,
+    database_path: str,
+    session_id: str,
+    job_id: str,
+    base_url: str,
+    payload: Any,
+    now: Callable[[], str],
+) -> Tuple[List[Dict[str, Any]], str, List[str], bool, bool]:
+    """Normalize bounded AWX job-event JSON for template #219 activity.
+
+    Returns ``(evidence, observed_at, warnings, partial_or_malformed, matched)``.
+    Only an allowlisted set of activity and cost summary fields is copied; raw
+    event bodies, logs, command arguments and credentials never enter output.
+    """
+    warnings: List[str] = []
+    fallback_time = _safe_now(now)
+    if not isinstance(payload, Mapping) or not isinstance(
+        payload.get("results"), list
+    ):
+        return [], fallback_time, ["AWX job-event data was malformed."], True, False
+
+    results = list(payload["results"])
+    malformed = False
+    if len(results) > MAX_EVENT_ROWS:
+        results = results[:MAX_EVENT_ROWS]
+        malformed = True
+        warnings.append("AWX job-event data was truncated.")
+
+    matched = False
+    latest_time: Optional[str] = None
+    latest_key: Optional[float] = None
+    activity_records: List[Tuple[str, str, str]] = []
+    seen_activity = set()
+    total_activity_records = 0
+    cost_seen = False
+    cost_fields: Dict[str, str] = {}
+    unsupported = False
+    conflicting = False
+
+    for item in results:
+        if not isinstance(item, Mapping):
+            malformed = True
+            warnings.append("AWX job-event data was malformed.")
+            continue
+        if item.get("event") != "runner_on_ok":
+            continue
+        event_data = item.get("event_data")
+        if not isinstance(event_data, Mapping):
+            malformed = True
+            warnings.append("AWX job-event data was malformed.")
+            continue
+        if event_data.get("task") != OPENCODE_ACTIVITY_QUERY:
+            continue
+        result = event_data.get("res")
+        if not isinstance(result, Mapping):
+            malformed = True
+            warnings.append("AWX job-event data was malformed.")
+            continue
+        if (
+            result.get("query") != OPENCODE_ACTIVITY_QUERY
+            or result.get("database_path") != database_path
+            or result.get("session_id") != session_id
+        ):
+            malformed = True
+            warnings.append("Ignored AWX event for a different inspection scope.")
+            continue
+        matched = True
+        observed_at = _event_time(item) or fallback_time
+        observed_key = _timestamp_key(observed_at)
+        if observed_key is not None and (
+            latest_key is None or observed_key > latest_key
+        ):
+            latest_key = observed_key
+            latest_time = observed_at
+
+        raw_activity = result.get("activity")
+        if not isinstance(raw_activity, list):
+            malformed = True
+            warnings.append("AWX job-event data was malformed.")
+            raw_activity = []
+        else:
+            total_activity_records += len(raw_activity)
+        for offset, record in enumerate(raw_activity):
+            if not isinstance(record, Mapping):
+                malformed = True
+                warnings.append("AWX job-event data was malformed.")
+                continue
+            record_id = None
+            for key in ("id", "record_id"):
+                candidate = record.get(key)
+                if isinstance(candidate, str) and _ACTIVITY_ID_RE.match(candidate):
+                    record_id = candidate
+                    break
+            if record_id is None:
+                record_id = "record-{:02d}".format(offset)
+            fields: Dict[str, str] = {}
+            for name in OPENCODE_ACTIVITY_STRING_FIELDS:
+                if name in record:
+                    value = _coerce_activity_string(record.get(name))
+                    if value is None:
+                        unsupported = True
+                    else:
+                        fields[name] = value
+            for name in OPENCODE_ACTIVITY_NUMBER_FIELDS:
+                if name in record:
+                    value = _coerce_activity_number(record.get(name))
+                    if value is None:
+                        unsupported = True
+                    else:
+                        fields[name] = value
+            record_observed_at = observed_at
+            raw_timestamp = record.get("timestamp", record.get("observed_at"))
+            if raw_timestamp is not None:
+                if _is_valid_timestamp(raw_timestamp):
+                    record_observed_at = raw_timestamp
+                else:
+                    unsupported = True
+            if not fields:
+                malformed = True
+                warnings.append("Ignored unsupported OpenCode activity records.")
+                continue
+            fields_text = "; ".join(
+                "{}={}".format(name, fields[name]) for name in sorted(fields)
+            )
+            signature = (record_id, fields_text, record_observed_at)
+            if signature in seen_activity:
+                continue
+            seen_activity.add(signature)
+            activity_records.append(signature)
+
+        if "cost_summary" in result:
+            cost_seen = True
+            raw_cost = result.get("cost_summary")
+            if not isinstance(raw_cost, Mapping):
+                malformed = True
+                warnings.append("AWX job-event data was malformed.")
+            else:
+                parsed_any = False
+                for name in OPENCODE_COST_SUMMARY_FIELDS:
+                    if name not in raw_cost:
+                        continue
+                    value = _coerce_activity_number(raw_cost.get(name))
+                    if value is None:
+                        unsupported = True
+                        continue
+                    parsed_any = True
+                    if name in cost_fields and cost_fields[name] != value:
+                        conflicting = True
+                    cost_fields[name] = value
+                if not parsed_any:
+                    unsupported = True
+
+    if unsupported:
+        malformed = True
+        warnings.append("Ignored unsupported OpenCode activity records.")
+    if conflicting:
+        malformed = True
+        warnings.append("Conflicting OpenCode cost summary observations were retained.")
+    if total_activity_records > MAX_ACTIVITY_RECORDS:
+        malformed = True
+        warnings.append("OpenCode activity output was truncated to 50 records.")
+    if len(activity_records) > MAX_ACTIVITY_RECORDS:
+        activity_records = activity_records[:MAX_ACTIVITY_RECORDS]
+        malformed = True
+        warnings.append("OpenCode activity output was truncated to 50 records.")
+
+    assumed_now = latest_time or fallback_time
+    job_link = build_job_url(base_url, job_id)
+
+    def _evidence(
+        evidence_id: str, observed_at: str, fact_value: str
+    ) -> Dict[str, Any]:
+        if len(fact_value) > MAX_FACT_VALUE_CHARS:
+            fact_value = fact_value[:MAX_FACT_VALUE_CHARS]
+        return {
+            "evidence_id": evidence_id,
+            "source": "awx",
+            "source_link": job_link,
+            "identity": {
+                "afk_run_id": afk_run_id,
+                "execution_id": execution_id,
+            },
+            "observed_at": observed_at,
+            "fact_kind": "inspection_result",
+            "fact_state": "established",
+            "fact_value": fact_value,
+        }
+
+    summary_items: List[Dict[str, Any]] = []
+    if matched and (activity_records or total_activity_records or cost_seen):
+        if activity_records or total_activity_records:
+            summary_items.append(
+                _evidence(
+                    "ev-awx-inspection-{}-{}-activity-summary".format(
+                        OPENCODE_TEMPLATE_ID, job_id
+                    ),
+                    assumed_now,
+                    "opencode_activity[{}].activity_summary: records={}; total={}".format(
+                        session_id, len(activity_records), total_activity_records
+                    ),
+                )
+            )
+        if cost_fields:
+            summary_items.append(
+                _evidence(
+                    "ev-awx-inspection-{}-{}-cost-summary".format(
+                        OPENCODE_TEMPLATE_ID, job_id
+                    ),
+                    assumed_now,
+                    "opencode_activity[{}].cost_summary: {}".format(
+                        session_id,
+                        "; ".join(
+                            "{}={}".format(name, cost_fields[name])
+                            for name in sorted(cost_fields)
+                        ),
+                    ),
+                )
+            )
+
+    activity_items: List[Dict[str, Any]] = []
+    for index, (record_id, fields_text, record_observed_at) in enumerate(
+        activity_records
+    ):
+        activity_items.append(
+            _evidence(
+                "ev-awx-inspection-{}-{}-{:02d}-activity".format(
+                    OPENCODE_TEMPLATE_ID, job_id, index
+                ),
+                record_observed_at,
+                "opencode_activity[{}].record[{}]: {}".format(
+                    session_id, record_id, fields_text
+                ),
+            )
+        )
+
+    evidence = summary_items + activity_items
+    if len(evidence) > MAX_INSPECTION_EVIDENCE:
+        evidence = evidence[:MAX_INSPECTION_EVIDENCE]
+        malformed = True
+        warnings.append(
+            "OpenCode activity evidence was truncated to the shared 50-record cap."
+        )
+    if not evidence and not malformed:
+        if matched:
+            warnings.append("AWX job events contained no opencode_activity records.")
+        else:
+            warnings.append("AWX job events contained no opencode_activity result.")
+    return evidence, assumed_now, _finalize_warnings(warnings), malformed, matched
+
+
 def _accepts_keyword(func: Any, name: str) -> bool:
     try:
         signature = inspect.signature(func)
@@ -416,6 +755,7 @@ class AwxInspectionAdapter:
         awx_client: Optional[Any] = None,
         *,
         cluster_context: Optional[str] = None,
+        opencode_database_path: Optional[str] = None,
         now: Optional[Callable[[], str]] = None,
         poll_interval_seconds: float = DEFAULT_POLL_INTERVAL_SECONDS,
         sleep: Optional[Callable[[float], Any]] = None,
@@ -428,6 +768,14 @@ class AwxInspectionAdapter:
             else getattr(config, "cluster_context", "")
         )
         self._cluster_context = validate_cluster_context(raw_context)
+        raw_database_path = (
+            opencode_database_path
+            if opencode_database_path is not None
+            else getattr(config, "opencode_database_path", "")
+        )
+        self._opencode_database_path = validate_inspection_database_path(
+            raw_database_path
+        )
         base_url = getattr(config, "base_url", "") if config is not None else ""
         self._base_url = normalize_base_url(base_url)
         self._now = now if now is not None else utc_now_iso
@@ -440,7 +788,7 @@ class AwxInspectionAdapter:
         self._sleep = sleep if sleep is not None else asyncio.sleep
 
     @property
-    def available(self) -> bool:
+    def cluster_overview_available(self) -> bool:
         return bool(
             self._client is not None
             and self._cluster_context is not None
@@ -448,8 +796,37 @@ class AwxInspectionAdapter:
         )
 
     @property
+    def opencode_activity_available(self) -> bool:
+        return bool(
+            self._client is not None
+            and self._opencode_database_path is not None
+            and self._base_url is not None
+        )
+
+    @property
+    def available(self) -> bool:
+        return self.cluster_overview_available or self.opencode_activity_available
+
+    def is_tool_available(self, tool_name: Any) -> bool:
+        if tool_name == CLUSTER_OVERVIEW_TOOL_NAME:
+            return self.cluster_overview_available
+        if tool_name == OPENCODE_ACTIVITY_TOOL_NAME:
+            return self.opencode_activity_available
+        return False
+
+    def available_tool_specs(self) -> List[Dict[str, Any]]:
+        return available_tool_specs(
+            include_cluster=self.cluster_overview_available,
+            include_opencode=self.opencode_activity_available,
+        )
+
+    @property
     def cluster_context(self) -> Optional[str]:
         return self._cluster_context
+
+    @property
+    def opencode_database_path(self) -> Optional[str]:
+        return self._opencode_database_path
 
     def _target(self) -> str:
         return self._cluster_context or "unconfigured"
@@ -495,12 +872,17 @@ class AwxInspectionAdapter:
         return result
 
     def _error_envelope(
-        self, code: str, now: Callable[[], str]
+        self,
+        code: str,
+        now: Callable[[], str],
+        *,
+        template_id: int = KUBERNETES_TEMPLATE_ID,
+        target: Optional[str] = None,
     ) -> InspectionEnvelope:
         observed_at = _safe_now(now)
         if code == "missing_template":
             status = "unavailable"
-            warning = "AWX job template 500 is unavailable."
+            warning = "AWX job template {} is unavailable.".format(template_id)
         elif code == "timed_out":
             status = "unavailable"
             warning = "AWX supplemental inspection timed out."
@@ -524,7 +906,7 @@ class AwxInspectionAdapter:
             warning = "AWX supplemental inspection failed."
         return InspectionEnvelope(
             status=status,
-            target=self._target(),
+            target=target if target is not None else self._target(),
             observed_at=observed_at,
             evidence=[],
             warnings=[warning],
@@ -537,29 +919,24 @@ class AwxInspectionAdapter:
             return exc.code
         return "failed"
 
-    async def inspect_cluster_overview(
+    async def _execute_inspection_job(
         self,
-        afk_run_id: str,
-        *,
-        budget: Optional[RequestBudget] = None,
-        deadline_at: Optional[float] = None,
-    ) -> InspectionEnvelope:
-        now = lambda: _safe_now(self._now)
-        if not self.available or budget is None:
-            return InspectionEnvelope(
-                status="unavailable",
-                target=self._target(),
-                observed_at=now(),
-                evidence=[],
-                warnings=["Kubernetes inspection is not configured."],
-            )
-        entry = INSPECTION_ALLOWLIST[CLUSTER_OVERVIEW_TOOL_NAME]
-        extra_vars = {
-            "query": entry.query,
-            "cluster_context": self._cluster_context,
-        }
+        entry: InspectionAllowlistEntry,
+        extra_vars: Dict[str, Any],
+        now: Callable[[], str],
+        budget: RequestBudget,
+        deadline_at: Optional[float],
+        target: str,
+    ) -> Tuple[
+        Optional[Tuple[str, Optional[str], Any]], Optional[InspectionEnvelope]
+    ]:
         if self._remaining(budget, deadline_at) <= 0.0:
-            return self._error_envelope("timed_out", now)
+            return None, self._error_envelope(
+                "timed_out",
+                now,
+                template_id=entry.template_id,
+                target=target,
+            )
         try:
             launch = await self._call(
                 "launch_approved_inspection_job",
@@ -571,15 +948,35 @@ class AwxInspectionAdapter:
             raise
         except BaseException as exc:
             logger.warning("AWX supplemental inspection launch failed")
-            return self._error_envelope(self._code_for_exception(exc), now)
+            return None, self._error_envelope(
+                self._code_for_exception(exc),
+                now,
+                template_id=entry.template_id,
+                target=target,
+            )
         if not isinstance(launch, Mapping):
-            return self._error_envelope("malformed_response", now)
+            return None, self._error_envelope(
+                "malformed_response",
+                now,
+                template_id=entry.template_id,
+                target=target,
+            )
         job_id = _normalize_job_id(launch.get("id"))
         if job_id is None:
-            return self._error_envelope("malformed_response", now)
+            return None, self._error_envelope(
+                "malformed_response",
+                now,
+                template_id=entry.template_id,
+                target=target,
+            )
         status_value = launch.get("status")
         if status_value is not None and not isinstance(status_value, str):
-            return self._error_envelope("malformed_response", now)
+            return None, self._error_envelope(
+                "malformed_response",
+                now,
+                template_id=entry.template_id,
+                target=target,
+            )
 
         terminal_success = ("successful", "succeeded")
         terminal_failure = (
@@ -593,10 +990,20 @@ class AwxInspectionAdapter:
         polls = 0
         while status_value not in terminal:
             if polls >= MAX_JOB_POLLS:
-                return self._error_envelope("timed_out", now)
+                return None, self._error_envelope(
+                    "timed_out",
+                    now,
+                    template_id=entry.template_id,
+                    target=target,
+                )
             remaining = self._remaining(budget, deadline_at)
             if remaining <= 0.0:
-                return self._error_envelope("timed_out", now)
+                return None, self._error_envelope(
+                    "timed_out",
+                    now,
+                    template_id=entry.template_id,
+                    target=target,
+                )
             await self._sleep(min(self._poll_interval, remaining))
             try:
                 status_payload = await self._call(
@@ -606,12 +1013,27 @@ class AwxInspectionAdapter:
                 raise
             except BaseException as exc:
                 logger.warning("AWX supplemental inspection status lookup failed")
-                return self._error_envelope(self._code_for_exception(exc), now)
+                return None, self._error_envelope(
+                    self._code_for_exception(exc),
+                    now,
+                    template_id=entry.template_id,
+                    target=target,
+                )
             if not isinstance(status_payload, Mapping):
-                return self._error_envelope("malformed_response", now)
+                return None, self._error_envelope(
+                    "malformed_response",
+                    now,
+                    template_id=entry.template_id,
+                    target=target,
+                )
             status_value = status_payload.get("status")
             if status_value is not None and not isinstance(status_value, str):
-                return self._error_envelope("malformed_response", now)
+                return None, self._error_envelope(
+                    "malformed_response",
+                    now,
+                    template_id=entry.template_id,
+                    target=target,
+                )
             polls += 1
 
         try:
@@ -624,14 +1046,214 @@ class AwxInspectionAdapter:
             logger.warning("AWX supplemental inspection event lookup failed")
             code = self._code_for_exception(exc)
             if code == "not_found":
-                envelope = self._error_envelope("not_found", now)
+                envelope = self._error_envelope(
+                    "not_found",
+                    now,
+                    template_id=entry.template_id,
+                    target=target,
+                )
                 if status_value in terminal_failure:
                     envelope.warnings.append(
                         "AWX inspection job did not complete successfully."
                     )
-                return envelope
-            return self._error_envelope(code, now)
+                return None, envelope
+            return None, self._error_envelope(
+                code,
+                now,
+                template_id=entry.template_id,
+                target=target,
+            )
+        return (job_id, status_value, events_payload), None
 
+    def _prove_activity_binding(
+        self,
+        afk_run_id: str,
+        execution_bindings: Optional[List[Mapping[str, Any]]],
+        evidence: Optional[List[Mapping[str, Any]]],
+    ) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+        bindings = execution_bindings if isinstance(execution_bindings, list) else []
+        matching: List[Mapping[str, Any]] = []
+        foreign = False
+        for binding in bindings:
+            if not isinstance(binding, Mapping):
+                continue
+            if binding.get("afk_run_id") != afk_run_id:
+                foreign = True
+                continue
+            if binding.get("status") != "established":
+                continue
+            matching.append(binding)
+        if not matching:
+            if foreign:
+                warning = (
+                    "OpenCode activity session binding referenced a different "
+                    "AFK run."
+                )
+            else:
+                warning = (
+                    "OpenCode activity session binding was not established for "
+                    "the requested AFK run."
+                )
+            return None, None, warning
+        evidence_by_id: Dict[str, Mapping[str, Any]] = {}
+        if isinstance(evidence, list):
+            for item in evidence:
+                if isinstance(item, Mapping) and isinstance(
+                    item.get("evidence_id"), str
+                ):
+                    evidence_by_id[item["evidence_id"]] = item
+        targets = set()
+        for binding in matching:
+            execution_id = binding.get("execution_id")
+            session_id = validate_inspection_session_id(binding.get("session_id"))
+            if not isinstance(execution_id, str) or not _JOB_ID_RE.match(
+                execution_id
+            ):
+                return None, None, "OpenCode activity session binding was not proven."
+            if session_id is None:
+                return None, None, "OpenCode activity session binding was not proven."
+            if isinstance(evidence, list):
+                evidence_ids = binding.get("evidence_ids")
+                if not isinstance(evidence_ids, list) or not evidence_ids:
+                    return (
+                        None,
+                        None,
+                        "OpenCode activity session binding was not proven.",
+                    )
+                linked = False
+                for evidence_id in evidence_ids:
+                    item = evidence_by_id.get(evidence_id)
+                    if not isinstance(item, Mapping):
+                        continue
+                    if item.get("source") != "awx":
+                        continue
+                    identity = item.get("identity")
+                    if (
+                        isinstance(identity, Mapping)
+                        and identity.get("afk_run_id") == afk_run_id
+                        and identity.get("execution_id") == execution_id
+                    ):
+                        linked = True
+                        break
+                if not linked:
+                    return (
+                        None,
+                        None,
+                        "OpenCode activity session binding was not proven.",
+                    )
+            targets.add((execution_id, session_id))
+        if len(targets) != 1:
+            return None, None, "OpenCode activity session binding was ambiguous."
+        execution_id, session_id = next(iter(targets))
+        return execution_id, session_id, None
+
+    async def inspect_opencode_activity(
+        self,
+        afk_run_id: str,
+        *,
+        execution_bindings: Optional[List[Mapping[str, Any]]] = None,
+        evidence: Optional[List[Mapping[str, Any]]] = None,
+        budget: Optional[RequestBudget] = None,
+        deadline_at: Optional[float] = None,
+    ) -> InspectionEnvelope:
+        now = lambda: _safe_now(self._now)
+        if not self.opencode_activity_available or budget is None:
+            return InspectionEnvelope(
+                status="unavailable",
+                target="unconfigured",
+                observed_at=now(),
+                evidence=[],
+                warnings=["OpenCode activity inspection is not configured."],
+            )
+        execution_id, session_id, binding_warning = self._prove_activity_binding(
+            afk_run_id, execution_bindings, evidence
+        )
+        if (
+            binding_warning is not None
+            or session_id is None
+            or execution_id is None
+        ):
+            warning = binding_warning or (
+                "OpenCode activity session binding was not proven."
+            )
+            return InspectionEnvelope(
+                status="error" if "ambiguous" in warning else "unavailable",
+                target="unproven",
+                observed_at=now(),
+                evidence=[],
+                warnings=[warning],
+            )
+        entry = INSPECTION_ALLOWLIST[OPENCODE_ACTIVITY_TOOL_NAME]
+        target = session_id
+        extra_vars = {
+            "query": entry.query,
+            "database_path": self._opencode_database_path,
+            "session_id": session_id,
+        }
+        result, error = await self._execute_inspection_job(
+            entry, extra_vars, now, budget, deadline_at, target
+        )
+        if error is not None:
+            return error
+        assert result is not None
+        job_id, status_value, events_payload = result
+        evidence_items, observed_at, warnings, malformed, _matched = (
+            normalize_opencode_activity_events(
+                afk_run_id=afk_run_id,
+                execution_id=execution_id,
+                database_path=self._opencode_database_path,
+                session_id=session_id,
+                job_id=job_id,
+                base_url=self._base_url,
+                payload=events_payload,
+                now=lambda: _safe_now(self._now),
+            )
+        )
+        if evidence_items:
+            status = "partial" if malformed else "ok"
+        else:
+            status = "error" if malformed else "unavailable"
+        terminal_failure = ("failed", "error", "canceled", "cancelled", "timed_out")
+        if status_value in terminal_failure:
+            warnings.append("AWX inspection job did not complete successfully.")
+            status = "partial" if evidence_items else "error"
+        return InspectionEnvelope(
+            status=status,
+            target=target,
+            observed_at=observed_at,
+            evidence=evidence_items,
+            warnings=warnings,
+        )
+
+    async def inspect_cluster_overview(
+        self,
+        afk_run_id: str,
+        *,
+        budget: Optional[RequestBudget] = None,
+        deadline_at: Optional[float] = None,
+    ) -> InspectionEnvelope:
+        now = lambda: _safe_now(self._now)
+        if not self.cluster_overview_available or budget is None:
+            return InspectionEnvelope(
+                status="unavailable",
+                target=self._target(),
+                observed_at=now(),
+                evidence=[],
+                warnings=["Kubernetes inspection is not configured."],
+            )
+        entry = INSPECTION_ALLOWLIST[CLUSTER_OVERVIEW_TOOL_NAME]
+        target = self._target()
+        extra_vars = {
+            "query": entry.query,
+            "cluster_context": self._cluster_context,
+        }
+        result, error = await self._execute_inspection_job(
+            entry, extra_vars, now, budget, deadline_at, target
+        )
+        if error is not None:
+            return error
+        assert result is not None
+        job_id, status_value, events_payload = result
         evidence, observed_at, warnings, malformed, _matched = (
             normalize_cluster_overview_events(
                 afk_run_id=afk_run_id,
@@ -646,12 +1268,13 @@ class AwxInspectionAdapter:
             status = "partial" if malformed else "ok"
         else:
             status = "error" if malformed else "unavailable"
+        terminal_failure = ("failed", "error", "canceled", "cancelled", "timed_out")
         if status_value in terminal_failure:
             warnings.append("AWX inspection job did not complete successfully.")
             status = "partial" if evidence else "error"
         return InspectionEnvelope(
             status=status,
-            target=self._target(),
+            target=target,
             observed_at=observed_at,
             evidence=evidence,
             warnings=warnings,
