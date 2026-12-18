@@ -137,7 +137,7 @@ the shared budget and the configurable 180-second default graph hard cap:
   failed execution remains failed even if a later execution recovers.
 - At most 3 supplemental AWX calls are executed across the four allowlisted
   inspection families (OpenCode activity template #219, OpenCode runner #303,
-  a new read-only FastAPI gateway playbook/template, and Kubernetes #500);
+  FastAPI Gateway read-only template #501, and Kubernetes #500);
   requests beyond the limit are rejected.
 - The response `evidence` list is capped at 50 records. Decision-critical
   baseline evidence is preserved or the result reports explicit uncertainty

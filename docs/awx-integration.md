@@ -50,7 +50,13 @@ bindings (matching baseline evidence), followed by the same status and bounded
 event reads; the model never supplies a target, session, process identifier,
 command or flag. No additional runtime variable is required beyond the
 configured AWX base URL and token; template #303 defines the fixed read-only
-runner target inventory.
+runner target inventory. For the FastAPI Gateway, the adapter may issue `POST
+<base>/api/v2/job_templates/501/launch/` only with the fixed `fastapi_gateway`
+query and the configured trusted `gateway_url`, `namespace` and `pod` extra
+vars (matching the `fastapi_gateway_inspection.yml` read-only playbook),
+followed by the same status and bounded event reads; the model never supplies a
+host, URL, namespace, pod, command, metric name or target. The tool is exposed
+only when the AWX client and all three trusted target values are configured.
 
 ## Runtime configuration
 
@@ -61,6 +67,9 @@ runner target inventory.
 | `AFK_AWX_TIMEOUT_SECONDS` | Optional positive float request timeout; defaults to 5 seconds. Invalid/non-positive values use the default. |
 | `AFK_AWX_CLUSTER_CONTEXT` | Explicit configured public-cluster context for the allowlisted Kubernetes `cluster_overview` supplemental inspection (template #500). Required to expose the `cluster_overview` model tool; never supplied by the model. |
 | `AFK_AWX_OPENCODE_DATABASE_PATH` | Trusted absolute database path pinned for the allowlisted OpenCode session-activity supplemental inspection (template #219, `session_activity.yml` playbook). Required to expose the `opencode_activity` model tool; never supplied by the model. |
+| `AFK_AWX_FASTAPI_GATEWAY_URL` | Trusted normalized `http`/`https` FastAPI Gateway target base URL with no userinfo, query or fragment, used for the allowlisted `/health`, `/ready` and `/metrics` probes (template #501, `fastapi_gateway_inspection.yml` playbook). Required (with namespace and pod) to expose the `fastapi_gateway` model tool; never supplied by the model. |
+| `AFK_AWX_FASTAPI_GATEWAY_NAMESPACE` | Trusted Kubernetes namespace for the allowlisted bounded pod-log read (template #501). Required (with URL and pod) to expose `fastapi_gateway`; never supplied by the model. |
+| `AFK_AWX_FASTAPI_GATEWAY_POD` | Trusted pod name for the allowlisted bounded pod-log read (template #501). Required (with URL and namespace) to expose `fastapi_gateway`; never supplied by the model. |
 
 Tests and embedders can inject configuration, a client or a transport:
 
@@ -172,6 +181,74 @@ A missing/blank status becomes `fact_state: not_established` with a `missing`
 `execution_outcome` uncertainty. An unrecognized string status becomes
 `fact_state: unknown` with an `unknown` uncertainty. Neither is guessed.
 
+### FastAPI Gateway AWX job-event JSON contract
+
+The approved FastAPI Gateway template #501 (`fastapi_gateway_inspection.yml`)
+emits one `runner_on_ok` event whose `event_data.task` is `fastapi_gateway` and
+whose `event_data.res` object is:
+
+```json
+{
+  "query": "fastapi_gateway",
+  "target": {
+    "url": "https://fastapi-gateway.example.invalid",
+    "namespace": "gateway-prod",
+    "pod": "fastapi-gateway-0"
+  },
+  "health": {
+    "endpoint": "/health",
+    "status_code": 200,
+    "ok": true,
+    "latency_ms": 12.5
+  },
+  "readiness": {
+    "endpoint": "/ready",
+    "status_code": 200,
+    "ok": true,
+    "latency_ms": 8.25
+  },
+  "pod_logs": {
+    "pod": "fastapi-gateway-0",
+    "lines": ["INFO request completed status=200", "DEBUG [REDACTED]"]
+  },
+  "metrics": {
+    "http_requests_total": 1420,
+    "http_request_duration_seconds": 0.1234
+  }
+}
+```
+
+- `query` must be the fixed `fastapi_gateway` value and `target` must exactly
+  match the configured trusted URL, namespace and pod; events for any other
+  scope are ignored with a sanitized warning.
+- `health` must target `/health` and `readiness` must target `/ready`; each
+  requires an integer HTTP `status_code` (100-599), boolean `ok` and optional
+  non-negative numeric `latency_ms`. The playbook emits these as native JSON
+  numbers/booleans via a single templated result object; the normalizer also
+  defensively accepts bounded numeric strings (for example `"200"` and
+  `"12.5"`) and boolean strings produced by Ansible template variations.
+  Invalid or out-of-range probe data is rejected as malformed.
+- `pod_logs.pod` must match the configured pod and `lines` is a bounded list of
+  strings. Only up to 50 lines are retained; each line has control characters
+  stripped, is bounded to 256 characters and sensitive lines
+  (`password`/`passwd`/`secret`/`token`/`authorization`/`bearer`/`api_key`/
+  `credential`/private key) are replaced with `[REDACTED]`. Raw stdout, raw
+  logs, event bodies and incidental fields are never read.
+- `metrics` must be a JSON object of numeric values (bounded numeric strings
+  are accepted defensively the same way as probe numbers). Only allowlisted
+  metric names are summarized: `http_requests_total`,
+  `http_request_duration_seconds`, `http_request_duration_seconds_sum`,
+  `http_request_duration_seconds_count`, `process_resident_memory_bytes`,
+  `process_cpu_seconds_total` and `asgi_requests_total`. Non-allowlisted names,
+  non-numeric values and raw exposition payloads are omitted or rejected with a
+  sanitized warning.
+- Normalized health, readiness, allowlisted numeric metric summaries, pod-log
+  summary and redacted log-line facts become source-linked `awx`
+  `inspection_result` evidence bounded by the shared 50-record response cap.
+  Missing templates, malformed/unavailable events, timeouts and tool failures
+  use the shared informational/partial envelope with sanitized warnings and
+  never alter baseline evidence, deterministic decisions or failure stages.
+
 ## Evidence and binding mapping
 
 Source links are based only on the configured base URL:
@@ -247,7 +324,8 @@ never reported as `no_failure_detected`.
 
 Recorded offline fixtures live in `tests/fixtures/awx/` (single/multiple
 executions with sessions, empty results, conflicting binding, ambiguous
-execution binding, missing run binding, foreign run and invalid shape) and
+execution binding, missing run binding, foreign run, invalid shape and
+`job_events_fastapi_gateway.json` for template #501) and
 `tests/fixtures/gateway/` (including a multi-execution fixture with matching
 sessions). Tests use local fake HTTP servers on `127.0.0.1` and injected/mocked
 transports; no live credentials are used.
@@ -263,6 +341,11 @@ transports; no live credentials are used.
   AWX client exceptions, runtime env configuration, gateway-only compatibility,
   repeatability, contract validation via the reusable validator and token
   redaction in responses/logs.
+- `tests/test_fastapi_gateway.py` covers the allowlisted FastAPI Gateway
+  template #501 tool, configured target gating, `/health`/`/ready`, 50-line
+  redacted pod logs, `/metrics` allowlist numeric summaries, shared limits,
+  sanitized failure envelopes, baseline/verdict invariance and secret redaction
+  using `tests/fixtures/awx/job_events_fastapi_gateway.json`.
 - The follow-up issue #17 implementation updates `tests/test_graph.py` to
   cover the offline API-level bounded graph loop with fake Gateway/AWX clients:
   deterministic required baseline evidence, verdict invariance, allowlisted

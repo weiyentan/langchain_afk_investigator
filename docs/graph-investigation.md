@@ -14,9 +14,13 @@
 > family (`opencode_runner`) through read-only AWX template #303 and its
 > read-only tmux/process `runner_inspection.yml` playbook, pinned to a proven
 > session binding for the requested AFK run and normalized into bounded session
-> and process facts. The FastAPI gateway inspection family remains follow-up
-> implementation work. The existing `POST /v1/investigations` endpoint and
-> `{"afk_run_id": "..."}` request shape remain unchanged.
+> and process facts. Issue #23 adds the FastAPI Gateway family
+> (`fastapi_gateway`) through the new read-only AWX template #501 and its
+> `fastapi_gateway_inspection.yml` playbook, pinned to configured trusted URL,
+> namespace and pod target values and normalized into health, readiness,
+> redacted pod-log and allowlisted numeric metric facts. The existing
+> `POST /v1/investigations` endpoint and `{"afk_run_id": "..."}` request shape
+> remain unchanged.
 
 ## Boundary and verdict invariance
 
@@ -90,7 +94,7 @@ are never exposed or included in model input.
 | --- | --- | --- | --- |
 | OpenCode activity | Existing template #219 and its session-activity playbook | Pin the database path; cap activity output at 50 records | Activity and cost summaries |
 | OpenCode runner | Existing template #303 and its read-only tmux/process playbook | No model-provided target or command; omit sensitive command arguments | Bounded session and process facts |
-| FastAPI gateway | New read-only playbook and AWX job template | Configured targets only; probe `/health` and `/ready`; collect up to 50 redacted pod-log lines; return numeric summaries only for allowlisted `/metrics` names | Health, readiness, redacted log and allowlisted metric facts |
+| FastAPI gateway | New read-only template #501 and `fastapi_gateway_inspection.yml` playbook | Configured targets only; probe `/health` and `/ready`; collect up to 50 redacted pod-log lines; return numeric summaries only for allowlisted `/metrics` names | Health, readiness, redacted log and allowlisted metric facts |
 | Kubernetes | Existing template #500 | Explicit configured cluster context and allowlisted read queries only; cap at 50 records; block Secret data, pod exec and all writes | Bounded cluster query facts |
 
 The template numbers and read-only playbooks above are the approved allowlist.
@@ -264,6 +268,34 @@ job-event JSON; live AWX launches are not part of normal CI.
   links. Rules ignore informational `inspection_result` evidence.
 - Tests use the offline API-level graph harness with scripted models, fake AWX
   clients and `tests/fixtures/awx/job_events_opencode_runner.json`.
+
+## FastAPI Gateway implementation notes
+
+- The allowlisted tool `fastapi_gateway` is exposed only when AWX supplemental
+  inspection is configured with valid trusted
+  `AFK_AWX_FASTAPI_GATEWAY_URL`, `AFK_AWX_FASTAPI_GATEWAY_NAMESPACE` and
+  `AFK_AWX_FASTAPI_GATEWAY_POD` target values. The model may pass `{}` or
+  `{"query": "fastapi_gateway"}`; any template, playbook, host, URL, namespace,
+  pod, command, metric name, target or write argument is rejected before any
+  AWX launch.
+- Only template #501 with the fixed `query`, `gateway_url`, `namespace` and
+  `pod` extra vars is launched, within the shared 3-call limit, 180-second
+  graph hard deadline and 50-record response cap. Forced task results must
+  match the configured target scope, `query` and `pod`.
+- Health and readiness facts come only from the configured `/health` and
+  `/ready` probe results. Pod logs are bounded to 50 redacted lines (sensitive
+  lines replaced with `[REDACTED]`, control characters stripped and line length
+  bounded); stdout, raw event bodies and raw sensitive logs are never read.
+  Only numeric summaries for the approved `/metrics` allowlist are emitted;
+  non-allowlisted metrics, non-numeric values and raw exposition payloads are
+  omitted or rejected. Output is normalized into source-linked `awx`
+  `inspection_result` evidence capped by the shared 50-record response cap.
+  Rules ignore informational `inspection_result` evidence. Missing templates,
+  malformed/unavailable event data, timeouts and tool failures use the shared
+  sanitized informational/partial envelope and never alter baseline evidence,
+  deterministic decisions or failure stages.
+- Tests use the offline API-level graph harness with scripted models, fake AWX
+  clients and `tests/fixtures/awx/job_events_fastapi_gateway.json`.
 
 ## Required test coverage
 

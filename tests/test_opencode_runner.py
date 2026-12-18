@@ -279,6 +279,7 @@ def test_opencode_runner_allowlist_entry_is_fixed():
     assert entry.playbook == "runner_inspection.yml"
     assert set(INSPECTION_ALLOWLIST) == {
         "cluster_overview",
+        "fastapi_gateway",
         "opencode_activity",
         "opencode_runner",
     }

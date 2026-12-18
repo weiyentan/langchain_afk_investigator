@@ -44,6 +44,7 @@ from .explanations import (
 from .gateway import GatewayFetchResult
 from .inspection import (
     CLUSTER_OVERVIEW_TOOL_NAME,
+    FASTAPI_GATEWAY_TOOL_NAME,
     MAX_SUPPLEMENTAL_CALLS,
     OPENCODE_ACTIVITY_TOOL_NAME,
     OPENCODE_RUNNER_TOOL_NAME,
@@ -65,6 +66,7 @@ TOOL_FETCH_AWX_JOBS = "fetch_awx_jobs"
 ALLOWED_TOOL_NAMES: frozenset = frozenset(
     (
         CLUSTER_OVERVIEW_TOOL_NAME,
+        FASTAPI_GATEWAY_TOOL_NAME,
         OPENCODE_ACTIVITY_TOOL_NAME,
         OPENCODE_RUNNER_TOOL_NAME,
     )
@@ -943,6 +945,9 @@ class GraphInvestigator:
         graph_deadline_seconds: Optional[float] = None,
         cluster_context: Optional[str] = None,
         opencode_database_path: Optional[str] = None,
+        fastapi_gateway_url: Optional[str] = None,
+        fastapi_gateway_namespace: Optional[str] = None,
+        fastapi_gateway_pod: Optional[str] = None,
     ) -> None:
         self._gateway_client = gateway_client
         self._awx_client = awx_client
@@ -958,6 +963,9 @@ class GraphInvestigator:
             awx_client,
             cluster_context=cluster_context,
             opencode_database_path=opencode_database_path,
+            fastapi_gateway_url=fastapi_gateway_url,
+            fastapi_gateway_namespace=fastapi_gateway_namespace,
+            fastapi_gateway_pod=fastapi_gateway_pod,
         )
         self._secrets = self._configured_secrets()
 
@@ -1400,6 +1408,12 @@ class GraphInvestigator:
                         budget=state["budget"],
                         deadline_at=float(state.get("graph_deadline_at", 0.0)),
                     )
+                )
+            elif tool_name == FASTAPI_GATEWAY_TOOL_NAME:
+                envelope = await self._inspection_adapter.inspect_fastapi_gateway(
+                    state["afk_run_id"],
+                    budget=state["budget"],
+                    deadline_at=float(state.get("graph_deadline_at", 0.0)),
                 )
             elif tool_name == CLUSTER_OVERVIEW_TOOL_NAME:
                 envelope = await self._inspection_adapter.inspect_cluster_overview(

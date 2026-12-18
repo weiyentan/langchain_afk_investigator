@@ -1,12 +1,15 @@
 """Allowlisted, bounded, read-only supplemental AWX inspection.
 
-Three fixed inspections are approved: the Kubernetes ``cluster_overview`` query
+Four fixed inspections are approved: the Kubernetes ``cluster_overview`` query
 through read-only AWX job template #500 against an explicitly configured
 public-cluster context, the OpenCode session-activity inspection through
 read-only AWX job template #219 using a trusted configured database path and a
-proven session binding for the requested AFK run, and the OpenCode runner
+proven session binding for the requested AFK run, the OpenCode runner
 tmux/process inspection through read-only AWX job template #303 using the same
-proven session binding.  The model may name an
+proven session binding, and the FastAPI Gateway inspection through read-only
+AWX job template #501 using configured trusted target URL, namespace and pod
+values (probing `/health` and `/ready`, bounded redacted pod logs and
+allowlisted numeric `/metrics` summaries).  The model may name an
 allowlisted tool and optionally repeat its fixed query name; templates, URLs,
 targets, contexts, database paths, sessions, namespaces, commands and write
 operations never come from model input.  AWX job-event JSON is deterministically
@@ -30,6 +33,9 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 from .awx import (
     AwxInspectionError,
     build_job_url,
+    validate_fastapi_gateway_namespace,
+    validate_fastapi_gateway_pod,
+    validate_fastapi_gateway_url,
     validate_inspection_database_path,
     validate_inspection_session_id,
 )
@@ -47,9 +53,25 @@ OPENCODE_ACTIVITY_TOOL_NAME = "opencode_activity"
 OPENCODE_RUNNER_TEMPLATE_ID = 303
 OPENCODE_RUNNER_QUERY = "opencode_runner"
 OPENCODE_RUNNER_TOOL_NAME = "opencode_runner"
+FASTAPI_GATEWAY_TEMPLATE_ID = 501
+FASTAPI_GATEWAY_QUERY = "fastapi_gateway"
+FASTAPI_GATEWAY_TOOL_NAME = "fastapi_gateway"
+FASTAPI_GATEWAY_METRIC_ALLOWLIST = frozenset(
+    (
+        "http_requests_total",
+        "http_request_duration_seconds",
+        "http_request_duration_seconds_sum",
+        "http_request_duration_seconds_count",
+        "process_resident_memory_bytes",
+        "process_cpu_seconds_total",
+        "asgi_requests_total",
+    )
+)
 MAX_SUPPLEMENTAL_CALLS = 3
 MAX_ACTIVITY_RECORDS = 50
 MAX_RUNNER_RECORDS = 50
+MAX_GATEWAY_LOG_LINES = 50
+MAX_GATEWAY_LOG_LINE_CHARS = 256
 MAX_INSPECTION_EVIDENCE = 50
 MAX_ENVELOPE_WARNINGS = 20
 MAX_JOB_POLLS = 600
@@ -63,6 +85,9 @@ _CLUSTER_CONTEXT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]*$")
 _FACT_VALUE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:+-]{0,63}$")
 _JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$")
 _ACTIVITY_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:+-]{0,63}$")
+_GATEWAY_LOG_SECRET_RE = re.compile(
+    r"(?i)(password|passwd|secret|token|authorization|bearer|api[_-]?key|credential|private[ _-]?key)"
+)
 
 CLUSTER_OVERVIEW_FACT_NAMES = frozenset(
     (
@@ -142,10 +167,18 @@ OPENCODE_RUNNER_ENTRY = InspectionAllowlistEntry(
     query=OPENCODE_RUNNER_QUERY,
     playbook="runner_inspection.yml",
 )
+FASTAPI_GATEWAY_ENTRY = InspectionAllowlistEntry(
+    family="fastapi_gateway",
+    tool_name=FASTAPI_GATEWAY_TOOL_NAME,
+    template_id=FASTAPI_GATEWAY_TEMPLATE_ID,
+    query=FASTAPI_GATEWAY_QUERY,
+    playbook="fastapi_gateway_inspection.yml",
+)
 INSPECTION_ALLOWLIST: Dict[str, InspectionAllowlistEntry] = {
     KUBERNETES_CLUSTER_OVERVIEW_ENTRY.tool_name: KUBERNETES_CLUSTER_OVERVIEW_ENTRY,
     OPENCODE_ACTIVITY_ENTRY.tool_name: OPENCODE_ACTIVITY_ENTRY,
     OPENCODE_RUNNER_ENTRY.tool_name: OPENCODE_RUNNER_ENTRY,
+    FASTAPI_GATEWAY_ENTRY.tool_name: FASTAPI_GATEWAY_ENTRY,
 }
 
 
@@ -153,6 +186,7 @@ def available_tool_specs(
     include_cluster: bool = True,
     include_opencode: bool = False,
     include_opencode_runner: bool = False,
+    include_fastapi_gateway: bool = False,
 ) -> List[Dict[str, Any]]:
     """Return model-facing metadata for configured approved tools."""
     specs: List[Dict[str, Any]] = []
@@ -218,6 +252,30 @@ def available_tool_specs(
                         "query": {
                             "type": "string",
                             "enum": [OPENCODE_RUNNER_QUERY],
+                        }
+                    },
+                },
+            }
+        )
+    if include_fastapi_gateway:
+        specs.append(
+            {
+                "name": FASTAPI_GATEWAY_TOOL_NAME,
+                "description": (
+                    "Run the fixed read-only FastAPI Gateway inspection through "
+                    "approved AWX job template #501 against the configured target "
+                    "URL, namespace and pod. Probes /health and /ready, returns "
+                    "up to 50 redacted pod-log lines and numeric summaries for "
+                    "allowlisted /metrics names only. No target, template, URL, "
+                    "namespace, pod, command, metric or write options are accepted."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "query": {
+                            "type": "string",
+                            "enum": [FASTAPI_GATEWAY_QUERY],
                         }
                     },
                 },
@@ -1019,6 +1077,338 @@ def normalize_opencode_runner_events(
     return evidence, assumed_now, _finalize_warnings(warnings), malformed, matched
 
 
+_GATEWAY_NUMBER_RE = re.compile(
+    r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$"
+)
+_GATEWAY_STATUS_CODE_RE = re.compile(r"^[1-5][0-9]{2}$")
+
+
+def _coerce_gateway_number(value: Any) -> Optional[str]:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        text = str(value)
+        return text if len(text) <= 32 else None
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return None
+        text = format(value, ".12g")
+        return text if len(text) <= 32 else None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text or len(text) > 32 or not _GATEWAY_NUMBER_RE.match(text):
+            return None
+        try:
+            parsed = float(text)
+        except ValueError:
+            return None
+        return text if math.isfinite(parsed) else None
+    return None
+
+
+def _coerce_gateway_probe(
+    value: Any, endpoint: str
+) -> Optional[Dict[str, str]]:
+    if not isinstance(value, Mapping):
+        return None
+    if value.get("endpoint") != endpoint:
+        return None
+    status_code = value.get("status_code")
+    if isinstance(status_code, bool):
+        return None
+    if isinstance(status_code, int):
+        if not 100 <= status_code <= 599:
+            return None
+        normalized_status = str(status_code)
+    elif isinstance(status_code, str):
+        text = status_code.strip()
+        if not _GATEWAY_STATUS_CODE_RE.match(text):
+            return None
+        normalized_status = text
+    else:
+        return None
+    ok = value.get("ok")
+    if isinstance(ok, bool):
+        ok_value = ok
+    elif isinstance(ok, str) and ok.strip().lower() in ("true", "false"):
+        ok_value = ok.strip().lower() == "true"
+    else:
+        return None
+    fields: Dict[str, str] = {
+        "endpoint": endpoint,
+        "status_code": normalized_status,
+        "ok": "true" if ok_value else "false",
+    }
+    if "latency_ms" in value:
+        raw_latency = value.get("latency_ms")
+        latency = _coerce_gateway_number(raw_latency)
+        if latency is None:
+            return None
+        try:
+            latency_value = float(latency)
+        except ValueError:
+            return None
+        if not math.isfinite(latency_value) or latency_value < 0:
+            return None
+        fields["latency_ms"] = latency
+    return fields
+
+
+def _redact_gateway_log_line(line: Any) -> Optional[str]:
+    if not isinstance(line, str):
+        return None
+    cleaned = "".join(
+        ch if ch >= " " and ch != "\x7f" else " " for ch in line
+    ).strip()
+    if not cleaned:
+        return None
+    if _GATEWAY_LOG_SECRET_RE.search(cleaned) or "-----BEGIN" in cleaned:
+        return "[REDACTED]"
+    if len(cleaned) > MAX_GATEWAY_LOG_LINE_CHARS:
+        cleaned = cleaned[:MAX_GATEWAY_LOG_LINE_CHARS]
+    return cleaned
+
+
+def normalize_fastapi_gateway_events(
+    afk_run_id: str,
+    gateway_url: str,
+    namespace: str,
+    pod: str,
+    job_id: str,
+    base_url: str,
+    payload: Any,
+    now: Callable[[], str],
+) -> Tuple[List[Dict[str, Any]], str, List[str], bool, bool]:
+    """Normalize bounded AWX job-event JSON for template #501 gateway facts.
+
+    Returns ``(evidence, observed_at, warnings, partial_or_malformed, matched)``.
+    Only health/readiness probes on the configured endpoints, allowlisted
+    numeric ``/metrics`` summaries, and bounded redacted pod-log lines for the
+    configured target are copied; raw metric payloads, sensitive log lines,
+    raw event bodies, stdout and credentials never enter output.
+    """
+    warnings: List[str] = []
+    fallback_time = _safe_now(now)
+    if not isinstance(payload, Mapping) or not isinstance(
+        payload.get("results"), list
+    ):
+        return [], fallback_time, ["AWX job-event data was malformed."], True, False
+
+    results = list(payload["results"])
+    malformed = False
+    if len(results) > MAX_EVENT_ROWS:
+        results = results[:MAX_EVENT_ROWS]
+        malformed = True
+        warnings.append("AWX job-event data was truncated.")
+
+    matched = False
+    latest_time: Optional[str] = None
+    latest_key: Optional[float] = None
+    probes: List[Tuple[str, str, str]] = []
+    seen_probes = set()
+    log_records: List[Tuple[str, str]] = []
+    seen_logs = set()
+    log_redacted = 0
+    logs_seen = False
+    metric_fields: Dict[str, str] = {}
+    unsupported = False
+    conflicting = False
+
+    for item in results:
+        if not isinstance(item, Mapping):
+            malformed = True
+            warnings.append("AWX job-event data was malformed.")
+            continue
+        if item.get("event") != "runner_on_ok":
+            continue
+        event_data = item.get("event_data")
+        if not isinstance(event_data, Mapping):
+            malformed = True
+            warnings.append("AWX job-event data was malformed.")
+            continue
+        if event_data.get("task") != FASTAPI_GATEWAY_QUERY:
+            continue
+        result = event_data.get("res")
+        if not isinstance(result, Mapping):
+            malformed = True
+            warnings.append("AWX job-event data was malformed.")
+            continue
+        target = result.get("target")
+        if (
+            result.get("query") != FASTAPI_GATEWAY_QUERY
+            or not isinstance(target, Mapping)
+            or target.get("url") != gateway_url
+            or target.get("namespace") != namespace
+            or target.get("pod") != pod
+        ):
+            malformed = True
+            warnings.append("Ignored AWX event for a different inspection scope.")
+            continue
+        matched = True
+        observed_at = _event_time(item) or fallback_time
+        observed_key = _timestamp_key(observed_at)
+        if observed_key is not None and (
+            latest_key is None or observed_key > latest_key
+        ):
+            latest_key = observed_key
+            latest_time = observed_at
+
+        for kind, key, endpoint in (
+            ("health", "health", "/health"),
+            ("readiness", "readiness", "/ready"),
+        ):
+            fields = _coerce_gateway_probe(result.get(key), endpoint)
+            if fields is None:
+                malformed = True
+                warnings.append("AWX job-event data was malformed.")
+                continue
+            fields_text = "; ".join(
+                "{}={}".format(name, fields[name]) for name in sorted(fields)
+            )
+            signature = (kind, fields_text, observed_at)
+            if signature in seen_probes:
+                continue
+            seen_probes.add(signature)
+            probes.append(signature)
+
+        raw_logs = result.get("pod_logs")
+        if (
+            not isinstance(raw_logs, Mapping)
+            or raw_logs.get("pod") != pod
+            or not isinstance(raw_logs.get("lines"), list)
+        ):
+            malformed = True
+            warnings.append("AWX job-event data was malformed.")
+        else:
+            logs_seen = True
+            raw_lines = list(raw_logs.get("lines"))
+            if len(raw_lines) > MAX_GATEWAY_LOG_LINES:
+                raw_lines = raw_lines[:MAX_GATEWAY_LOG_LINES]
+                malformed = True
+                warnings.append(
+                    "FastAPI Gateway pod-log output was truncated to 50 lines."
+                )
+            for raw_line in raw_lines:
+                if not isinstance(raw_line, str):
+                    malformed = True
+                    warnings.append("AWX job-event data was malformed.")
+                    continue
+                redacted = _redact_gateway_log_line(raw_line)
+                if redacted is None:
+                    continue
+                if redacted == "[REDACTED]":
+                    log_redacted += 1
+                signature = (redacted, observed_at)
+                if signature in seen_logs:
+                    continue
+                seen_logs.add(signature)
+                log_records.append(signature)
+
+        raw_metrics = result.get("metrics")
+        if not isinstance(raw_metrics, Mapping):
+            malformed = True
+            warnings.append("AWX job-event data was malformed.")
+        else:
+            for name in sorted(raw_metrics.keys(), key=str):
+                if (
+                    not isinstance(name, str)
+                    or name not in FASTAPI_GATEWAY_METRIC_ALLOWLIST
+                ):
+                    unsupported = True
+                    continue
+                value = _coerce_gateway_number(raw_metrics.get(name))
+                if value is None:
+                    unsupported = True
+                    continue
+                if name in metric_fields and metric_fields[name] != value:
+                    conflicting = True
+                metric_fields[name] = value
+
+    if unsupported:
+        malformed = True
+        warnings.append("Ignored non-allowlisted FastAPI Gateway metric values.")
+    if conflicting:
+        malformed = True
+        warnings.append("Conflicting FastAPI Gateway metric observations were retained.")
+    if len(log_records) > MAX_GATEWAY_LOG_LINES:
+        log_records = log_records[:MAX_GATEWAY_LOG_LINES]
+        malformed = True
+        warnings.append(
+            "FastAPI Gateway pod-log output was truncated to 50 lines."
+        )
+
+    assumed_now = latest_time or fallback_time
+    job_link = build_job_url(base_url, job_id)
+    prefix = "fastapi_gateway[{}]".format(gateway_url)
+    specs: List[Tuple[str, str, str]] = []
+    for kind, fields_text, observed_at in probes:
+        specs.append(
+            (kind, observed_at, "{}.{}: {}".format(prefix, kind, fields_text))
+        )
+    if metric_fields:
+        metrics_text = "; ".join(
+            "{}={}".format(name, metric_fields[name])
+            for name in sorted(metric_fields)
+        )
+        specs.append(
+            ("metrics", assumed_now, "{}.metrics: {}".format(prefix, metrics_text))
+        )
+    if logs_seen:
+        specs.append(
+            (
+                "pod-logs",
+                assumed_now,
+                "{}.pod_logs: pod={}/{}; lines={}; redacted={}".format(
+                    prefix,
+                    namespace,
+                    pod,
+                    len(log_records),
+                    log_redacted,
+                ),
+            )
+        )
+        for index, (line, observed_at) in enumerate(log_records):
+            specs.append(
+                (
+                    "pod-log",
+                    observed_at,
+                    "{}.pod_log[{:02d}]: {}".format(prefix, index, line),
+                )
+            )
+
+    if len(specs) > MAX_INSPECTION_EVIDENCE:
+        specs = specs[:MAX_INSPECTION_EVIDENCE]
+        malformed = True
+        warnings.append(
+            "FastAPI Gateway evidence was truncated to the shared 50-record cap."
+        )
+
+    evidence: List[Dict[str, Any]] = []
+    for index, (kind, observed_at, fact_value) in enumerate(specs):
+        if len(fact_value) > MAX_FACT_VALUE_CHARS:
+            fact_value = fact_value[:MAX_FACT_VALUE_CHARS]
+        evidence.append(
+            {
+                "evidence_id": "ev-awx-inspection-{}-{}-{:02d}-{}".format(
+                    FASTAPI_GATEWAY_TEMPLATE_ID, job_id, index, kind
+                ),
+                "source": "awx",
+                "source_link": job_link,
+                "identity": {"afk_run_id": afk_run_id, "execution_id": None},
+                "observed_at": observed_at,
+                "fact_kind": "inspection_result",
+                "fact_state": "established",
+                "fact_value": fact_value,
+            }
+        )
+    if not evidence and not malformed:
+        if matched:
+            warnings.append("AWX job events contained no fastapi_gateway facts.")
+        else:
+            warnings.append("AWX job events contained no fastapi_gateway result.")
+    return evidence, assumed_now, _finalize_warnings(warnings), malformed, matched
+
+
 def _accepts_keyword(func: Any, name: str) -> bool:
     try:
         signature = inspect.signature(func)
@@ -1073,6 +1463,9 @@ class AwxInspectionAdapter:
         *,
         cluster_context: Optional[str] = None,
         opencode_database_path: Optional[str] = None,
+        fastapi_gateway_url: Optional[str] = None,
+        fastapi_gateway_namespace: Optional[str] = None,
+        fastapi_gateway_pod: Optional[str] = None,
         now: Optional[Callable[[], str]] = None,
         poll_interval_seconds: float = DEFAULT_POLL_INTERVAL_SECONDS,
         sleep: Optional[Callable[[float], Any]] = None,
@@ -1092,6 +1485,28 @@ class AwxInspectionAdapter:
         )
         self._opencode_database_path = validate_inspection_database_path(
             raw_database_path
+        )
+        raw_gateway_url = (
+            fastapi_gateway_url
+            if fastapi_gateway_url is not None
+            else getattr(config, "fastapi_gateway_url", "")
+        )
+        self._fastapi_gateway_url = validate_fastapi_gateway_url(raw_gateway_url)
+        raw_gateway_namespace = (
+            fastapi_gateway_namespace
+            if fastapi_gateway_namespace is not None
+            else getattr(config, "fastapi_gateway_namespace", "")
+        )
+        self._fastapi_gateway_namespace = validate_fastapi_gateway_namespace(
+            raw_gateway_namespace
+        )
+        raw_gateway_pod = (
+            fastapi_gateway_pod
+            if fastapi_gateway_pod is not None
+            else getattr(config, "fastapi_gateway_pod", "")
+        )
+        self._fastapi_gateway_pod = validate_fastapi_gateway_pod(
+            raw_gateway_pod
         )
         base_url = getattr(config, "base_url", "") if config is not None else ""
         self._base_url = normalize_base_url(base_url)
@@ -1125,11 +1540,22 @@ class AwxInspectionAdapter:
         return bool(self._client is not None and self._base_url is not None)
 
     @property
+    def fastapi_gateway_available(self) -> bool:
+        return bool(
+            self._client is not None
+            and self._base_url is not None
+            and self._fastapi_gateway_url is not None
+            and self._fastapi_gateway_namespace is not None
+            and self._fastapi_gateway_pod is not None
+        )
+
+    @property
     def available(self) -> bool:
         return (
             self.cluster_overview_available
             or self.opencode_activity_available
             or self.opencode_runner_available
+            or self.fastapi_gateway_available
         )
 
     def is_tool_available(self, tool_name: Any) -> bool:
@@ -1139,6 +1565,8 @@ class AwxInspectionAdapter:
             return self.opencode_activity_available
         if tool_name == OPENCODE_RUNNER_TOOL_NAME:
             return self.opencode_runner_available
+        if tool_name == FASTAPI_GATEWAY_TOOL_NAME:
+            return self.fastapi_gateway_available
         return False
 
     def available_tool_specs(self) -> List[Dict[str, Any]]:
@@ -1146,6 +1574,7 @@ class AwxInspectionAdapter:
             include_cluster=self.cluster_overview_available,
             include_opencode=self.opencode_activity_available,
             include_opencode_runner=self.opencode_runner_available,
+            include_fastapi_gateway=self.fastapi_gateway_available,
         )
 
     @property
@@ -1644,6 +2073,65 @@ class AwxInspectionAdapter:
             target=target,
             observed_at=observed_at,
             evidence=evidence_items,
+            warnings=warnings,
+        )
+
+    async def inspect_fastapi_gateway(
+        self,
+        afk_run_id: str,
+        *,
+        budget: Optional[RequestBudget] = None,
+        deadline_at: Optional[float] = None,
+    ) -> InspectionEnvelope:
+        now = lambda: _safe_now(self._now)
+        if not self.fastapi_gateway_available or budget is None:
+            return InspectionEnvelope(
+                status="unavailable",
+                target=self._fastapi_gateway_url or "unconfigured",
+                observed_at=now(),
+                evidence=[],
+                warnings=["FastAPI Gateway inspection is not configured."],
+            )
+        entry = INSPECTION_ALLOWLIST[FASTAPI_GATEWAY_TOOL_NAME]
+        target = self._fastapi_gateway_url
+        extra_vars = {
+            "query": entry.query,
+            "gateway_url": self._fastapi_gateway_url,
+            "namespace": self._fastapi_gateway_namespace,
+            "pod": self._fastapi_gateway_pod,
+        }
+        result, error = await self._execute_inspection_job(
+            entry, extra_vars, now, budget, deadline_at, target
+        )
+        if error is not None:
+            return error
+        assert result is not None
+        job_id, status_value, events_payload = result
+        evidence, observed_at, warnings, malformed, _matched = (
+            normalize_fastapi_gateway_events(
+                afk_run_id=afk_run_id,
+                gateway_url=self._fastapi_gateway_url,
+                namespace=self._fastapi_gateway_namespace,
+                pod=self._fastapi_gateway_pod,
+                job_id=job_id,
+                base_url=self._base_url,
+                payload=events_payload,
+                now=lambda: _safe_now(self._now),
+            )
+        )
+        if evidence:
+            status = "partial" if malformed else "ok"
+        else:
+            status = "error" if malformed else "unavailable"
+        terminal_failure = ("failed", "error", "canceled", "cancelled", "timed_out")
+        if status_value in terminal_failure:
+            warnings.append("AWX inspection job did not complete successfully.")
+            status = "partial" if evidence else "error"
+        return InspectionEnvelope(
+            status=status,
+            target=target,
+            observed_at=observed_at,
+            evidence=evidence,
             warnings=warnings,
         )
 

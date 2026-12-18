@@ -189,6 +189,9 @@ def create_app(
     graph_deadline_seconds: Optional[float] = None,
     cluster_context: Optional[str] = None,
     opencode_database_path: Optional[str] = None,
+    fastapi_gateway_url: Optional[str] = None,
+    fastapi_gateway_namespace: Optional[str] = None,
+    fastapi_gateway_pod: Optional[str] = None,
 ) -> FastAPI:
     """Create the service application with runtime Gateway and AWX configuration."""
     if client is None:
@@ -243,6 +246,9 @@ def create_app(
         graph_deadline_seconds=resolved_graph_deadline_seconds,
         cluster_context=cluster_context,
         opencode_database_path=opencode_database_path,
+        fastapi_gateway_url=fastapi_gateway_url,
+        fastapi_gateway_namespace=fastapi_gateway_namespace,
+        fastapi_gateway_pod=fastapi_gateway_pod,
     )
     app = FastAPI(
         title="AFK Investigator",
@@ -257,6 +263,9 @@ def create_app(
     app.state.graph_deadline_seconds = resolved_graph_deadline_seconds
     app.state.cluster_context = cluster_context
     app.state.opencode_database_path = opencode_database_path
+    app.state.fastapi_gateway_url = fastapi_gateway_url
+    app.state.fastapi_gateway_namespace = fastapi_gateway_namespace
+    app.state.fastapi_gateway_pod = fastapi_gateway_pod
 
     @app.exception_handler(StarletteHTTPException)
     async def http_error_handler(

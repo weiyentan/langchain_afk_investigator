@@ -1,0 +1,150 @@
+---
+# Approved read-only FastAPI Gateway supplemental inspection (AWX template #501).
+#
+# Trusted extra vars supplied by the investigator adapter:
+#   query      - fixed "fastapi_gateway"
+#   gateway_url, namespace, pod - configured target identity; never model input
+#
+# This playbook performs GET-only HTTP probes, read-only pod-log retrieval and
+# read-only /metrics parsing. It contains no write, exec, shell, remediation,
+# retry, cancel or deployment task.
+- name: Read-only FastAPI Gateway supplemental inspection
+  hosts: localhost
+  gather_facts: false
+  vars:
+    gateway_metric_allowlist:
+      - http_requests_total
+      - http_request_duration_seconds
+      - http_request_duration_seconds_sum
+      - http_request_duration_seconds_count
+      - process_resident_memory_bytes
+      - process_cpu_seconds_total
+      - asgi_requests_total
+  tasks:
+    - name: Validate approved read-only FastAPI Gateway inspection inputs
+      ansible.builtin.assert:
+        that:
+          - query | default('') == 'fastapi_gateway'
+          - gateway_url | default('') is match('^https?://[^/@?#]+(/[^?#]*)?$')
+          - "'@' not in (gateway_url | default('')).split('://', 1)[-1].split('/', 1)[0]"
+          - "'?' not in (gateway_url | default(''))"
+          - "'#' not in (gateway_url | default(''))"
+          - namespace | default('') is match('^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$')
+          - pod | default('') is match('^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$')
+        fail_msg: Unapproved FastAPI Gateway inspection inputs.
+        quiet: true
+
+    - name: Probe configured /health endpoint read-only
+      ansible.builtin.uri:
+        url: "{{ gateway_url }}/health"
+        method: GET
+        return_content: false
+        follow_redirects: none
+        timeout: 5
+        status_code: [200, 204, 400, 401, 403, 404, 408, 429, 500, 502, 503, 504]
+      register: gateway_health_response
+      failed_when: false
+      changed_when: false
+
+    - name: Probe configured /ready endpoint read-only
+      ansible.builtin.uri:
+        url: "{{ gateway_url }}/ready"
+        method: GET
+        return_content: false
+        follow_redirects: none
+        timeout: 5
+        status_code: [200, 204, 400, 401, 403, 404, 408, 429, 500, 502, 503, 504]
+      register: gateway_readiness_response
+      failed_when: false
+      changed_when: false
+
+    - name: Fetch configured /metrics endpoint read-only
+      ansible.builtin.uri:
+        url: "{{ gateway_url }}/metrics"
+        method: GET
+        return_content: true
+        follow_redirects: none
+        timeout: 5
+        status_code: [200]
+      register: gateway_metrics_response
+      failed_when: false
+      changed_when: false
+
+    - name: Initialize allowlisted numeric metric summary
+      ansible.builtin.set_fact:
+        gateway_metrics_summary: {}
+      changed_when: false
+
+    - name: Extract only allowlisted numeric metrics
+      ansible.builtin.set_fact:
+        gateway_metrics_summary: >-
+          {{ gateway_metrics_summary
+             | combine({item: (metric_raw | int) if (metric_raw is match('^[0-9]+$')) else (metric_raw | float)}) }}
+      vars:
+        metric_pattern: '^{{ item }}(?:\{[^}]*\})?\s+([0-9eE.+\-]+)$'
+        metric_matches: >-
+          {{ (gateway_metrics_response.content | default('')).splitlines()
+             | map('trim')
+             | select('match', metric_pattern)
+             | list }}
+        metric_raw: >-
+          {{ (metric_matches[0] | regex_replace(metric_pattern, '\1')) if metric_matches else '' }}
+      loop: "{{ gateway_metric_allowlist }}"
+      when: metric_matches | length > 0
+      changed_when: false
+
+    - name: Read bounded pod logs read-only
+      kubernetes.core.k8s_log:
+        namespace: "{{ namespace }}"
+        name: "{{ pod }}"
+        tail_lines: 50
+      register: gateway_pod_logs
+      failed_when: false
+      changed_when: false
+
+    - name: Redact sensitive pod-log lines and keep at most 50 lines
+      ansible.builtin.set_fact:
+        gateway_redacted_log_lines: >-
+          {{ ((gateway_log_lines
+              | map('string')
+              | map('regex_replace',
+                    '(?i)(password|passwd|secret|token|authorization|bearer|api[_-]?key|credential|private[ _-]?key).*',
+                    '[REDACTED]')
+              | list)[:50] }}
+      vars:
+        gateway_log_lines: >-
+          {{ gateway_pod_logs.log_lines
+             if gateway_pod_logs.log_lines is defined
+             else (gateway_pod_logs.log | default('') | string).splitlines() }}
+      changed_when: false
+
+    # Emit the whole result as one Jinja dict expression so default Ansible
+    # templating restores native ints/floats/bools/dict/list in the job event.
+    - name: fastapi_gateway
+      ansible.builtin.debug:
+        msg: >-
+          {{ {
+            'query': 'fastapi_gateway',
+            'target': {
+              'url': gateway_url,
+              'namespace': namespace,
+              'pod': pod,
+            },
+            'health': {
+              'endpoint': '/health',
+              'status_code': gateway_health_response.status | default(0) | int,
+              'ok': (gateway_health_response.status | default(0) | int) == 200,
+              'latency_ms': (((gateway_health_response.elapsed | default(0)) | float * 1000) | round(3)),
+            },
+            'readiness': {
+              'endpoint': '/ready',
+              'status_code': gateway_readiness_response.status | default(0) | int,
+              'ok': (gateway_readiness_response.status | default(0) | int) == 200,
+              'latency_ms': (((gateway_readiness_response.elapsed | default(0)) | float * 1000) | round(3)),
+            },
+            'pod_logs': {
+              'pod': pod,
+              'lines': gateway_redacted_log_lines,
+            },
+            'metrics': gateway_metrics_summary,
+          } }}

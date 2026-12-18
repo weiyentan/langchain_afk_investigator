@@ -63,19 +63,47 @@ def build_job_url(base_url: str, job_id: str) -> str:
     return "{}/api/v2/jobs/{}/".format(base_url, _encode_segment(job_id))
 
 
-APPROVED_INSPECTION_TEMPLATE_IDS = frozenset((219, 303, 500))
+APPROVED_INSPECTION_TEMPLATE_IDS = frozenset((219, 303, 500, 501))
 APPROVED_INSPECTION_QUERIES = {
     219: frozenset(("opencode_activity",)),
     303: frozenset(("opencode_runner",)),
     500: frozenset(("cluster_overview",)),
+    501: frozenset(("fastapi_gateway",)),
 }
 APPROVED_INSPECTION_EXTRA_VARS = {
     219: frozenset(("query", "database_path", "session_id")),
     303: frozenset(("query", "session_id")),
     500: frozenset(("query", "cluster_context")),
+    501: frozenset(("query", "gateway_url", "namespace", "pod")),
 }
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 _DATABASE_PATH_RE = re.compile(r"^/[A-Za-z0-9][A-Za-z0-9_.:/-]{0,255}$")
+_NAMESPACE_RE = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
+_POD_NAME_RE = re.compile(r"^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$")
+
+
+def validate_fastapi_gateway_url(value: Any) -> Optional[str]:
+    """Validate and normalize the trusted FastAPI Gateway target URL."""
+    normalized = normalize_base_url(value)
+    return normalized if normalized else None
+
+
+def validate_fastapi_gateway_namespace(value: Any) -> Optional[str]:
+    """Validate the trusted Kubernetes namespace for pod-log collection."""
+    if not isinstance(value, str) or not value or len(value) > 63:
+        return None
+    if not _NAMESPACE_RE.match(value):
+        return None
+    return value
+
+
+def validate_fastapi_gateway_pod(value: Any) -> Optional[str]:
+    """Validate the trusted pod name for FastAPI Gateway log collection."""
+    if not isinstance(value, str) or not value or len(value) > 253:
+        return None
+    if ".." in value or not _POD_NAME_RE.match(value):
+        return None
+    return value
 
 
 def validate_inspection_session_id(value: Any) -> Optional[str]:
@@ -142,6 +170,9 @@ class AwxConfig:
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
     cluster_context: str = ""
     opencode_database_path: str = ""
+    fastapi_gateway_url: str = ""
+    fastapi_gateway_namespace: str = ""
+    fastapi_gateway_pod: str = ""
 
     @classmethod
     def from_env(cls, environ: Optional[Mapping[str, str]] = None) -> "AwxConfig":
@@ -163,6 +194,11 @@ class AwxConfig:
             opencode_database_path=env.get(
                 "AFK_AWX_OPENCODE_DATABASE_PATH", ""
             ),
+            fastapi_gateway_url=env.get("AFK_AWX_FASTAPI_GATEWAY_URL", ""),
+            fastapi_gateway_namespace=env.get(
+                "AFK_AWX_FASTAPI_GATEWAY_NAMESPACE", ""
+            ),
+            fastapi_gateway_pod=env.get("AFK_AWX_FASTAPI_GATEWAY_POD", ""),
         )
 
     @property
@@ -622,6 +658,17 @@ class AwxClient:
             if (
                 validate_inspection_session_id(extra_vars.get("session_id"))
                 is None
+            ):
+                raise AwxInspectionError("unapproved_template")
+        elif template_id == 501:
+            if (
+                validate_fastapi_gateway_url(extra_vars.get("gateway_url"))
+                is None
+                or validate_fastapi_gateway_namespace(
+                    extra_vars.get("namespace")
+                )
+                is None
+                or validate_fastapi_gateway_pod(extra_vars.get("pod")) is None
             ):
                 raise AwxInspectionError("unapproved_template")
         base_url = normalize_base_url(self.config.base_url)
