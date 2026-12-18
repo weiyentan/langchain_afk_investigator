@@ -31,7 +31,13 @@ The baseline AWX lookup is strictly read-only: each lookup issues one HTTP
 proxies, and has no code path to launch, retry, cancel, edit, create or delete
 an AWX job, workflow, template or any other AWX resource. Supplemental
 inspections are limited to the approved read-only job templates and have no
-remediation, mutation or recovery path.
+remediation, mutation or recovery path. For the implemented Kubernetes
+prototype, the adapter may issue `POST
+<base>/api/v2/job_templates/500/launch/` (only template #500 with fixed
+`query` and configured `cluster_context` extra vars), then `GET
+<base>/api/v2/jobs/<job_id>/` and `GET
+<base>/api/v2/jobs/<job_id>/events/?page_size=50`; no other template, target,
+URL, command, namespace or write endpoint is reachable.
 
 ## Runtime configuration
 
@@ -40,6 +46,7 @@ remediation, mutation or recovery path.
 | `AFK_AWX_BASE_URL` | AWX API base URL supplied at runtime. Must be `http`/`https` with no userinfo, query or fragment. Trailing `/` is normalized away; an optional path prefix is preserved. |
 | `AFK_AWX_TOKEN` | Bearer credential supplied at runtime. Sent only in the `Authorization` header; never returned, logged or included in errors or source links. |
 | `AFK_AWX_TIMEOUT_SECONDS` | Optional positive float request timeout; defaults to 5 seconds. Invalid/non-positive values use the default. |
+| `AFK_AWX_CLUSTER_CONTEXT` | Explicit configured public-cluster context for the allowlisted Kubernetes `cluster_overview` supplemental inspection (template #500). Required to expose the `cluster_overview` model tool; never supplied by the model. |
 
 Tests and embedders can inject configuration, a client or a transport:
 

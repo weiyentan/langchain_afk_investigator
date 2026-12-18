@@ -1,0 +1,837 @@
+from __future__ import annotations
+
+import asyncio
+import copy
+import json
+import logging
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+from langchain_core.messages import AIMessage
+
+from afk_investigator.api import create_app
+from afk_investigator.awx import (
+    AwxClient,
+    AwxConfig,
+    AwxFetchResult,
+    AwxInspectionError,
+)
+from afk_investigator.budget import RequestBudget
+from afk_investigator.gateway import GatewayConfig, GatewayFetchResult
+from afk_investigator.graph import GraphInvestigator, ok_summary
+from afk_investigator.validate import validate_document, validation_errors
+
+FIXTURES = Path(__file__).resolve().parent / "fixtures" / "awx"
+RUN_ID = "run-2026-001"
+FIXED_NOW = "2026-12-18T03:37:00Z"
+GATEWAY_TOKEN = "test-gateway-token-not-a-live-credential"
+AWX_TOKEN = "test-awx-token-not-a-live-credential"
+CLUSTER_CONTEXT = "public-prod"
+AWX_BASE = "https://awx.example.invalid"
+RAW_EVENT_SECRET = "must-not-escape"
+RAW_STDOUT_SECRET = "raw-sensitive-log"
+EXCEPTION_TEXT = "raw exception text must not escape"
+
+
+def load_events_fixture() -> Dict[str, Any]:
+    return json.loads(
+        (FIXTURES / "job_events_cluster_overview.json").read_text(encoding="utf-8")
+    )
+
+
+def make_evidence(
+    evidence_id: str,
+    source: str,
+    fact_kind: str,
+    fact_value: Any,
+    execution_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    return {
+        "evidence_id": evidence_id,
+        "source": source,
+        "source_link": "https://{}.example.invalid/evidence/{}".format(
+            source, evidence_id
+        ),
+        "identity": {"afk_run_id": RUN_ID, "execution_id": execution_id},
+        "observed_at": FIXED_NOW,
+        "fact_kind": fact_kind,
+        "fact_state": "established",
+        "fact_value": fact_value,
+    }
+
+
+def gateway_success_result() -> GatewayFetchResult:
+    return GatewayFetchResult(
+        source_state={"source": "gateway", "status": "answered_with_match"},
+        evidence=[
+            make_evidence("ev-gw-run", "gateway", "run_status", "succeeded")
+        ],
+    )
+
+
+def awx_success_result() -> AwxFetchResult:
+    return AwxFetchResult(
+        source_state={"source": "awx", "status": "answered_with_match"},
+        evidence=[
+            make_evidence(
+                "ev-awx-job-101",
+                "awx",
+                "execution_status",
+                "succeeded",
+                execution_id="exec-1",
+            )
+        ],
+        execution_bindings=[
+            {
+                "binding_id": "awx-binding-101",
+                "afk_run_id": RUN_ID,
+                "execution_id": "exec-1",
+                "job_id": "101",
+                "session_id": None,
+                "status": "established",
+                "source": "awx",
+                "source_link": AWX_BASE + "/api/v2/jobs/101/",
+                "evidence_ids": ["ev-awx-job-101"],
+            }
+        ],
+    )
+
+
+class FakeGateway:
+    def __init__(self, result: Optional[GatewayFetchResult] = None) -> None:
+        self.config = GatewayConfig(
+            base_url="https://gateway.example.invalid", token=GATEWAY_TOKEN
+        )
+        self.result = result or gateway_success_result()
+        self.calls = 0
+
+    def fetch_run(self, afk_run_id: str) -> GatewayFetchResult:
+        self.calls += 1
+        return copy.deepcopy(self.result)
+
+
+class FakeAwx:
+    def __init__(
+        self,
+        *,
+        cluster_context: str = CLUSTER_CONTEXT,
+        baseline_result: Optional[AwxFetchResult] = None,
+        launch_error: Optional[BaseException] = None,
+        events_error: Optional[BaseException] = None,
+        events_payload: Optional[Any] = None,
+        launch_status: str = "successful",
+        delay: float = 0.0,
+    ) -> None:
+        self.config = AwxConfig(
+            base_url=AWX_BASE,
+            token=AWX_TOKEN,
+            cluster_context=cluster_context,
+        )
+        self.baseline_result = baseline_result or awx_success_result()
+        self.launch_error = launch_error
+        self.events_error = events_error
+        self.events_payload = (
+            load_events_fixture() if events_payload is None else events_payload
+        )
+        self.launch_status = launch_status
+        self.delay = delay
+        self.calls = 0
+        self.launch_calls: List[Dict[str, Any]] = []
+        self.status_calls: List[str] = []
+        self.events_calls: List[str] = []
+
+    def fetch_run(self, afk_run_id: str) -> AwxFetchResult:
+        self.calls += 1
+        return copy.deepcopy(self.baseline_result)
+
+    async def launch_approved_inspection_job(
+        self, template_id: int, extra_vars: Dict[str, Any], *, budget: Any = None
+    ) -> Any:
+        self.launch_calls.append(
+            {"template_id": template_id, "extra_vars": copy.deepcopy(extra_vars)}
+        )
+        if self.delay:
+            await asyncio.sleep(self.delay)
+        if self.launch_error is not None:
+            raise self.launch_error
+        job_id = 42 + len(self.launch_calls) - 1
+        return {"id": job_id, "status": self.launch_status}
+
+    async def fetch_job_status(self, job_id: str, *, budget: Any = None) -> Any:
+        self.status_calls.append(str(job_id))
+        return {"id": job_id, "status": self.launch_status}
+
+    async def fetch_job_events(self, job_id: str, *, budget: Any = None) -> Any:
+        self.events_calls.append(str(job_id))
+        if self.delay:
+            await asyncio.sleep(self.delay)
+        if self.events_error is not None:
+            raise self.events_error
+        return copy.deepcopy(self.events_payload)
+
+
+class SlowModel:
+    def __init__(self, delay: float) -> None:
+        self.delay = delay
+        self.inputs: List[Dict[str, Any]] = []
+
+    async def ainvoke(self, payload: Dict[str, Any]) -> Any:
+        self.inputs.append(copy.deepcopy(payload))
+        await asyncio.sleep(self.delay)
+        return summary_message()
+
+
+class ScriptedModel:
+    def __init__(self, responses: List[Any]) -> None:
+        self.responses = list(responses)
+        self.inputs: List[Dict[str, Any]] = []
+
+    async def ainvoke(self, payload: Dict[str, Any]) -> Any:
+        self.inputs.append(copy.deepcopy(payload))
+        if not self.responses:
+            raise AssertionError("Scripted model ran out of responses")
+        response = self.responses.pop(0)
+        if isinstance(response, BaseException):
+            raise response
+        if callable(response):
+            return response(payload)
+        return response
+
+
+def tool_call(name: str = "cluster_overview", args: Optional[Dict[str, Any]] = None) -> AIMessage:
+    return AIMessage(
+        content="",
+        tool_calls=[
+            {
+                "name": name,
+                "args": {} if args is None else args,
+                "id": "call-1",
+                "type": "tool_call",
+            }
+        ],
+    )
+
+
+def summary_message(
+    findings: Optional[List[Dict[str, Any]]] = None,
+    hypotheses: Optional[List[Dict[str, Any]]] = None,
+    next_checks: Optional[List[Dict[str, Any]]] = None,
+) -> AIMessage:
+    return AIMessage(
+        content=json.dumps(
+            {
+                "findings": findings if findings is not None else [],
+                "hypotheses": hypotheses if hypotheses is not None else [],
+                "next_checks": next_checks if next_checks is not None else [],
+            }
+        )
+    )
+
+
+def make_app(gateway: FakeGateway, awx: Optional[FakeAwx], model: Any = None, **kwargs: Any):
+    return create_app(
+        client=gateway,
+        awx_client=awx,
+        investigation_model=model,
+        clock=lambda: FIXED_NOW,
+        **kwargs,
+    )
+
+
+def post_investigation_timed(app: Any):
+    started = time.monotonic()
+    with TestClient(app) as client:
+        response = client.post("/v1/investigations", json={"afk_run_id": RUN_ID})
+    return response, time.monotonic() - started
+
+
+def baseline_fields(body: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "decision": body["decision"],
+        "failure_stage": body["failure_stage"],
+        "source_states": body["source_states"],
+        "baseline_evidence": [
+            item
+            for item in body["evidence"]
+            if item.get("fact_kind") != "inspection_result"
+        ],
+        "execution_bindings": body["execution_bindings"],
+    }
+
+
+def test_cluster_overview_uses_approved_template_normalizes_events_and_redacts(caplog):
+    gateway = FakeGateway()
+    awx = FakeAwx()
+
+    def cite_supplemental(payload: Dict[str, Any]) -> AIMessage:
+        inspection_ids = [
+            item["evidence_id"]
+            for item in payload["evidence"]
+            if item.get("fact_kind") == "inspection_result"
+        ]
+        assert inspection_ids
+        return summary_message(
+            findings=[
+                {
+                    "text": "The configured public cluster reports three ready nodes.",
+                    "evidence_ids": [inspection_ids[0]],
+                }
+            ],
+            hypotheses=[
+                {
+                    "text": "A future node capacity review may be useful.",
+                    "confirmed": False,
+                }
+            ],
+            next_checks=[
+                {"text": "Review cluster node status read-only."}
+            ],
+        )
+
+    model = ScriptedModel(
+        [tool_call(args={"query": "cluster_overview"}), cite_supplemental]
+    )
+    with caplog.at_level(logging.DEBUG):
+        response = post_investigation_timed_inner(gateway, awx, model)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert validate_document(body) == "response"
+    assert validation_errors(body) == []
+    assert awx.launch_calls == [
+        {
+            "template_id": 500,
+            "extra_vars": {
+                "query": "cluster_overview",
+                "cluster_context": CLUSTER_CONTEXT,
+            },
+        }
+    ]
+    assert len(model.inputs) == 2
+    first_payload, second_payload = model.inputs
+    assert [tool_item["name"] for tool_item in first_payload["available_tools"]] == [
+        "cluster_overview"
+    ]
+    assert second_payload["tool_calls_used"] == 1
+    assert len(second_payload["tool_results"]) == 1
+    envelope = second_payload["tool_results"][0]
+    assert set(envelope) == {
+        "status",
+        "target",
+        "observed_at",
+        "evidence",
+        "warnings",
+    }
+    assert envelope["status"] == "ok"
+    assert envelope["target"] == CLUSTER_CONTEXT
+    assert envelope["observed_at"] == "2026-12-18T03:38:02Z"
+    assert envelope["warnings"] == []
+    assert envelope["evidence"]
+    for item in envelope["evidence"]:
+        assert item["source"] == "awx"
+        assert item["fact_kind"] == "inspection_result"
+        assert item["fact_state"] == "established"
+        assert item["identity"] == {
+            "afk_run_id": RUN_ID,
+            "execution_id": None,
+        }
+        assert item["source_link"].startswith(AWX_BASE)
+    assert body["decision"]["category"] == "no_failure_detected"
+    assert body["failure_stage"]["value"] == "none"
+    assert body["summary"]["status"] == "ok"
+    inspection_ids = {
+        item["evidence_id"]
+        for item in body["evidence"]
+        if item["fact_kind"] == "inspection_result"
+    }
+    assert inspection_ids
+    for finding in body["summary"]["findings"]:
+        assert set(finding["evidence_ids"]).issubset(
+            {item["evidence_id"] for item in body["evidence"]}
+        )
+    serialized_inputs = json.dumps(model.inputs)
+    for forbidden in (
+        AWX_TOKEN,
+        GATEWAY_TOKEN,
+        RAW_EVENT_SECRET,
+        RAW_STDOUT_SECRET,
+        "event_data",
+        "stdout",
+        "raw_secret",
+        "Traceback",
+    ):
+        assert forbidden not in response.text
+        assert forbidden not in serialized_inputs
+        assert forbidden not in caplog.text
+
+
+def post_investigation_timed_inner(gateway, awx, model, **kwargs):
+    with TestClient(make_app(gateway, awx, model, **kwargs)) as client:
+        return client.post("/v1/investigations", json={"afk_run_id": RUN_ID})
+
+
+@pytest.mark.parametrize(
+    "tool_name,args",
+    [
+        ("fetch_awx_jobs", {}),
+        ("cluster_overview", {"template_id": 500}),
+        ("cluster_overview", {"query": "secrets"}),
+        ("cluster_overview", {"target": "other-cluster"}),
+        ("cluster_overview", {"cluster_context": "other"}),
+        ("cluster_overview", {"namespace": "default"}),
+        ("cluster_overview", {"command": "kubectl get secrets"}),
+        ("cluster_overview", {"write": True}),
+        ("cluster_overview", {"url": "https://evil.example.invalid"}),
+        ("cluster_overview", {"job_id": 42}),
+    ],
+)
+def test_unapproved_tools_arguments_templates_and_writes_are_rejected(tool_name, args):
+    gateway = FakeGateway()
+    awx = FakeAwx()
+    model = ScriptedModel([tool_call(name=tool_name, args=args)])
+    response = post_investigation_timed_inner(gateway, awx, model)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert validate_document(body) == "response"
+    assert awx.launch_calls == []
+    assert len(model.inputs) == 1
+    assert [item["name"] for item in model.inputs[0]["available_tools"]] == [
+        "cluster_overview"
+    ]
+    assert body["summary"]["status"] == "unavailable"
+    assert body["summary"]["failure"]["code"] == "tool_call_rejected"
+    assert body["decision"]["category"] == "no_failure_detected"
+    assert body["failure_stage"]["value"] == "none"
+
+
+def test_envelope_missing_template_malformed_unavailable_and_tool_failure_are_sanitized():
+    cases = [
+        (
+            "missing_template",
+            {"launch_error": AwxInspectionError("missing_template")},
+            "unavailable",
+            "template",
+        ),
+        (
+            "malformed_events",
+            {"events_payload": {"unexpected": []}},
+            "error",
+            "malformed",
+        ),
+        (
+            "unavailable_events",
+            {"events_error": AwxInspectionError("unavailable")},
+            "unavailable",
+            "unavailable",
+        ),
+        (
+            "tool_failure",
+            {"launch_error": RuntimeError(EXCEPTION_TEXT + " " + AWX_TOKEN)},
+            "error",
+            "failed",
+        ),
+        (
+            "failed_job_with_events",
+            {"launch_status": "failed"},
+            "partial",
+            "did not complete",
+        ),
+    ]
+    for name, overrides, expected_status, warning_fragment in cases:
+        gateway = FakeGateway()
+        awx = FakeAwx(**overrides)
+        model = ScriptedModel([tool_call(), summary_message()])
+        response = post_investigation_timed_inner(gateway, awx, model)
+        assert response.status_code == 200, name
+        body = response.json()
+        assert validate_document(body) == "response", name
+        assert body["decision"]["category"] == "no_failure_detected", name
+        assert body["failure_stage"]["value"] == "none", name
+        assert len(model.inputs) == 2, name
+        envelope = model.inputs[1]["tool_results"][0]
+        assert envelope["status"] == expected_status, name
+        assert envelope["target"] == CLUSTER_CONTEXT, name
+        assert envelope["warnings"], name
+        assert any(
+            warning_fragment in warning for warning in envelope["warnings"]
+        ), name
+        serialized = json.dumps(model.inputs) + response.text
+        assert EXCEPTION_TEXT not in serialized, name
+        assert AWX_TOKEN not in serialized, name
+
+
+def test_envelope_partial_events_retain_valid_normalized_evidence():
+    gateway = FakeGateway()
+    valid = load_events_fixture()["results"][0]
+    awx = FakeAwx(events_payload={"results": [valid, "malformed-event-entry"]})
+    model = ScriptedModel([tool_call(), summary_message()])
+    response = post_investigation_timed_inner(gateway, awx, model)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert validate_document(body) == "response"
+    envelope = model.inputs[1]["tool_results"][0]
+    assert envelope["status"] == "partial"
+    assert envelope["evidence"]
+    assert any("malformed" in warning for warning in envelope["warnings"])
+    assert body["decision"]["category"] == "no_failure_detected"
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"deadline_seconds": 5.0, "graph_deadline_seconds": 0.2},
+        {"deadline_seconds": 0.2, "graph_deadline_seconds": 5.0},
+    ],
+)
+def test_supplemental_inspection_is_bounded_by_graph_deadline_and_shared_budget(settings):
+    gateway = FakeGateway()
+    awx = FakeAwx(delay=2.0)
+    model = ScriptedModel([tool_call()])
+    response, elapsed = post_investigation_timed(
+        make_app(gateway, awx, model, **settings)
+    )
+
+    assert response.status_code == 200
+    assert elapsed < 1.0
+    body = response.json()
+    assert validate_document(body) == "response"
+    assert body["summary"]["status"] == "unavailable"
+    assert body["summary"]["failure"]["code"] in ("timed_out", "deadline_exceeded")
+    assert body["decision"]["category"] == "no_failure_detected"
+    assert body["failure_stage"]["value"] == "none"
+    assert len(awx.launch_calls) == 1
+
+
+def test_inspection_timeout_envelope_is_exposed_on_graph_result():
+    gateway = FakeGateway()
+    awx = FakeAwx(delay=2.0)
+    model = ScriptedModel([tool_call()])
+    investigator = GraphInvestigator(
+        gateway,
+        awx,
+        model,
+        graph_deadline_seconds=0.2,
+    )
+    result = asyncio.run(
+        investigator.investigate(RUN_ID, RequestBudget(deadline_seconds=5.0))
+    )
+    assert len(result.inspections) == 1
+    envelope = result.inspections[0]
+    assert envelope["status"] == "unavailable"
+    assert any("timed out" in warning for warning in envelope["warnings"])
+    assert result.summary["status"] == "unavailable"
+    assert result.evidence
+
+
+def test_three_supplemental_call_limit_and_early_completion():
+    gateway = FakeGateway()
+    awx = FakeAwx()
+    model = ScriptedModel([tool_call() for _ in range(4)])
+    response = post_investigation_timed_inner(gateway, awx, model)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert validate_document(body) == "response"
+    assert len(awx.launch_calls) == 3
+    assert len(model.inputs) == 4
+    assert body["summary"]["status"] == "unavailable"
+    assert body["summary"]["failure"]["code"] == "tool_call_rejected"
+    assert body["decision"]["category"] == "no_failure_detected"
+
+    gateway_early = FakeGateway()
+    awx_early = FakeAwx()
+    early_model = ScriptedModel([tool_call(), summary_message()])
+    early_response = post_investigation_timed_inner(
+        gateway_early, awx_early, early_model
+    )
+    assert early_response.status_code == 200
+    early_body = early_response.json()
+    assert validate_document(early_body) == "response"
+    assert len(awx_early.launch_calls) == 1
+    assert len(early_model.inputs) == 2
+    assert early_body["summary"]["status"] == "ok"
+    assert early_body["decision"]["category"] == "no_failure_detected"
+
+
+def test_fifty_record_cap_preserves_critical_baseline_and_reconciles_envelopes():
+    gateway_evidence = [
+        make_evidence(
+            "ev-gw-execution-exec-{}".format(index),
+            "gateway",
+            "execution_status",
+            "succeeded",
+            execution_id="exec-{}".format(index),
+        )
+        for index in range(49)
+    ]
+    failed = make_evidence(
+        "ev-gw-execution-exec-failed",
+        "gateway",
+        "execution_status",
+        "failed",
+        execution_id="exec-failed",
+    )
+    gateway = FakeGateway(
+        GatewayFetchResult(
+            source_state={"source": "gateway", "status": "answered_with_match"},
+            evidence=gateway_evidence + [failed],
+            execution_bindings=[],
+        )
+    )
+    fact_names = [
+        "nodes_total",
+        "nodes_ready",
+        "nodes_not_ready",
+        "namespaces_total",
+        "pods_total",
+        "pods_running",
+        "pods_pending",
+        "pods_failed",
+        "pods_succeeded",
+        "services_total",
+        "deployments_total",
+        "deployments_unavailable",
+        "daemonsets_total",
+        "statefulsets_total",
+        "kubernetes_version",
+    ]
+    overflow_events = {
+        "results": [
+            {
+                "id": index,
+                "job": 42,
+                "event": "runner_on_ok",
+                "counter": index,
+                "finished": "2026-12-18T03:38:02Z",
+                "event_data": {
+                    "task": "cluster_overview",
+                    "res": {
+                        "query": "cluster_overview",
+                        "cluster_context": CLUSTER_CONTEXT,
+                        "facts": {
+                            fact_names[index % len(fact_names)]: (
+                                "v{}".format(index)
+                                if fact_names[index % len(fact_names)]
+                                == "kubernetes_version"
+                                else index
+                            )
+                        },
+                    },
+                },
+            }
+            for index in range(60)
+        ]
+    }
+    awx = FakeAwx(baseline_result=awx_success_result(), events_payload=overflow_events)
+    model = ScriptedModel([tool_call(), summary_message()])
+    response = post_investigation_timed_inner(gateway, awx, model)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert validate_document(body) == "response"
+    assert len(body["evidence"]) == 50
+    kept_ids = {item["evidence_id"] for item in body["evidence"]}
+    assert "ev-gw-execution-exec-failed" in kept_ids
+    assert body["decision"]["category"] == "failure_detected"
+    assert body["failure_stage"]["value"] == "execution"
+    assert "ev-gw-execution-exec-failed" in body["failure_stage"]["evidence_ids"]
+    envelope = model.inputs[1]["tool_results"][0]
+    assert envelope["status"] == "partial"
+    assert any("cap" in warning for warning in envelope["warnings"])
+    assert len(envelope["evidence"]) < 50
+    assert envelope["evidence"]
+    for item in envelope["evidence"]:
+        assert item["evidence_id"] in kept_ids
+
+
+def test_supplemental_outcomes_and_model_failures_do_not_change_deterministic_fields():
+    baseline_gateway = FakeGateway()
+    baseline_awx = FakeAwx()
+    baseline_response = post_investigation_timed_inner(
+        baseline_gateway, baseline_awx, None
+    )
+    assert baseline_response.status_code == 200
+    baseline_body = baseline_response.json()
+    assert validate_document(baseline_body) == "response"
+    expected = baseline_fields(baseline_body)
+    assert baseline_body["decision"]["category"] == "no_failure_detected"
+
+    class FailingModel:
+        async def ainvoke(self, payload: Dict[str, Any]) -> Any:
+            raise RuntimeError(EXCEPTION_TEXT)
+
+    scenarios = [
+        ("skip", ScriptedModel([summary_message()]), {}),
+        ("successful_tool", ScriptedModel([tool_call(), summary_message()]), {}),
+        (
+            "missing_template",
+            ScriptedModel([tool_call(), summary_message()]),
+            {"launch_error": AwxInspectionError("missing_template")},
+        ),
+        (
+            "malformed_events",
+            ScriptedModel([tool_call(), summary_message()]),
+            {"events_payload": {"bad": []}},
+        ),
+        ("model_fails", FailingModel(), {}),
+        (
+            "model_timeout",
+            SlowModel(2.0),
+            {"graph_deadline_seconds": 0.2, "deadline_seconds": 5.0},
+        ),
+    ]
+    for name, model, overrides in scenarios:
+        gateway = FakeGateway()
+        app_keys = {"graph_deadline_seconds", "deadline_seconds"}
+        awx_overrides = {
+            key: value for key, value in overrides.items() if key not in app_keys
+        }
+        app_overrides = {
+            key: value for key, value in overrides.items() if key in app_keys
+        }
+        awx = FakeAwx(**awx_overrides)
+        response = post_investigation_timed_inner(
+            gateway, awx, model, **app_overrides
+        )
+        assert response.status_code == 200, name
+        body = response.json()
+        assert validate_document(body) == "response", name
+        assert baseline_fields(body) == expected, name
+        assert EXCEPTION_TEXT not in response.text, name
+
+
+def test_missing_required_baseline_is_never_turned_clean_by_supplemental_success():
+    failed_baseline = AwxFetchResult(
+        source_state={
+            "source": "awx",
+            "status": "failed",
+            "detail": "AWX lookup failed.",
+        }
+    )
+    gateway = FakeGateway()
+    awx = FakeAwx(baseline_result=failed_baseline)
+    model = ScriptedModel([tool_call(), summary_message()])
+    response = post_investigation_timed_inner(gateway, awx, model)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert validate_document(body) == "response"
+    assert len(awx.launch_calls) == 1
+    assert any(
+        item.get("fact_kind") == "inspection_result" for item in body["evidence"]
+    )
+    assert body["decision"]["category"] == "insufficient_evidence"
+    assert body["decision"]["rule_id"] == "source.unavailable"
+    assert body["decision"]["recommended_action"] == "collect_missing_evidence"
+    assert body["failure_stage"]["status"] == "unknown"
+    assert body["decision"]["category"] != "no_failure_detected"
+
+
+def test_cluster_overview_tool_unavailable_without_configured_cluster_context():
+    gateway = FakeGateway()
+    awx = FakeAwx(cluster_context="")
+    model = ScriptedModel([tool_call()])
+    response = post_investigation_timed_inner(gateway, awx, model)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert validate_document(body) == "response"
+    assert model.inputs[0]["available_tools"] == []
+    assert awx.launch_calls == []
+    assert body["summary"]["failure"]["code"] == "tool_call_rejected"
+    assert body["decision"]["category"] == "no_failure_detected"
+
+
+def test_contract_1_0_and_1_1_existing_fixtures_remain_valid():
+    root = Path(__file__).resolve().parent.parent / "fixtures" / "valid"
+    for path in sorted(root.glob("*.json")):
+        document = json.loads(path.read_text(encoding="utf-8"))
+        assert validate_document(document) in ("request", "response", "error"), path
+
+
+def test_awx_client_inspection_methods_are_restricted_to_approved_read_only_endpoints():
+    seen: List[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if request.method == "POST":
+            return httpx.Response(202, json={"id": 42, "status": "successful"})
+        if request.url.path.endswith("/events/"):
+            return httpx.Response(200, json=load_events_fixture())
+        return httpx.Response(200, json={"id": 42, "status": "successful"})
+
+    client = AwxClient(
+        AwxConfig(
+            base_url=AWX_BASE,
+            token=AWX_TOKEN,
+            cluster_context=CLUSTER_CONTEXT,
+        ),
+        transport=httpx.MockTransport(handler),
+        now=lambda: FIXED_NOW,
+    )
+
+    async def exercise():
+        launch = await client.launch_approved_inspection_job(
+            500,
+            {"query": "cluster_overview", "cluster_context": CLUSTER_CONTEXT},
+        )
+        status = await client.fetch_job_status("42")
+        events = await client.fetch_job_events("42")
+        rejected_before_request = False
+        try:
+            await client.launch_approved_inspection_job(
+                219,
+                {"query": "cluster_overview", "cluster_context": CLUSTER_CONTEXT},
+            )
+        except AwxInspectionError as exc:
+            rejected_before_request = exc.code == "unapproved_template"
+        return launch, status, events, rejected_before_request
+
+    launch, status, events, rejected = asyncio.run(exercise())
+    assert rejected is True
+    assert launch["id"] == 42
+    assert status["status"] == "successful"
+    assert events["count"] == 2
+    assert len(seen) == 3
+    assert seen[0].method == "POST"
+    assert seen[0].url.path == "/api/v2/job_templates/500/launch/"
+    assert json.loads(seen[0].content) == {
+        "extra_vars": {
+            "query": "cluster_overview",
+            "cluster_context": CLUSTER_CONTEXT,
+        }
+    }
+    assert seen[1].method == "GET"
+    assert seen[1].url.path == "/api/v2/jobs/42/"
+    assert seen[2].method == "GET"
+    assert seen[2].url.path == "/api/v2/jobs/42/events/"
+    assert all(
+        request.headers["authorization"] == "Bearer {}".format(AWX_TOKEN)
+        for request in seen
+    )
+
+
+def test_create_app_accepts_explicit_trusted_cluster_context_override():
+    gateway = FakeGateway()
+    awx = FakeAwx(cluster_context="")
+    model = ScriptedModel([tool_call(), summary_message()])
+    response = post_investigation_timed_inner(
+        gateway, awx, model, cluster_context=CLUSTER_CONTEXT
+    )
+    assert response.status_code == 200
+    assert awx.launch_calls == [
+        {
+            "template_id": 500,
+            "extra_vars": {
+                "query": "cluster_overview",
+                "cluster_context": CLUSTER_CONTEXT,
+            },
+        }
+    ]
+    assert model.inputs[0]["available_tools"][0]["name"] == "cluster_overview"

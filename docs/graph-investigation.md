@@ -1,11 +1,13 @@
 # Bounded LangGraph Investigation
 
-> **Status:** This document records the approved target architecture from issue
-> #17 (child context for issue #16). Issue #19 implements the deterministic
-> required-baseline foundation: Gateway and configured AWX job evidence are
-> collected before any model-directed work, evidence observations are normalized
-> deterministically, and the model is not relied on to request baseline AWX
-> evidence. Allowlisted supplemental AWX inspection families remain follow-up
+> **Status:** Issue #19 implemented the deterministic required-baseline
+> foundation. Issue #20 implements the first approved supplemental inspection
+> slice: the fixed Kubernetes `cluster_overview` tool through read-only AWX
+> template #500 with an explicitly configured public-cluster context
+> (`AFK_AWX_CLUSTER_CONTEXT`), the shared result envelope, the 3-call /
+> 180-second / 50-record limits, and deterministic normalization to
+> informational `inspection_result` evidence. OpenCode activity, OpenCode
+> runner and FastAPI gateway inspection families remain follow-up
 > implementation work. The existing `POST /v1/investigations` endpoint and
 > `{"afk_run_id": "..."}` request shape remain unchanged.
 
@@ -184,6 +186,26 @@ Allowlisted templates, targets, cluster contexts and database paths come from
 trusted runtime configuration or proven bindings, never from model input.
 Offline tests use scripted models and fake Gateway/AWX clients and fixture AWX
 job-event JSON; live AWX launches are not part of normal CI.
+
+## Kubernetes prototype implementation notes
+
+- The only model-selectable tool is `cluster_overview`, exposed when AWX and a
+  valid configured public-cluster context are present. The model may pass `{}`
+  or `{"query": "cluster_overview"}`; any other tool, template, target,
+  query, namespace, command, context or write argument is rejected before any
+  AWX launch. The model never supplies URLs, template IDs, credentials or
+  cluster contexts.
+- The AWX adapter launches only approved read-only template #500, polls job
+  status, and reads one bounded job-events page within the smaller of the
+  remaining shared request budget and the graph hard deadline. Missing
+  templates, malformed or unavailable events, timeouts and tool failures
+  become sanitized `ok`/`partial`/`unavailable`/`error` envelopes.
+- Normalized task facts become source-linked `awx` `inspection_result`
+  evidence records (a backward-compatible contract 1.1 addition). Rules ignore
+  this informational kind for deterministic decisions and failure stages.
+  Envelopes are exposed to the model as `tool_results` and on
+  `GraphInvestigationResult.inspections`; raw AWX payloads, stdout,
+  credentials and exception text are never exposed.
 
 ## Required test coverage
 

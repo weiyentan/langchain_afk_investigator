@@ -42,18 +42,25 @@ from .explanations import (
     normalize_provider,
 )
 from .gateway import GatewayFetchResult
+from .inspection import (
+    CLUSTER_OVERVIEW_TOOL_NAME,
+    MAX_SUPPLEMENTAL_CALLS,
+    AwxInspectionAdapter,
+    available_tool_specs,
+    validate_tool_arguments,
+)
 
 logger = logging.getLogger(__name__)
 
-MAX_TOOL_CALLS = 3
+MAX_TOOL_CALLS = MAX_SUPPLEMENTAL_CALLS
 MAX_EVIDENCE_ITEMS = 50
 MAX_SUMMARY_ITEMS = 20
 MAX_SUMMARY_TEXT_CHARS = 2000
 SUMMARY_VERSION = "1"
 TOOL_FETCH_AWX_JOBS = "fetch_awx_jobs"
-# Required baseline collection now runs before model-directed work; this slice
-# exposes no model-selected evidence tools.
-ALLOWED_TOOL_NAMES: frozenset = frozenset()
+# Required baseline collection runs before model-directed work; the only
+# model-selectable tool is the fixed, allowlisted Kubernetes inspection.
+ALLOWED_TOOL_NAMES: frozenset = frozenset((CLUSTER_OVERVIEW_TOOL_NAME,))
 
 INVESTIGATION_PROVIDER_ENV = "AFK_INVESTIGATION_PROVIDER"
 INVESTIGATION_MODEL_ENV = "AFK_INVESTIGATION_MODEL"
@@ -397,6 +404,49 @@ def _normalize_bindings(
     return entries
 
 
+def _reconcile_inspections(
+    inspections: List[Any], evidence: List[Dict[str, Any]]
+) -> List[Dict[str, Any]]:
+    kept_ids = {
+        item.get("evidence_id")
+        for item in evidence
+        if isinstance(item, dict) and isinstance(item.get("evidence_id"), str)
+    }
+    reconciled: List[Dict[str, Any]] = []
+    for raw in inspections:
+        if not isinstance(raw, dict):
+            continue
+        envelope = copy.deepcopy(raw)
+        original = envelope.get("evidence", [])
+        kept_evidence: List[Dict[str, Any]] = []
+        dropped = False
+        if isinstance(original, list):
+            for item in original:
+                if (
+                    isinstance(item, dict)
+                    and item.get("evidence_id") in kept_ids
+                ):
+                    kept_evidence.append(item)
+                else:
+                    dropped = True
+        else:
+            dropped = True
+        envelope["evidence"] = kept_evidence
+        warnings = list(envelope.get("warnings", []) or [])
+        if dropped:
+            warning = (
+                "Some supplemental inspection evidence was omitted by the "
+                "response evidence cap."
+            )
+            if warning not in warnings:
+                warnings.append(warning)
+            if envelope.get("status") in ("ok", "partial"):
+                envelope["status"] = "partial"
+        envelope["warnings"] = warnings[:20]
+        reconciled.append(envelope)
+    return reconciled
+
+
 def _is_decision_critical(
     item: Mapping[str, Any], critical_ids: Set[str]
 ) -> bool:
@@ -419,6 +469,8 @@ def _is_decision_critical(
     fact_kind = item.get("fact_kind")
     fact_state = item.get("fact_state")
     fact_value = item.get("fact_value")
+    if fact_kind == "inspection_result":
+        return False
     if fact_kind not in ("run_status", "execution_status", "failure_stage"):
         return True
     if fact_state != "established":
@@ -848,6 +900,7 @@ class InvestigationState(TypedDict, total=False):
     execution_bindings: List[Dict[str, Any]]
     source_states: List[Dict[str, Any]]
     uncertainties: List[Dict[str, Any]]
+    inspections: List[Dict[str, Any]]
     tool_calls: int
     model_calls: int
     awx_fetched: bool
@@ -864,6 +917,7 @@ class GraphInvestigationResult:
     source_states: List[Dict[str, Any]] = field(default_factory=list)
     uncertainties: List[Dict[str, Any]] = field(default_factory=list)
     summary: Dict[str, Any] = field(default_factory=lambda: unavailable_summary("not_configured"))
+    inspections: List[Dict[str, Any]] = field(default_factory=list)
     tool_calls: int = 0
     model_failed: bool = False
     failure_code: Optional[str] = None
@@ -879,6 +933,7 @@ class GraphInvestigator:
         model: Optional[Any] = None,
         *,
         graph_deadline_seconds: Optional[float] = None,
+        cluster_context: Optional[str] = None,
     ) -> None:
         self._gateway_client = gateway_client
         self._awx_client = awx_client
@@ -889,6 +944,9 @@ class GraphInvestigator:
             )
             if graph_deadline_seconds is not None
             else DEFAULT_GRAPH_DEADLINE_SECONDS
+        )
+        self._inspection_adapter = AwxInspectionAdapter(
+            awx_client, cluster_context=cluster_context
         )
         self._secrets = self._configured_secrets()
 
@@ -1101,7 +1159,9 @@ class GraphInvestigator:
         }
 
     def _available_tools(self, state: Mapping[str, Any]) -> List[Dict[str, Any]]:
-        return []
+        if not self._inspection_adapter.available:
+            return []
+        return available_tool_specs()
 
     def _model_payload(self, state: Mapping[str, Any]) -> Dict[str, Any]:
         return {
@@ -1116,6 +1176,7 @@ class GraphInvestigator:
             "tool_call_limit": MAX_TOOL_CALLS,
             "evidence_limit": MAX_EVIDENCE_ITEMS,
             "available_tools": self._available_tools(state),
+            "tool_results": copy.deepcopy(state.get("inspections", [])),
             "summary_contract": {
                 "version": SUMMARY_VERSION,
                 "findings": "list of {text, evidence_ids} citing supplied evidence IDs",
@@ -1196,9 +1257,28 @@ class GraphInvestigator:
         if raw_tool_calls:
             if self._remaining(state) <= 0.0:
                 return self._model_failure(state, "deadline_exceeded")
-            # Required baseline evidence is already collected and this slice
-            # exposes no model-selected evidence tools.
-            return self._model_failure(state, "tool_call_rejected")
+            normalized_calls: List[Dict[str, Any]] = []
+            for raw_call in raw_tool_calls:
+                call = _normalize_tool_call(raw_call)
+                if call is None or not self._inspection_adapter.available:
+                    return self._model_failure(state, "tool_call_rejected")
+                if not validate_tool_arguments(call["name"], call["args"]):
+                    return self._model_failure(state, "tool_call_rejected")
+                normalized_calls.append(call)
+            if not normalized_calls:
+                return self._model_failure(state, "tool_call_rejected")
+            if (
+                int(state.get("tool_calls", 0)) + len(normalized_calls)
+                > MAX_TOOL_CALLS
+            ):
+                return self._model_failure(state, "tool_call_rejected")
+            return {
+                "summary": None,
+                "model_failed": False,
+                "failure_code": None,
+                "pending_tool_calls": normalized_calls,
+                "model_calls": int(state.get("model_calls", 0)) + 1,
+            }
 
         known_ids = {
             item.get("evidence_id")
@@ -1229,6 +1309,9 @@ class GraphInvestigator:
             list(updates.get("evidence", [])),
             list(updates.get("execution_bindings", [])),
             list(updates.get("uncertainties", [])),
+        )
+        inspections = _reconcile_inspections(
+            list(updates.get("inspections", [])), evidence
         )
         if summary.get("status") == "ok":
             known_ids = {
@@ -1265,20 +1348,72 @@ class GraphInvestigator:
             "source_states": list(updates.get("source_states", [])),
             "uncertainties": uncertainties,
             "summary": summary,
+            "inspections": inspections,
+            "pending_tool_calls": [],
             "model_failed": model_failed,
             "failure_code": failure_code,
             "tool_calls": int(updates.get("tool_calls", 0)),
             "awx_fetched": bool(updates.get("awx_fetched", False)),
         }
 
+    async def _node_execute_inspections(
+        self, state: InvestigationState
+    ) -> Dict[str, Any]:
+        pending = list(state.get("pending_tool_calls", []) or [])
+        evidence = copy.deepcopy(list(state.get("evidence", [])))
+        bindings = copy.deepcopy(list(state.get("execution_bindings", [])))
+        uncertainties = copy.deepcopy(list(state.get("uncertainties", [])))
+        inspections = copy.deepcopy(list(state.get("inspections", [])))
+        tool_calls = int(state.get("tool_calls", 0))
+        for _call in pending:
+            tool_calls += 1
+            envelope = await self._inspection_adapter.inspect_cluster_overview(
+                state["afk_run_id"],
+                budget=state["budget"],
+                deadline_at=float(state.get("graph_deadline_at", 0.0)),
+            )
+            envelope_dict = (
+                envelope.to_dict()
+                if hasattr(envelope, "to_dict")
+                else copy.deepcopy(envelope)
+            )
+            inspections.append(envelope_dict)
+            env_evidence = envelope_dict.get("evidence", [])
+            if isinstance(env_evidence, list):
+                evidence.extend(copy.deepcopy(env_evidence))
+            evidence, bindings, uncertainties = bound_evidence(
+                evidence, bindings, uncertainties
+            )
+        inspections = _reconcile_inspections(inspections, evidence)[:MAX_TOOL_CALLS]
+        return {
+            "evidence": evidence,
+            "execution_bindings": bindings,
+            "uncertainties": uncertainties,
+            "inspections": inspections,
+            "tool_calls": tool_calls,
+            "pending_tool_calls": [],
+        }
+
     def _build_graph(self) -> Any:
         builder = StateGraph(InvestigationState)
         builder.add_node("gather_baseline", self._node_gather_baseline)
         builder.add_node("model_decide", self._node_model_decide)
+        builder.add_node("execute_inspections", self._node_execute_inspections)
         builder.add_node("finalize", self._node_finalize)
         builder.set_entry_point("gather_baseline")
         builder.add_edge("gather_baseline", "model_decide")
-        builder.add_edge("model_decide", "finalize")
+
+        def _route_after_model(state: Mapping[str, Any]) -> str:
+            if state.get("pending_tool_calls"):
+                return "execute"
+            return "finalize"
+
+        builder.add_conditional_edges(
+            "model_decide",
+            _route_after_model,
+            {"execute": "execute_inspections", "finalize": "finalize"},
+        )
+        builder.add_edge("execute_inspections", "model_decide")
         builder.add_edge("finalize", END)
         # No checkpointer: state lives only for this request invocation.
         return builder.compile()
@@ -1295,6 +1430,7 @@ class GraphInvestigator:
             "execution_bindings": [],
             "source_states": [],
             "uncertainties": [],
+            "inspections": [],
             "tool_calls": 0,
             "model_calls": 0,
             "awx_fetched": False,
@@ -1311,6 +1447,7 @@ class GraphInvestigator:
             uncertainties=list(final_state.get("uncertainties", [])),
             summary=final_state.get("summary")
             or unavailable_summary("unexpected_error"),
+            inspections=list(final_state.get("inspections", [])),
             tool_calls=int(final_state.get("tool_calls", 0)),
             model_failed=bool(final_state.get("model_failed", False)),
             failure_code=final_state.get("failure_code"),

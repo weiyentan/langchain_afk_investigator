@@ -323,6 +323,7 @@ class InvestigationService:
         explanation_generator: Optional[ExplanationGenerator] = None,
         investigation_model: Optional[Any] = None,
         graph_deadline_seconds: Optional[float] = None,
+        cluster_context: Optional[str] = None,
     ) -> None:
         self._gateway_client = gateway_client
         self._awx_client = awx_client
@@ -346,6 +347,7 @@ class InvestigationService:
             if graph_deadline_seconds is not None
             else graph_deadline_seconds_from_env()
         )
+        self._cluster_context = cluster_context
 
     def create_budget(
         self,
@@ -512,6 +514,7 @@ class InvestigationService:
             self._awx_client,
             self._investigation_model,
             graph_deadline_seconds=self._graph_deadline_seconds,
+            cluster_context=self._cluster_context,
         )
         graph_result = await graph.investigate(afk_run_id, active_budget)
         evidence.extend(copy.deepcopy(item) for item in graph_result.evidence)

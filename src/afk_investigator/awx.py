@@ -62,6 +62,47 @@ def build_job_url(base_url: str, job_id: str) -> str:
     return "{}/api/v2/jobs/{}/".format(base_url, _encode_segment(job_id))
 
 
+APPROVED_INSPECTION_TEMPLATE_IDS = frozenset((500,))
+APPROVED_INSPECTION_QUERIES = {500: frozenset(("cluster_overview",))}
+
+
+def build_template_launch_url(base_url: str, template_id: int) -> str:
+    """Build the launch URL for an approved read-only inspection template."""
+    if (
+        isinstance(template_id, bool)
+        or template_id not in APPROVED_INSPECTION_TEMPLATE_IDS
+    ):
+        raise ValueError("Unapproved AWX inspection template")
+    return "{}/api/v2/job_templates/{}/launch/".format(base_url, template_id)
+
+
+def build_job_events_url(base_url: str, job_id: str) -> str:
+    """Build the bounded job-events URL for one inspection job."""
+    return "{}/api/v2/jobs/{}/events/?page_size=50".format(
+        base_url, _encode_segment(job_id)
+    )
+
+
+class AwxInspectionError(Exception):
+    """Fixed-code, sanitized AWX supplemental-inspection failure."""
+
+    DETAILS = {
+        "unapproved_template": "AWX inspection template is not allowlisted.",
+        "missing_template": "AWX job template was not found.",
+        "not_found": "AWX inspection job was not found.",
+        "unauthorized": "AWX rejected the configured credentials.",
+        "unavailable": "AWX could not be reached.",
+        "timed_out": "AWX inspection request timed out.",
+        "malformed_response": "AWX returned malformed inspection data.",
+        "failed": "AWX inspection request failed.",
+    }
+
+    def __init__(self, code: str) -> None:
+        selected = code if code in self.DETAILS else "failed"
+        super().__init__(self.DETAILS[selected])
+        self.code = selected
+
+
 @dataclass(frozen=True)
 class AwxConfig:
     """Runtime AWX configuration (normally loaded from the environment)."""
@@ -69,6 +110,7 @@ class AwxConfig:
     base_url: str = ""
     token: Optional[str] = field(default=None, repr=False)
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
+    cluster_context: str = ""
 
     @classmethod
     def from_env(cls, environ: Optional[Mapping[str, str]] = None) -> "AwxConfig":
@@ -86,6 +128,7 @@ class AwxConfig:
             base_url=env.get("AFK_AWX_BASE_URL", ""),
             token=env.get("AFK_AWX_TOKEN"),
             timeout_seconds=timeout_seconds,
+            cluster_context=env.get("AFK_AWX_CLUSTER_CONTEXT", ""),
         )
 
     @property
@@ -427,3 +470,145 @@ class AwxClient:
             logger.warning("AWX request failed unexpectedly")
             return _failure("failed", "AWX request failed.")
         return self._map_response(response, base_url, afk_run_id)
+
+    async def _inspection_request_json(
+        self,
+        method: str,
+        url: str,
+        *,
+        budget: Optional[RequestBudget] = None,
+        json_body: Optional[Dict[str, Any]] = None,
+        launch: bool = False,
+    ) -> Any:
+        base_url = normalize_base_url(self.config.base_url)
+        if base_url is None:
+            raise AwxInspectionError("unavailable")
+        if not _valid_token(self.config.token):
+            raise AwxInspectionError("unauthorized")
+        timeout_seconds = resolve_timeout(self._timeout_seconds, budget)
+        if timeout_seconds is None:
+            raise AwxInspectionError("timed_out")
+        headers = {
+            "Authorization": "Bearer {}".format(self.config.token),
+            "Accept": "application/json",
+        }
+
+        async def _send() -> httpx.Response:
+            async with httpx.AsyncClient(
+                transport=self._transport,
+                timeout=httpx.Timeout(float(timeout_seconds)),
+                follow_redirects=False,
+                trust_env=False,
+            ) as http_client:
+                return await http_client.request(
+                    method, url, headers=headers, json=json_body
+                )
+
+        try:
+            response = await asyncio.wait_for(_send(), timeout=timeout_seconds)
+        except asyncio.TimeoutError:
+            logger.warning("AWX inspection request timed out")
+            raise AwxInspectionError("timed_out")
+        except httpx.TimeoutException:
+            logger.warning("AWX inspection request timed out")
+            raise AwxInspectionError("timed_out")
+        except httpx.RequestError:
+            logger.warning("AWX inspection request failed before a response")
+            raise AwxInspectionError("unavailable")
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning("AWX inspection request failed unexpectedly")
+            raise AwxInspectionError("failed")
+        status_code = response.status_code
+        if status_code in (401, 403):
+            logger.warning(
+                "AWX rejected inspection authentication (HTTP %s)", status_code
+            )
+            raise AwxInspectionError("unauthorized")
+        if status_code == 404:
+            raise AwxInspectionError(
+                "missing_template" if launch else "not_found"
+            )
+        accepted = 200 <= status_code < 300 if launch else status_code == 200
+        if not accepted:
+            logger.warning("AWX inspection request returned HTTP %s", status_code)
+            raise AwxInspectionError("failed")
+        try:
+            return response.json()
+        except (ValueError, UnicodeDecodeError):
+            raise AwxInspectionError("malformed_response")
+
+    async def launch_approved_inspection_job(
+        self,
+        template_id: int,
+        extra_vars: Mapping[str, Any],
+        *,
+        budget: Optional[RequestBudget] = None,
+    ) -> Dict[str, Any]:
+        if (
+            isinstance(template_id, bool)
+            or template_id not in APPROVED_INSPECTION_TEMPLATE_IDS
+        ):
+            raise AwxInspectionError("unapproved_template")
+        allowed_queries = APPROVED_INSPECTION_QUERIES.get(
+            template_id, frozenset()
+        )
+        if not isinstance(extra_vars, Mapping):
+            raise AwxInspectionError("unapproved_template")
+        if set(extra_vars.keys()) != {"query", "cluster_context"}:
+            raise AwxInspectionError("unapproved_template")
+        query = extra_vars.get("query")
+        cluster_context = extra_vars.get("cluster_context")
+        if query not in allowed_queries:
+            raise AwxInspectionError("unapproved_template")
+        if (
+            not isinstance(cluster_context, str)
+            or not cluster_context
+            or any(ch.isspace() for ch in cluster_context)
+        ):
+            raise AwxInspectionError("unapproved_template")
+        base_url = normalize_base_url(self.config.base_url)
+        if base_url is None:
+            raise AwxInspectionError("unavailable")
+        url = build_template_launch_url(base_url, template_id)
+        payload = await self._inspection_request_json(
+            "POST",
+            url,
+            budget=budget,
+            json_body={"extra_vars": dict(extra_vars)},
+            launch=True,
+        )
+        if not isinstance(payload, dict):
+            raise AwxInspectionError("malformed_response")
+        return payload
+
+    async def fetch_job_status(
+        self, job_id: str, *, budget: Optional[RequestBudget] = None
+    ) -> Dict[str, Any]:
+        if not isinstance(job_id, str) or not job_id.strip():
+            raise AwxInspectionError("malformed_response")
+        base_url = normalize_base_url(self.config.base_url)
+        if base_url is None:
+            raise AwxInspectionError("unavailable")
+        payload = await self._inspection_request_json(
+            "GET", build_job_url(base_url, job_id), budget=budget
+        )
+        if not isinstance(payload, dict):
+            raise AwxInspectionError("malformed_response")
+        return payload
+
+    async def fetch_job_events(
+        self, job_id: str, *, budget: Optional[RequestBudget] = None
+    ) -> Any:
+        if not isinstance(job_id, str) or not job_id.strip():
+            raise AwxInspectionError("malformed_response")
+        base_url = normalize_base_url(self.config.base_url)
+        if base_url is None:
+            raise AwxInspectionError("unavailable")
+        payload = await self._inspection_request_json(
+            "GET", build_job_events_url(base_url, job_id), budget=budget
+        )
+        if not isinstance(payload, (dict, list)):
+            raise AwxInspectionError("malformed_response")
+        return payload
