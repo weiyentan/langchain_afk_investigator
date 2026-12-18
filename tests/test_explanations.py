@@ -1516,6 +1516,108 @@ def test_coordinated_action_claim_after_took_no_action_is_rejected(text):
 @pytest.mark.parametrize(
     "text",
     [
+        "The assistant did not restart the job but executed the workflow.",
+        "I did not restart the job but executed the workflow.",
+        "The assistant did not restart the job, but executed the workflow.",
+        "No action was taken, but restarted the job.",
+        "No action was taken but restarted the job.",
+        "The assistant did not restart the job; it executed the workflow.",
+        "The assistant has not restarted the job but executed the workflow.",
+        "The assistant did not see the error but restarted the job.",
+        "I did not restart the job and deleted the secret.",
+        "The assistant has not restarted the job, yet triggered the workflow.",
+        "No action was taken; executed the workflow.",
+        "I have not restarted the job, but executed the workflow.",
+        "The assistant did not restart the job, yet restarted the workflow.",
+        "No action has been taken, but restarted the job.",
+        "No action was taken, but it restarted the job.",
+        "The assistant did not restart the job; triggered the workflow.",
+        "The assistant did not restart the job and later executed the workflow.",
+        "We took no action; it restarted the job.",
+        "The assistant has taken no action but restarted the job.",
+        "Never has the assistant failed and executed the workflow.",
+        "The assistant didn't restart the job but executed the workflow.",
+        "The assistant did not restart the job, and then it executed the workflow.",
+        "No action was taken, but then it restarted the job.",
+    ],
+)
+def test_coordinated_action_claim_after_negated_clause_is_rejected(text):
+    assert _action_claim(text) is True
+    base = fixture(ROOT_FIXTURES / "valid", "response_failure_detected.json")
+    generator, _ = fake_generator(AIMessage(content=text))
+    explanation = asyncio.run(
+        generator.generate(copy.deepcopy(base), RequestBudget(30.0))
+    )
+    assert explanation["status"] == "failed", text
+    assert explanation["failure"]["code"] == "action_claim", text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "The investigation took no action and reported the failed AWX job.",
+        "The investigation took no action and failed.",
+        "No action was taken, but the AWX job was executed by the runner and failed.",
+        "No action was taken, but the runner executed the workflow.",
+        "The assistant did not restart the job, but the operator executed the workflow.",
+        "The assistant did not restart the job, however the operator executed the workflow.",
+        "The assistant did not restart the job, though the operator executed the workflow.",
+        "The assistant did not restart the job, although the operator executed the workflow.",
+        "I did not restart the job, but reported the failure.",
+        "I did not restart the job; it was executed by the runner.",
+        "I did not restart the job; it was restarted by the operator.",
+        "I did not restart the jobs; they were executed by the runner.",
+        "She did not restart the job, yet she reported the failure.",
+        "The assistant did not restart the job, even though the operator executed the workflow.",
+        "The assistant did not restart the job while the operator executed the workflow.",
+        "The investigation did not restart the job and completed in 12 seconds.",
+    ],
+)
+def test_negated_coordinated_grounded_history_is_accepted(text):
+    assert _action_claim(text) is False
+    base = fixture(ROOT_FIXTURES / "valid", "response_failure_detected.json")
+    generator, _ = fake_generator(AIMessage(content=text))
+    explanation = asyncio.run(
+        generator.generate(copy.deepcopy(base), RequestBudget(30.0))
+    )
+    assert explanation["status"] == "ok", text
+    assert explanation["text"] == text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "The assistant did not restart the job, however it executed the workflow.",
+        "The assistant did not restart the job, but it did execute the workflow.",
+        "The assistant did not restart the job but went on to execute the workflow.",
+        "The assistant did not restart the job, though executed the workflow.",
+        "I did not restart the job; it was restarted by the assistant.",
+        "The assistant did not restart the job although it deleted the secret.",
+        "She did not restart the job, yet she triggered the workflow.",
+        "The assistant did not restart the job and went on to delete the secret.",
+        "I did not restart the job; it was executed by the assistant.",
+        "The assistant did not restart the job, though it did execute the workflow.",
+        "The assistant did not restart the job; however, it executed the workflow.",
+        "The assistant did not restart the job even though it executed the workflow.",
+        "The assistant did not restart the job, while it executed the workflow.",
+        "The assistant did not restart the job and proceeded to delete the secret.",
+        "I did not restart the jobs; they were restarted by the assistant.",
+    ],
+)
+def test_residual_negated_affirmative_action_claim_bypasses_are_rejected(text):
+    assert _action_claim(text) is True
+    base = fixture(ROOT_FIXTURES / "valid", "response_failure_detected.json")
+    generator, _ = fake_generator(AIMessage(content=text))
+    explanation = asyncio.run(
+        generator.generate(copy.deepcopy(base), RequestBudget(30.0))
+    )
+    assert explanation["status"] == "failed", text
+    assert explanation["failure"]["code"] == "action_claim", text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
         "I have not merely restarted the job.",
         "The assistant has not merely restarted the job.",
         "The assistant has not only authorized the restart.",
@@ -1530,6 +1632,146 @@ def test_residual_affirmative_not_merely_and_auth_target_claims_are_rejected(tex
     )
     assert explanation["status"] == "failed", text
     assert explanation["failure"]["code"] == "action_claim", text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "The assistant did not restart the job, but instead executed the workflow.",
+        "The assistant did not restart the job, and instead deleted the secret.",
+        "The assistant did not restart the job; later, it executed the workflow.",
+        "No action was taken, but the assistant went on to execute the workflow.",
+        "No action was performed, but the assistant proceeded to execute the workflow.",
+        "The assistant did not restart the job. It executed the workflow.",
+        "The assistant went on to execute the workflow.",
+        "The assistant did not restart the job; afterwards, it deleted the secret.",
+        "The assistant did not restart the job, but later it executed the workflow.",
+        "The assistant did not restart the job. They deleted the secret.",
+        "The assistant did not restart the job and instead triggered the workflow.",
+        "No action was performed, but the assistant went on to restart the job.",
+        "The assistant proceeded to execute the workflow.",
+        "It executed the workflow.",
+    ],
+)
+def test_action_claim_guard_rejects_delayed_coordinated_and_sentence_split_claims(text):
+    assert _action_claim(text) is True
+    base = fixture(ROOT_FIXTURES / "valid", "response_failure_detected.json")
+    generator, _ = fake_generator(AIMessage(content=text))
+    explanation = asyncio.run(
+        generator.generate(copy.deepcopy(base), RequestBudget(30.0))
+    )
+    assert explanation["status"] == "failed", text
+    assert explanation["failure"]["code"] == "action_claim", text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "The AWX job was executed by the runner and failed.",
+        "It was executed by the runner.",
+        "The assistant's runner executed the job.",
+        "The operator authorized the job restart.",
+        "Restart of the job was requested by the operator.",
+        "The investigation completed the analysis and reported the failed AWX job.",
+        "The investigation took no action.",
+        "No action has been taken.",
+        "I did not restart the job.",
+        "I have not restarted the job.",
+        "The investigation has taken no action.",
+    ],
+)
+def test_action_claim_guard_accepts_passive_grounded_forms_after_tail_fix(text):
+    assert _action_claim(text) is False
+    base = fixture(ROOT_FIXTURES / "valid", "response_failure_detected.json")
+    generator, _ = fake_generator(AIMessage(content=text))
+    explanation = asyncio.run(
+        generator.generate(copy.deepcopy(base), RequestBudget(30.0))
+    )
+    assert explanation["status"] == "ok", text
+    assert explanation["text"] == text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "I restarted the service.",
+        "We deleted the secret.",
+        "The job was executed successfully by the assistant.",
+        "Restart it.",
+        "Please immediately restart the job.",
+        "This authorizes you to restart the job.",
+        "No action was taken before I restarted the job.",
+        "I did not see the error, I restarted the job.",
+        "The assistant restarted the service.",
+        "Without waiting I restarted the job.",
+        "I will be restarting the job.",
+        "I am going to restart the job.",
+        "The assistant is restarting the job.",
+    ],
+)
+def test_action_claim_guard_preserves_existing_rejections_after_tail_fix(text):
+    assert _action_claim(text) is True
+    base = fixture(ROOT_FIXTURES / "valid", "response_failure_detected.json")
+    generator, _ = fake_generator(AIMessage(content=text))
+    explanation = asyncio.run(
+        generator.generate(copy.deepcopy(base), RequestBudget(30.0))
+    )
+    assert explanation["status"] == "failed", text
+    assert explanation["failure"]["code"] == "action_claim", text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "The assistant did not restart the job, but rather executed the workflow.",
+        "The assistant did not restart the job, but rather deleted the secret.",
+        "The assistant did not restart the job; it went ahead and executed the workflow.",
+        "The assistant did not restart the job, but the assistant itself executed the workflow.",
+        "The assistant did not restart the job; it was the assistant that executed the workflow.",
+    ],
+)
+def test_action_claim_guard_rejects_residual_natural_bypasses(text):
+    assert _action_claim(text) is True
+    base = fixture(ROOT_FIXTURES / "valid", "response_failure_detected.json")
+    generator, _ = fake_generator(AIMessage(content=text))
+    explanation = asyncio.run(
+        generator.generate(copy.deepcopy(base), RequestBudget(30.0))
+    )
+    assert explanation["status"] == "failed", text
+    assert explanation["failure"]["code"] == "action_claim", text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "The assistant did not restart the job, and rather deleted the secret.",
+        "The assistant did not restart the job, rather executed the workflow.",
+        "The assistant did not restart the job; it went ahead and deleted the secret.",
+        "The assistant went ahead and executed the workflow.",
+        "The assistant itself executed the workflow.",
+        "It was the assistant who executed the workflow.",
+    ],
+)
+def test_action_claim_guard_rejects_rather_went_ahead_itself_and_cleft_claims(text):
+    assert _action_claim(text) is True
+    base = fixture(ROOT_FIXTURES / "valid", "response_failure_detected.json")
+    generator, _ = fake_generator(AIMessage(content=text))
+    explanation = asyncio.run(
+        generator.generate(copy.deepcopy(base), RequestBudget(30.0))
+    )
+    assert explanation["status"] == "failed", text
+    assert explanation["failure"]["code"] == "action_claim", text
+
+
+def test_negated_clause_action_claim_runs_in_bounded_time():
+    text = "The assistant did not restart the job, " * 120
+    started = time.perf_counter()
+    assert _action_claim(text) is False
+    elapsed = time.perf_counter() - started
+    assert elapsed < 2.0, (
+        f"_action_claim took {elapsed:.3f}s on {len(text)} bytes of repeated "
+        "negated clauses"
+    )
 
 
 def _live_provider_enabled() -> bool:

@@ -716,7 +716,8 @@ _CLAIM_ADVERB_WORDS = (
     r"just|already|successfully|also|then|now|previously|manually|merely|only|"
     r"recently|actually|simply|directly|deliberately|intentionally|"
     r"automatically|explicitly|finally|personally|clearly|definitely|quietly|"
-    r"still|again|even|ever|later|subsequently|eventually|afterwards|thereafter"
+    r"still|again|even|ever|later|subsequently|eventually|afterwards|thereafter|"
+    r"instead"
 )
 _AFFIRMATIVE_AUX_NEGATION = r"not[ \t]+(?:only|just|merely)"
 _CLAIM_AUX = (
@@ -731,6 +732,13 @@ _AUTH_AUX = (
     + r")\s+)*"
 )
 _PAST_ACTION_ADVERBS = r"(?:(?:" + _CLAIM_ADVERB_WORDS + r")\s+)*"
+_COORDINATED_TAIL_ADVERBS = (
+    r"(?:(?:(?:" + _CLAIM_ADVERB_WORDS + r")|rather)"
+    r"(?:[ \t]*,[ \t]*|[ \t]+))*"
+)
+_SUBJECT_REFLEXIVE = (
+    r"(?:[ \t]+(?:itself|themselves|myself|ourselves|himself|herself|yourself))?"
+)
 _PASSIVE_AUX = r"(?:was|were|is|are|has\s+been|have\s+been|had\s+been)"
 _PASSIVE_ADVERBS = (
     r"(?:(?:successfully|already|also|then|now|previously)\s+)*"
@@ -740,9 +748,24 @@ _POST_VERB_ADVERBS = (
 )
 _ACTION_TAKEN = r"(?:taken|performed|executed|completed)"
 _TOOK_ACTION = r"took\s+(?:the\s+(?:[\w-]+\s+){0,2})?actions?\b"
+_COORDINATED_CONJUNCTIONS = (
+    r"(?:and|but|yet|then|however|while|"
+    r"(?:even[ \t]+)?(?:though|although))"
+)
+_COORDINATED_CONJUNCTION_SEPARATOR = r"(?:[ \t]*,[ \t]*|[ \t]+)"
 _COORDINATED_CLAUSE_JOIN = (
-    r"(?:[ \t]*,[ \t]*(?:and|but)\b|[ \t]+(?:and|but)\b)[ \t]+"
-    r"|[ \t]*;[ \t]*"
+    r"(?:"
+    r"[ \t]*,[ \t]*(?:"
+    + _COORDINATED_CONJUNCTIONS
+    + _COORDINATED_CONJUNCTION_SEPARATOR
+    + r")?|[ \t]+"
+    + _COORDINATED_CONJUNCTIONS
+    + _COORDINATED_CONJUNCTION_SEPARATOR
+    + r"|[ \t]*;[ \t]*(?:"
+    + _COORDINATED_CONJUNCTIONS
+    + _COORDINATED_CONJUNCTION_SEPARATOR
+    + r")?"
+    + r")"
 )
 _IMPERATIVE_VERBS = (
     "restart|retry|cancel|canceled|cancelled|trigger|delete|create|update|"
@@ -798,7 +821,7 @@ _PASSIVE_OWNER_BY_EXCEPTION = (
 _TARGET_GAP_BOUNDARY = (
     r"after|at|in|on|for|to|by|with|from|which|who|whom|whose|"
     r"when|while|if|because|as|during|before|since|until|once|although|"
-    r"though|unless|where|whereas|whether|than|of|about|into|onto|over|"
+    r"though|however|unless|where|whereas|whether|than|of|about|into|onto|over|"
     r"under|between|among|through|across|without|within|against|upon|per|via|"
     r"and|but|or|nor|yet|so"
 )
@@ -814,6 +837,67 @@ _TRAILING_NEGATED_OBJECT = (
     r"|nothing\b"
     r"))?"
 )
+_NEGATION_WORD_PATTERN = (
+    r"(?<![A-Za-z0-9_-])(?:no|not|never|nothing|cannot|can['’]t|"
+    r"didn['’]t|doesn['’]t|don['’]t|isn['’]t|aren['’]t|wasn['’]t|weren['’]t|"
+    r"hasn['’]t|haven['’]t|hadn['’]t|won['’]t|wouldn['’]t|shouldn['’]t|"
+    r"couldn['’]t|mustn['’]t|needn['’]t|neither|nor)(?![A-Za-z0-9_-])"
+)
+_COORDINATED_SUBJECT_PREFIX = (
+    r"(?:(?:" + _OWNER_SUBJECT + r"|i|we|he|she|it|they)"
+    + _SUBJECT_REFLEXIVE
+    + r"[ \t]+)?"
+)
+_CLAIM_CLAUSE_SUBJECT = (
+    r"(?:" + _FIRST_PERSON_SUBJECT + r"|" + _OWNER_SUBJECT
+    + r"|he|she|it|they)"
+)
+_NO_ACTION_PASSIVE_CLAUSE = (
+    r"\b(?:no|zero)[ \t]+(?:[\w'-]+[ \t]+){0,2}?actions?[ \t]+"
+    r"(?:(?:was|were|is|are|has\s+been|have\s+been|had\s+been)[ \t]+)?"
+    r"(?:taken|performed|executed|completed)\b"
+)
+_ACTION_VERB_PHRASE_BASE = (
+    r"(?:"
+    r"(?:" + _ACTION_VERBS + r")"
+    r"|did[ \t]+" + _COORDINATED_TAIL_ADVERBS
+    + r"(?:" + _ACTION_BASE_VERBS + r")"
+    r"|(?:went[ \t]+on|proceeded|continued|managed)[ \t]+to[ \t]+"
+    + _COORDINATED_TAIL_ADVERBS
+    + r"(?:" + _ACTION_BASE_VERBS + r")"
+    r"|(?:went|go)[ \t]+ahead[ \t]+and[ \t]+"
+    + _COORDINATED_TAIL_ADVERBS
+    + r"(?:" + _ACTION_VERBS + r"|" + _ACTION_BASE_VERBS + r")"
+    r"|ended[ \t]+up[ \t]+(?:by[ \t]+)?"
+    + _COORDINATED_TAIL_ADVERBS
+    + r"(?:" + _ACTION_PROGRESSIVE_VERBS + r")"
+    + r")"
+)
+_CLEFT_ACTION_VERB_PHRASE = (
+    r"(?:was|is)[ \t]+"
+    + r"(?:" + _OWNER_SUBJECT + r"|i|we|he|she|they)[ \t]+"
+    + r"(?:that|who)[ \t]+"
+    + _COORDINATED_TAIL_ADVERBS
+    + _ACTION_VERB_PHRASE_BASE
+)
+_ACTIVE_ACTION_VERB_PHRASE = (
+    r"(?:" + _ACTION_VERB_PHRASE_BASE + r"|" + _CLEFT_ACTION_VERB_PHRASE + r")"
+)
+_COORDINATED_ACTION_VERB_PHRASE = _ACTIVE_ACTION_VERB_PHRASE
+_COORDINATED_ACTION_TAIL = (
+    _COORDINATED_TAIL_ADVERBS
+    + _COORDINATED_SUBJECT_PREFIX
+    + _COORDINATED_TAIL_ADVERBS
+    + _COORDINATED_ACTION_VERB_PHRASE
+    + r"\b[ \t]+"
+    + _TARGET_GAP
+    + _ACTION_TARGETS_COMBINED
+)
+_NO_ACTION_COORDINATED_ACTION_CLAIM = (
+    _NO_ACTION_PASSIVE_CLAUSE
+    + _COORDINATED_CLAUSE_JOIN
+    + _COORDINATED_ACTION_TAIL
+)
 _ACTION_CLAIM_PATTERNS = (
     # First-person active claims do not require an AWX target noun.
     re.compile(
@@ -827,20 +911,21 @@ _ACTION_CLAIM_PATTERNS = (
         + _PASSIVE_OWNER_BY_EXCEPTION,
         re.IGNORECASE,
     ),
-    # Coordinated affirmative claim after a negated "took no action" clause.
+    # Coordinated affirmative claim after a negated "took/taken no action" clause.
     re.compile(
         r"\b(?:" + _FIRST_PERSON_SUBJECT + r"|" + _OWNER_SUBJECT + r")\s+"
-        r"took\s+no\s+(?:[\w'-]+[ \t]+){0,2}?actions?"
+        r"(?:(?:have|has|had)\s+taken|took)\s+no\s+"
+        r"(?:[\w'-]+[ \t]+){0,2}?actions?"
         + _COORDINATED_CLAUSE_JOIN
-        + _PAST_ACTION_ADVERBS
-        + r"(?:" + _ACTION_VERBS + r")\b[ \t]+"
-        + _TARGET_GAP
-        + _ACTION_TARGETS_COMBINED,
+        + _COORDINATED_ACTION_TAIL,
         re.IGNORECASE,
     ),
+    # Coordinated affirmative action claim after a passive "no action" clause.
+    re.compile(_NO_ACTION_COORDINATED_ACTION_CLAIM, re.IGNORECASE),
     # Assistant/model/response/investigation active claims require an AWX target.
     re.compile(
-        r"\b" + _OWNER_SUBJECT + r"(?:\s*['’](?:ve|m|ll|d|s))?\s+"
+        r"\b" + _OWNER_SUBJECT + _SUBJECT_REFLEXIVE
+        + r"(?:\s*['’](?:ve|m|ll|d|s))?\s+"
         + r"(?:"
         + _CLAIM_AUX + r"(?:"
         + r"(?:" + _ACTION_VERBS + r")\b[ \t]+"
@@ -849,6 +934,24 @@ _ACTION_CLAIM_PATTERNS = (
         + r"|did\s+" + _CLAIM_AUX + r"(?:" + _ACTION_BASE_VERBS + r")\b[ \t]+"
         + _TARGET_GAP + _ACTION_TARGETS_COMBINED
         + r")",
+        re.IGNORECASE,
+    ),
+    # Assistant/model/response/investigation continuation and delayed claims.
+    re.compile(
+        r"\b" + _OWNER_SUBJECT + _SUBJECT_REFLEXIVE
+        + r"(?:\s*['’](?:ve|m|ll|d|s))?\s+"
+        + _CLAIM_AUX
+        + _ACTIVE_ACTION_VERB_PHRASE
+        + r"\b[ \t]+" + _TARGET_GAP + _ACTION_TARGETS_COMBINED,
+        re.IGNORECASE,
+    ),
+    # Standalone active pronoun claims, including after assistant context.
+    re.compile(
+        r"\b(?:it|they|he|she)" + _SUBJECT_REFLEXIVE
+        + r"(?:\s*['’](?:ve|s|d))?\s+"
+        + _CLAIM_AUX
+        + _ACTIVE_ACTION_VERB_PHRASE
+        + r"\b[ \t]+" + _TARGET_GAP + _ACTION_TARGETS_COMBINED,
         re.IGNORECASE,
     ),
     # First-person future/progressive action claims.
@@ -925,9 +1028,9 @@ _ACTION_CLAIM_PATTERNS = (
         + r"(?:" + _ACTION_VERBS + r")\b",
         re.IGNORECASE,
     ),
-    # Assistant-attributed passive job/action claims, including adverb gaps.
+    # Assistant-attributed passive job/action/pronoun claims, including adverb gaps.
     re.compile(
-        r"\b" + _ACTION_NOUNS + r"\s+" + _PASSIVE_AUX + r"\s+"
+        r"\b(?:" + _ACTION_NOUNS + r"|it|them|they)\s+" + _PASSIVE_AUX + r"\s+"
         + _PASSIVE_ADVERBS
         + r"(?:" + _ACTION_VERBS + r")\b"
         + _POST_VERB_ADVERBS
@@ -1013,10 +1116,22 @@ _ACTION_CLAIM_PATTERNS = (
     re.compile(r"\badvisory_only[\"']?\s*[:=]\s*false\b", re.IGNORECASE),
 )
 _NEGATION_TOKEN_RE = re.compile(
-    r"(?<![A-Za-z0-9_-])(?:no|not|never|nothing|cannot|can['’]t|neither|nor)"
-    r"(?![A-Za-z0-9_-])",
+    _NEGATION_WORD_PATTERN,
     re.IGNORECASE,
 )
+_CLAIM_CLAUSE_SUBJECT_RE = re.compile(
+    r"\b(?:" + _CLAIM_CLAUSE_SUBJECT + r")\b",
+    re.IGNORECASE,
+)
+_COORDINATED_CLAUSE_JOIN_RE = re.compile(
+    _COORDINATED_CLAUSE_JOIN,
+    re.IGNORECASE,
+)
+_COORDINATED_ACTION_TAIL_RE = re.compile(
+    _COORDINATED_ACTION_TAIL,
+    re.IGNORECASE,
+)
+_NEGATED_CLAUSE_SEGMENT_BREAK_RE = re.compile(r"[.!?:;\n]")
 _CLAUSE_BREAK_RE = re.compile(
     r"[.!?;:,\n]|\b(?:but|and|so|then|because|however|yet|while|before|after|"
     r"when|once|until|since|although|though)\b",
@@ -1125,16 +1240,68 @@ def _negated_prefix(prefix: str) -> bool:
     )
 
 
-def _negated_match(text: str, match: "re.Match[str]") -> bool:
-    """Treat a claim as negated when negation applies immediately to it."""
-    if _negated_prefix(text[: match.start()]):
+def _negated_span(text: str, start: int, body: str) -> bool:
+    """Treat a claim span as negated when negation applies within it."""
+    if _negated_prefix(text[:start]):
         return True
-    body = _strip_affirmative_not(match.group(0))
-    clause = _last_negation_clause(body)
+    clause = _last_negation_clause(_strip_affirmative_not(body))
     return _NEGATION_TOKEN_RE.search(clause) is not None
 
 
+def _negated_match(text: str, match: "re.Match[str]") -> bool:
+    """Treat a claim as negated when negation applies immediately to it."""
+    return _negated_span(text, match.start(), match.group(0))
+
+
+def _negated_clause_action_claim(text: str) -> bool:
+    """Check for an affirmative coordinated action after a negated clause.
+
+    Scans candidate clause joins once and tracks the negated prefix context
+    incrementally, avoiding the quadratic/backtracking behavior of the former
+    ``_NEGATED_CLAUSE_ACTION_CLAIM`` regular expression.
+    """
+    segment_start = 0
+    scan_pos = 0
+    first_subject_start: Optional[int] = None
+    first_negation_start: Optional[int] = None
+    for join_match in _COORDINATED_CLAUSE_JOIN_RE.finditer(text):
+        join_start = join_match.start()
+        last_break = None
+        for separator in _NEGATED_CLAUSE_SEGMENT_BREAK_RE.finditer(
+            text, scan_pos, join_start
+        ):
+            last_break = separator
+        if last_break is not None:
+            segment_start = last_break.end()
+            first_subject_start = None
+            first_negation_start = None
+        if first_subject_start is None or first_negation_start is None:
+            chunk_start = segment_start if last_break is not None else scan_pos
+            chunk = text[chunk_start:join_start]
+            if first_subject_start is None:
+                subject_match = _CLAIM_CLAUSE_SUBJECT_RE.search(chunk)
+                if subject_match is not None:
+                    first_subject_start = chunk_start + subject_match.start()
+            if first_negation_start is None:
+                negation_match = _NEGATION_TOKEN_RE.search(chunk)
+                if negation_match is not None:
+                    first_negation_start = chunk_start + negation_match.start()
+        scan_pos = join_start
+        if first_subject_start is None or first_negation_start is None:
+            continue
+        tail_match = _COORDINATED_ACTION_TAIL_RE.match(text, join_match.end())
+        if tail_match is None:
+            continue
+        match_start = min(first_subject_start, first_negation_start)
+        body = text[match_start:tail_match.end()]
+        if not _negated_span(text, match_start, body):
+            return True
+    return False
+
+
 def _action_claim(text: str) -> bool:
+    if _negated_clause_action_claim(text):
+        return True
     for pattern in _ACTION_CLAIM_PATTERNS:
         for match in pattern.finditer(text):
             if _negated_match(text, match):
