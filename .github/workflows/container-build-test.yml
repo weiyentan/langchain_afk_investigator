@@ -1,0 +1,193 @@
+name: Container build and test
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: Git ref or commit SHA to check out, build and test
+        required: false
+        type: string
+        default: ${{ github.sha }}
+      revision:
+        description: Revision recorded in the OCI image revision label
+        required: false
+        type: string
+        default: ${{ github.sha }}
+      publish:
+        description: Publish the tested image to the requested registry tags
+        required: false
+        type: boolean
+        default: false
+      tags:
+        description: Registry image tags to publish when publish is true
+        required: false
+        type: string
+        default: ""
+    outputs:
+      digest:
+        description: Digest of the published image
+        value: ${{ jobs.container-build-and-test.outputs.digest }}
+      image_tags:
+        description: Image tags published by this run
+        value: ${{ jobs.container-build-and-test.outputs.image_tags }}
+
+jobs:
+  container-build-and-test:
+    name: Build, test and smoke check container
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      digest: ${{ steps.publish.outputs.digest }}
+      image_tags: ${{ steps.guard.outputs.push_tags }}
+    env:
+      IMAGE_REVISION: ${{ inputs.revision }}
+      IMAGE_SOURCE: ${{ github.server_url }}/${{ github.repository }}
+    steps:
+      - name: Check out requested ref
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.11"
+
+      - name: Install project and test dependencies
+        run: |
+          python -m pip install -e . "pytest==8.4.2"
+
+      - name: Run repository test suite
+        run: python -m pytest -q
+
+      - name: Build container image locally
+        run: |
+          docker build --file Dockerfile --tag afk-investigator:ci \
+            --label "org.opencontainers.image.revision=${IMAGE_REVISION}" \
+            --label "org.opencontainers.image.source=${IMAGE_SOURCE}" \
+            .
+
+      - name: Run container smoke check
+        run: bash scripts/container-smoke.sh afk-investigator:ci
+
+      - name: Log in to GitHub Container Registry
+        if: ${{ inputs.publish }}
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Check requested image tags are immutable
+        id: guard
+        if: ${{ inputs.publish }}
+        env:
+          REQUESTED_TAGS: ${{ inputs.tags }}
+        run: |
+          mapfile -t requested_tags < <(
+            printf '%s\n' "$REQUESTED_TAGS" | sed '/^[[:space:]]*$/d'
+          )
+          bash scripts/container-publish-guard.sh \
+            --revision "$IMAGE_REVISION" \
+            "${requested_tags[@]}"
+
+      - name: Publish tested immutable commit image
+        id: publish
+        if: ${{ inputs.publish && steps.guard.outputs.push_tags != '' }}
+        env:
+          PUSH_TAGS: ${{ steps.guard.outputs.push_tags }}
+        run: |
+          set -euo pipefail
+
+          image_ref="afk-investigator:ci"
+          expected_revision="${IMAGE_REVISION}"
+
+          inspected_image_id() {
+            docker image inspect --format '{{.Id}}' "$1"
+          }
+
+          tested_image_id="$(inspected_image_id "$image_ref")"
+          if [[ ! "$tested_image_id" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "ERROR: could not determine tested image ID for ${image_ref}." >&2
+            exit 1
+          fi
+
+          actual_revision="$(
+            docker image inspect \
+              --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' \
+              "$image_ref"
+          )"
+          if [[ "$actual_revision" != "$expected_revision" ]]; then
+            echo "ERROR: ${image_ref} revision label '${actual_revision}' does not match expected revision '${expected_revision}'." >&2
+            exit 1
+          fi
+
+          mapfile -t push_tags < <(
+            printf '%s\n' "$PUSH_TAGS" | sed '/^[[:space:]]*$/d'
+          )
+          if (( ${#push_tags[@]} == 0 )); then
+            echo "ERROR: no image tags were requested for publication." >&2
+            exit 1
+          fi
+
+          common_digest=""
+          for tag in "${push_tags[@]}"; do
+            if [[ -z "$tag" ]]; then
+              echo "ERROR: empty image tag is not allowed." >&2
+              exit 1
+            fi
+
+            if ! docker tag "$image_ref" "$tag"; then
+              echo "ERROR: failed to tag ${image_ref} as ${tag}." >&2
+              exit 1
+            fi
+
+            source_image_id="$(inspected_image_id "$image_ref")"
+            tagged_image_id="$(inspected_image_id "$tag")"
+            if [[ "$source_image_id" != "$tested_image_id" || "$tagged_image_id" != "$tested_image_id" ]]; then
+              echo "ERROR: tagging ${image_ref} as ${tag} changed the tested image identity (expected ${tested_image_id}, got ${source_image_id} / ${tagged_image_id})." >&2
+              exit 1
+            fi
+
+            if ! push_output="$(docker push "$tag" 2>&1)"; then
+              printf '%s\n' "$push_output" >&2
+              echo "ERROR: failed to push ${tag}." >&2
+              exit 1
+            fi
+
+            mapfile -t tag_digests < <(
+              printf '%s\n' "$push_output" \
+                | sed -nE 's/.*digest: (sha256:[0-9a-f]{64}).*/\1/p' \
+                | sort -u
+            )
+            if (( ${#tag_digests[@]} != 1 )); then
+              printf '%s\n' "$push_output" >&2
+              echo "ERROR: could not determine a unique digest for ${tag}." >&2
+              exit 1
+            fi
+
+            tag_digest="${tag_digests[0]}"
+            if [[ -z "$common_digest" ]]; then
+              common_digest="$tag_digest"
+            elif [[ "$tag_digest" != "$common_digest" ]]; then
+              echo "ERROR: tag ${tag} resolved to digest ${tag_digest}, expected ${common_digest}; refusing to report mismatched digests." >&2
+              exit 1
+            fi
+          done
+
+          after_publish_id="$(inspected_image_id "$image_ref")"
+          if [[ "$after_publish_id" != "$tested_image_id" ]]; then
+            echo "ERROR: ${image_ref} changed during publication." >&2
+            exit 1
+          fi
+          if [[ ! "$common_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "ERROR: invalid published digest '${common_digest}'." >&2
+            exit 1
+          fi
+          if [[ -z "${GITHUB_OUTPUT:-}" ]]; then
+            echo "ERROR: GITHUB_OUTPUT is required to report the published digest." >&2
+            exit 1
+          fi
+          printf 'digest=%s\n' "$common_digest" >> "$GITHUB_OUTPUT"
+          echo "Published tested image ${image_ref} (${tested_image_id}) to ${#push_tags[@]} tag(s) with digest ${common_digest}."

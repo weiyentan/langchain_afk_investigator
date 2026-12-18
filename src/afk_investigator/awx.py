@@ -1,0 +1,429 @@
+"""Read-only AWX job lookup and mapping into contract evidence.
+
+AWX location and credentials are supplied by runtime configuration only.  The
+client issues a single HTTP GET, never follows redirects, ignores environment
+proxies, and never places credentials, raw response bodies or exception text in
+results, errors or logs.  AWX job evidence is attached only when the job
+declares the requested AFK run and an execution identity.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+from dataclasses import dataclass, field
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
+from urllib.parse import quote
+
+import httpx
+
+from .budget import RequestBudget, resolve_timeout
+from .gateway import (
+    DEFAULT_TIMEOUT_SECONDS,
+    _encode_segment,
+    _is_valid_timestamp,
+    _optional_identifier,
+    _safe_now,
+    _valid_token,
+    normalize_base_url,
+    utc_now_iso,
+)
+
+logger = logging.getLogger(__name__)
+
+_AWX_STATUS_MAP = {
+    "successful": "succeeded",
+    "succeeded": "succeeded",
+    "failed": "failed",
+    "error": "failed",
+    "running": "running",
+    "pending": "pending",
+    "waiting": "pending",
+    "new": "pending",
+    "canceled": "cancelled",
+    "cancelled": "cancelled",
+    "timed_out": "timed_out",
+}
+
+
+def _encode_query_value(value: str) -> str:
+    return quote(value, safe="")
+
+
+def build_jobs_url(base_url: str, afk_run_id: str) -> str:
+    """Build the single read-only AWX job-list lookup URL for one run."""
+    return "{}/api/v2/jobs/?afk_run_id={}".format(
+        base_url, _encode_query_value(afk_run_id)
+    )
+
+
+def build_job_url(base_url: str, job_id: str) -> str:
+    """Build the source link for one AWX job."""
+    return "{}/api/v2/jobs/{}/".format(base_url, _encode_segment(job_id))
+
+
+@dataclass(frozen=True)
+class AwxConfig:
+    """Runtime AWX configuration (normally loaded from the environment)."""
+
+    base_url: str = ""
+    token: Optional[str] = field(default=None, repr=False)
+    timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
+
+    @classmethod
+    def from_env(cls, environ: Optional[Mapping[str, str]] = None) -> "AwxConfig":
+        env = os.environ if environ is None else environ
+        timeout_seconds = DEFAULT_TIMEOUT_SECONDS
+        raw_timeout = env.get("AFK_AWX_TIMEOUT_SECONDS")
+        if raw_timeout is not None:
+            try:
+                parsed = float(raw_timeout)
+            except (TypeError, ValueError):
+                parsed = 0.0
+            if parsed > 0:
+                timeout_seconds = parsed
+        return cls(
+            base_url=env.get("AFK_AWX_BASE_URL", ""),
+            token=env.get("AFK_AWX_TOKEN"),
+            timeout_seconds=timeout_seconds,
+        )
+
+    @property
+    def is_configured(self) -> bool:
+        """Whether any AWX runtime configuration was supplied."""
+        return bool(self.base_url) or bool(self.token)
+
+
+@dataclass
+class AwxFetchResult:
+    """Structured source state plus contract-ready AWX evidence."""
+
+    source_state: Dict[str, Any]
+    evidence: List[Dict[str, Any]] = field(default_factory=list)
+    execution_bindings: List[Dict[str, Any]] = field(default_factory=list)
+    uncertainties: List[Dict[str, Any]] = field(default_factory=list)
+
+
+def _failure(status: str, detail: str) -> AwxFetchResult:
+    return AwxFetchResult(
+        source_state={"source": "awx", "status": status, "detail": detail}
+    )
+
+
+def _normalize_job_id(value: Any) -> Optional[str]:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return str(value) if value > 0 else None
+    if isinstance(value, str) and value.strip():
+        return value
+    return None
+
+
+def _job_observed_at(item: Dict[str, Any], fallback: str) -> str:
+    for field_name in ("finished", "started", "observed_at"):
+        value = item.get(field_name)
+        if _is_valid_timestamp(value):
+            return value
+    return fallback
+
+
+def _map_awx_status(raw_status: Any) -> Tuple[str, Optional[str], Optional[str]]:
+    if raw_status is None or (isinstance(raw_status, str) and not raw_status.strip()):
+        return "not_established", None, "missing"
+    if isinstance(raw_status, str) and raw_status in _AWX_STATUS_MAP:
+        return "established", _AWX_STATUS_MAP[raw_status], None
+    return "unknown", None, "unrecognized"
+
+
+def _map_wire_payload(
+    afk_run_id: str,
+    base_url: str,
+    payload: Any,
+    now: Callable[[], str],
+) -> AwxFetchResult:
+    if not isinstance(payload, dict):
+        return _failure("failed", "AWX returned an unexpected response shape.")
+    results = payload.get("results")
+    if not isinstance(results, list):
+        return _failure("failed", "AWX returned an unexpected response shape.")
+
+    seen_job_ids = set()
+    for item in results:
+        if not isinstance(item, dict):
+            return _failure("failed", "AWX returned an unexpected response shape.")
+        job_id = _normalize_job_id(item.get("id"))
+        if job_id is None:
+            return _failure("failed", "AWX returned an unexpected response shape.")
+        if job_id in seen_job_ids:
+            return _failure("failed", "AWX returned duplicate job identities.")
+        seen_job_ids.add(job_id)
+        for field_name in (
+            "afk_run_id",
+            "execution_id",
+            "session_id",
+            "status",
+            "started",
+            "finished",
+            "observed_at",
+        ):
+            value = item.get(field_name)
+            if value is not None and not isinstance(value, str):
+                return _failure("failed", "AWX returned an unexpected response shape.")
+
+    fallback_time = _safe_now(now)
+    evidence: List[Dict[str, Any]] = []
+    execution_bindings: List[Dict[str, Any]] = []
+    uncertainties: List[Dict[str, Any]] = []
+    saw_run_match = False
+
+    for item in results:
+        job_id = _normalize_job_id(item.get("id"))
+        assert job_id is not None
+        raw_run_id = item.get("afk_run_id")
+        if not isinstance(raw_run_id, str) or not raw_run_id.strip():
+            uncertainties.append(
+                {
+                    "topic": "execution_binding",
+                    "state": "missing",
+                    "evidence_ids": [],
+                    "detail": (
+                        "AWX job {} did not declare the requested AFK run; "
+                        "binding was not established."
+                    ).format(job_id),
+                }
+            )
+            continue
+        if raw_run_id != afk_run_id:
+            # A job explicitly bound to another AFK run is never reassigned.
+            continue
+        saw_run_match = True
+
+        raw_execution_id = item.get("execution_id")
+        if not isinstance(raw_execution_id, str) or not raw_execution_id.strip():
+            uncertainties.append(
+                {
+                    "topic": "execution_binding",
+                    "state": "ambiguous",
+                    "evidence_ids": [],
+                    "detail": (
+                        "AWX job {} did not identify an execution; "
+                        "binding was not established."
+                    ).format(job_id),
+                }
+            )
+            continue
+        execution_id = raw_execution_id
+        _, session_id = _optional_identifier(item.get("session_id"))
+        fact_state, fact_value, status_issue = _map_awx_status(item.get("status"))
+
+        evidence_id = "ev-awx-job-{}".format(job_id)
+        job_link = build_job_url(base_url, job_id)
+        evidence.append(
+            {
+                "evidence_id": evidence_id,
+                "source": "awx",
+                "source_link": job_link,
+                "identity": {"afk_run_id": afk_run_id, "execution_id": execution_id},
+                "observed_at": _job_observed_at(item, fallback_time),
+                "fact_kind": "execution_status",
+                "fact_state": fact_state,
+                "fact_value": fact_value,
+            }
+        )
+        execution_bindings.append(
+            {
+                "binding_id": "awx-binding-{}".format(job_id),
+                "afk_run_id": afk_run_id,
+                "execution_id": execution_id,
+                "job_id": job_id,
+                "session_id": session_id,
+                "status": "established",
+                "source": "awx",
+                "source_link": job_link,
+                "evidence_ids": [evidence_id],
+            }
+        )
+        if status_issue == "missing":
+            uncertainties.append(
+                {
+                    "topic": "execution_outcome",
+                    "state": "missing",
+                    "evidence_ids": [evidence_id],
+                    "detail": "AWX did not report a status for the job.",
+                }
+            )
+        elif status_issue == "unrecognized":
+            uncertainties.append(
+                {
+                    "topic": "execution_outcome",
+                    "state": "unknown",
+                    "evidence_ids": [evidence_id],
+                    "detail": "AWX reported an unrecognized job status.",
+                }
+            )
+
+    if saw_run_match:
+        source_state: Dict[str, Any] = {
+            "source": "awx",
+            "status": "answered_with_match",
+        }
+    else:
+        source_state = {
+            "source": "awx",
+            "status": "answered_no_match",
+            "detail": "AWX returned no job evidence matching the AFK run.",
+        }
+    return AwxFetchResult(
+        source_state=source_state,
+        evidence=evidence,
+        execution_bindings=execution_bindings,
+        uncertainties=uncertainties,
+    )
+
+
+class AwxClient:
+    """HTTP client for one read-only AWX job lookup."""
+
+    def __init__(
+        self,
+        config: Optional[AwxConfig] = None,
+        *,
+        transport: Optional[httpx.BaseTransport] = None,
+        now: Optional[Callable[[], str]] = None,
+        timeout_seconds: Optional[float] = None,
+    ) -> None:
+        self.config = config if config is not None else AwxConfig.from_env()
+        self._transport = transport
+        self._now = now if now is not None else utc_now_iso
+        self._timeout_seconds = (
+            timeout_seconds
+            if timeout_seconds is not None
+            else self.config.timeout_seconds
+        )
+
+    def _map_response(
+        self, response: httpx.Response, base_url: str, afk_run_id: str
+    ) -> AwxFetchResult:
+        status_code = response.status_code
+        if status_code == 404:
+            return AwxFetchResult(
+                source_state={
+                    "source": "awx",
+                    "status": "answered_no_match",
+                    "detail": (
+                        "AWX reported that no job evidence matched the AFK run "
+                        "(HTTP 404)."
+                    ),
+                }
+            )
+        if status_code in (401, 403):
+            logger.warning(
+                "AWX rejected authentication or authorization (HTTP %s)",
+                status_code,
+            )
+            detail = (
+                "AWX rejected the configured credentials (HTTP 401)."
+                if status_code == 401
+                else "AWX refused the request (HTTP 403)."
+            )
+            return _failure("failed", detail)
+        if status_code != 200:
+            logger.warning("AWX returned non-success HTTP status %s", status_code)
+            return _failure("failed", "AWX returned HTTP {}.".format(status_code))
+        try:
+            payload = response.json()
+        except (ValueError, UnicodeDecodeError):
+            return _failure(
+                "failed", "AWX returned a response that was not valid JSON."
+            )
+        return _map_wire_payload(afk_run_id, base_url, payload, self._now)
+
+    def fetch_run(
+        self, afk_run_id: str, *, budget: Optional[RequestBudget] = None
+    ) -> AwxFetchResult:
+        base_url = normalize_base_url(self.config.base_url)
+        if base_url is None:
+            logger.warning("AWX request skipped: base URL is not configured or invalid")
+            return _failure("failed", "AWX base URL is not configured or invalid.")
+        if not _valid_token(self.config.token):
+            logger.warning("AWX request skipped: credentials are not configured")
+            return _failure("failed", "AWX credentials are not configured.")
+
+        timeout_seconds = resolve_timeout(self._timeout_seconds, budget)
+        if timeout_seconds is None:
+            logger.warning("AWX request skipped: request deadline exceeded")
+            return _failure("timed_out", "AWX request timed out.")
+
+        url = build_jobs_url(base_url, afk_run_id)
+        headers = {
+            "Authorization": "Bearer {}".format(self.config.token),
+            "Accept": "application/json",
+        }
+        try:
+            with httpx.Client(
+                transport=self._transport,
+                timeout=httpx.Timeout(float(timeout_seconds)),
+                follow_redirects=False,
+                trust_env=False,
+            ) as http_client:
+                response = http_client.get(url, headers=headers)
+        except httpx.TimeoutException:
+            logger.warning("AWX request timed out")
+            return _failure("timed_out", "AWX request timed out.")
+        except httpx.RequestError:
+            logger.warning("AWX request failed before a response was received")
+            return _failure("unavailable", "AWX could not be reached.")
+        except Exception:
+            logger.warning("AWX request failed unexpectedly")
+            return _failure("failed", "AWX request failed.")
+        return self._map_response(response, base_url, afk_run_id)
+
+    async def fetch_run_async(
+        self, afk_run_id: str, *, budget: Optional[RequestBudget] = None
+    ) -> AwxFetchResult:
+        base_url = normalize_base_url(self.config.base_url)
+        if base_url is None:
+            logger.warning("AWX request skipped: base URL is not configured or invalid")
+            return _failure("failed", "AWX base URL is not configured or invalid.")
+        if not _valid_token(self.config.token):
+            logger.warning("AWX request skipped: credentials are not configured")
+            return _failure("failed", "AWX credentials are not configured.")
+
+        timeout_seconds = resolve_timeout(self._timeout_seconds, budget)
+        if timeout_seconds is None:
+            logger.warning("AWX request skipped: request deadline exceeded")
+            return _failure("timed_out", "AWX request timed out.")
+
+        url = build_jobs_url(base_url, afk_run_id)
+        headers = {
+            "Authorization": "Bearer {}".format(self.config.token),
+            "Accept": "application/json",
+        }
+
+        async def _send() -> httpx.Response:
+            async with httpx.AsyncClient(
+                transport=self._transport,
+                timeout=httpx.Timeout(float(timeout_seconds)),
+                follow_redirects=False,
+                trust_env=False,
+            ) as http_client:
+                return await http_client.get(url, headers=headers)
+
+        try:
+            response = await asyncio.wait_for(_send(), timeout=timeout_seconds)
+        except asyncio.TimeoutError:
+            logger.warning("AWX request timed out")
+            return _failure("timed_out", "AWX request timed out.")
+        except httpx.TimeoutException:
+            logger.warning("AWX request timed out")
+            return _failure("timed_out", "AWX request timed out.")
+        except httpx.RequestError:
+            logger.warning("AWX request failed before a response was received")
+            return _failure("unavailable", "AWX could not be reached.")
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning("AWX request failed unexpectedly")
+            return _failure("failed", "AWX request failed.")
+        return self._map_response(response, base_url, afk_run_id)

@@ -1,0 +1,16 @@
+name: PR container build and smoke check
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  container-build-and-test:
+    name: Build and test PR container
+    uses: ./.github/workflows/container-build-test.yml
+    with:
+      ref: ${{ github.event.pull_request.head.sha }}
+      revision: ${{ github.event.pull_request.head.sha }}
+      publish: false

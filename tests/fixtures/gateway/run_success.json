@@ -1,0 +1,22 @@
+{
+  "run": {
+    "afk_run_id": "run-2026-001",
+    "status": "succeeded",
+    "observed_at": "2026-12-18T03:36:58Z"
+  },
+  "executions": [
+    {
+      "execution_id": "exec-1",
+      "status": "succeeded",
+      "observed_at": "2026-12-18T03:36:59Z"
+    }
+  ],
+  "execution_bindings": [
+    {
+      "binding_id": "binding-1",
+      "execution_id": "exec-1",
+      "job_id": "job-101",
+      "session_id": null
+    }
+  ]
+}

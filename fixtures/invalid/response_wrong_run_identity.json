@@ -1,0 +1,77 @@
+{
+  "schema_version": "1.0",
+  "afk_run_id": "run-2026-001",
+  "evidence": [
+    {
+      "evidence_id": "ev-gw-run",
+      "source": "gateway",
+      "source_link": "https://gateway.example.invalid/api/v1/afk-runs/run-2026-001",
+      "identity": {
+        "afk_run_id": "run-other",
+        "execution_id": null
+      },
+      "observed_at": "2026-12-18T03:37:00Z",
+      "fact_kind": "run_status",
+      "fact_state": "established",
+      "fact_value": "succeeded"
+    },
+    {
+      "evidence_id": "ev-awx-exec-1",
+      "source": "awx",
+      "source_link": "https://awx.example.invalid/api/v2/jobs/101/",
+      "identity": {
+        "afk_run_id": "run-2026-001",
+        "execution_id": "exec-1"
+      },
+      "observed_at": "2026-12-18T03:37:00Z",
+      "fact_kind": "execution_status",
+      "fact_state": "established",
+      "fact_value": "succeeded"
+    }
+  ],
+  "execution_bindings": [
+    {
+      "binding_id": "binding-1",
+      "afk_run_id": "run-2026-001",
+      "execution_id": "exec-1",
+      "job_id": "job-101",
+      "session_id": null,
+      "status": "established",
+      "source": "awx",
+      "source_link": "https://awx.example.invalid/api/v2/jobs/job-101/",
+      "evidence_ids": [
+        "ev-awx-exec-1"
+      ]
+    }
+  ],
+  "failure_stage": {
+    "status": "established",
+    "value": "none",
+    "evidence_ids": [
+      "ev-awx-exec-1",
+      "ev-gw-run"
+    ]
+  },
+  "decision": {
+    "category": "no_failure_detected",
+    "recommended_action": "no_action",
+    "advisory_only": true,
+    "authorizes_action": false,
+    "rule_id": "no_failure.clean",
+    "basis_evidence_ids": [
+      "ev-awx-exec-1",
+      "ev-gw-run"
+    ]
+  },
+  "source_states": [
+    {
+      "source": "gateway",
+      "status": "answered_with_match"
+    },
+    {
+      "source": "awx",
+      "status": "answered_with_match"
+    }
+  ],
+  "uncertainties": []
+}

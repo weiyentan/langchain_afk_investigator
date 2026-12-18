@@ -1,0 +1,14 @@
+{
+  "schema_version": "1.0",
+  "error": {
+    "code": "invalid_request",
+    "kind": "rejection",
+    "message": "Request must contain only a non-empty afk_run_id string.",
+    "details": [
+      {
+        "field": "afk_run_id",
+        "issue": "required"
+      }
+    ]
+  }
+}

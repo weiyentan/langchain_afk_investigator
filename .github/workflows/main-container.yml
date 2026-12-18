@@ -1,0 +1,24 @@
+name: Publish main commit container image
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: main-container-${{ github.repository }}-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  publish-main-container:
+    name: Build, test and publish main commit container
+    uses: ./.github/workflows/container-build-test.yml
+    with:
+      ref: ${{ github.sha }}
+      revision: ${{ github.sha }}
+      publish: true
+      tags: "ghcr.io/${{ github.repository }}:${{ github.sha }}"

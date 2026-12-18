@@ -1,0 +1,115 @@
+# Shared Deadline and Degraded-Source Responses
+
+Issue #4 makes a one-run investigation honest and bounded when a source is
+slow, broken or empty. The service creates **one** shared monotonic deadline
+when the request is accepted and uses it for the complete Gateway + AWX
+investigation. A source never receives a fresh deadline of its own.
+
+## Deadline configuration
+
+| Setting | Meaning |
+| --- | --- |
+| `AFK_INVESTIGATION_DEADLINE_SECONDS` | Positive finite whole-request budget in seconds. Defaults to `60`. Invalid, non-finite, zero or negative values fall back to the default. |
+
+`create_app(...)` accepts `deadline_seconds=`, `monotonic_clock=` and
+`budget_factory=` for deterministic tests. `GatewayConfig`/`AwxConfig` keep
+their per-source timeout settings; the effective request timeout is always
+`min(configured_source_timeout, remaining_shared_budget)`.
+
+## One budget from acceptance to response
+
+`afk_investigator.budget.RequestBudget` records the start time from an
+injectable monotonic clock and exposes:
+
+- `remaining_seconds()` — remaining time, clamped at `0.0`;
+- `expired()` — whether the deadline has passed;
+- `timeout_for(cap_seconds)` / `resolve_timeout(...)` — remaining budget
+  optionally capped by a per-source timeout;
+- `deadline_seconds`, `started_at`, `deadline`, `elapsed_seconds()`.
+
+`POST /v1/investigations` creates the budget at request entry. The same budget
+object is passed to the service, then to both clients. `InvestigationService`
+accepts an optional `budget=` in `investigate()`, `investigate_async()`,
+`investigate_with_context()`, `investigate_run()` and
+`investigate_run_async()`; when omitted it creates one with the configured
+deadline. Reusing or passing a budget never resets the deadline.
+
+## Concurrent sources, cancellation and timeout states
+
+Gateway and AWX run concurrently as `asyncio` tasks while the service waits
+with `asyncio.wait(..., timeout=budget.remaining_seconds())`. Each client
+derives its `httpx` timeout and `asyncio.wait_for` bound from the same
+remaining budget. When the shared deadline expires:
+
+- pending tasks are cancelled and awaited cleanly;
+- any source that did not finish becomes a structured `timed_out` source
+  state (`detail` is a fixed generic message, never exception text or a
+  secret);
+- the service still constructs, validates and returns a contract-1.0 response.
+
+Synchronous injected clients are run in daemon threads so a hanging test
+client can be abandoned at the deadline without blocking response delivery or
+process shutdown. No retries are issued, so retries cannot extend the budget.
+An already-expired budget skips new source requests and reports those sources
+as `timed_out`.
+
+## Degradation and absence states
+
+The contract keeps three distinct situations separate:
+
+1. **Source answered with no matching evidence** — `source_states[].status`
+   is `answered_no_match`.
+2. **Source unavailable, failed or timed out** — `source_states[].status` is
+   `unavailable`, `failed` or `timed_out`. Credential rejection, 5xx, transport
+   failure, malformed payloads and deadline timeouts all stay structured and
+   redacted.
+3. **Evidence exists but does not establish a fact/stage/category** — evidence
+   uses non-established `fact_state` values and/or `uncertainties[]` records
+   the topic (`evidence`, `failure_stage`, `decision_category`, ...) and state.
+
+Partial and broken-source responses retain usable evidence from any source
+that succeeded. For each failed/timed-out/unavailable source the service adds
+an `evidence` uncertainty with state `not_established`; when the deterministic
+result leaves `failure_stage` unestablished or the decision category at
+`unknown`/`insufficient_evidence`, it also records `failure_stage` and
+`decision_category` uncertainties with state `unknown`. Details are fixed
+strings and never include response bodies, exceptions, stack traces or
+credentials. Both sources failing yields a contract-valid response with both
+structured failures, empty/factual evidence only and the deterministic
+`insufficient_evidence` / `collect_missing_evidence` decision (never a
+fabricated failure category, and `authorizes_action` remains `false`).
+
+## Remaining budget contract for later optional steps
+
+Service callers that need to run a later optional step (for example the
+explanation slice) use `investigate_with_context()` /
+`investigate_run_with_context()`, which return an `InvestigationContext`:
+
+- `context.response` — the validated contract response dict;
+- `context.budget` — the same `RequestBudget` instance;
+- `context.remaining_seconds()` / `context.remaining_budget_seconds`.
+
+A later step must be bounded by `ctx.remaining_seconds()` (or
+`ctx.budget.timeout_for(...)`) and must not create a new budget or add its own
+timer past the original deadline. Deterministic evidence and decision fields
+are already complete before any optional step runs.
+
+Issue #5's LangChain explanation step uses this contract: it runs only after
+the deterministic response has been computed and validated, receives the same
+`RequestBudget` through `remaining_seconds()`, never retries and is cancelled
+at the shared deadline. When no provider/model configuration is supplied, no
+model call is made and the response carries a structured explanation state with
+status `unknown` and failure code `not_configured`. If no budget remains, the
+model is not called and the response carries a structured
+`unknown`/`deadline_exceeded` explanation state; slow Gateway/AWX plus a slow
+model cannot extend the total. See `docs/explanations.md`.
+
+## Tests
+
+`tests/test_deadline.py` uses local stub HTTP servers and fixtures only (no
+live credentials) to cover: budget defaults/env parsing, injected monotonic
+clock, Gateway failure with AWX success, AWX failure with Gateway success,
+Gateway/AWX delay past the deadline, both sources slow sharing one deadline,
+both failing, credential rejection and empty responses, contract validation,
+uncertainty states, secret/stack-trace redaction and remaining-budget exposure.
+Existing issue #1-#3 tests remain green.

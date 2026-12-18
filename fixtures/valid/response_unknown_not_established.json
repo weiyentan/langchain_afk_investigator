@@ -1,0 +1,69 @@
+{
+  "schema_version": "1.0",
+  "afk_run_id": "run-2026-001",
+  "evidence": [
+    {
+      "evidence_id": "ev-awx-exec-1",
+      "source": "awx",
+      "source_link": "https://awx.example.invalid/api/v2/jobs/501/",
+      "identity": {
+        "afk_run_id": "run-2026-001",
+        "execution_id": "exec-1"
+      },
+      "observed_at": "2026-12-18T03:37:00Z",
+      "fact_kind": "execution_status",
+      "fact_state": "not_established",
+      "fact_value": null
+    }
+  ],
+  "execution_bindings": [
+    {
+      "binding_id": "binding-1",
+      "afk_run_id": "run-2026-001",
+      "execution_id": "exec-1",
+      "job_id": "job-501",
+      "session_id": null,
+      "status": "established",
+      "source": "awx",
+      "source_link": "https://awx.example.invalid/api/v2/jobs/job-501/",
+      "evidence_ids": [
+        "ev-awx-exec-1"
+      ]
+    }
+  ],
+  "failure_stage": {
+    "status": "unknown",
+    "value": null,
+    "evidence_ids": []
+  },
+  "decision": {
+    "category": "unknown",
+    "recommended_action": "manual_review",
+    "advisory_only": true,
+    "authorizes_action": false,
+    "rule_id": "evidence.unresolved",
+    "basis_evidence_ids": [
+      "ev-awx-exec-1"
+    ]
+  },
+  "source_states": [
+    {
+      "source": "gateway",
+      "status": "answered_with_match"
+    },
+    {
+      "source": "awx",
+      "status": "answered_with_match"
+    }
+  ],
+  "uncertainties": [
+    {
+      "topic": "execution_outcome",
+      "state": "not_established",
+      "evidence_ids": [
+        "ev-awx-exec-1"
+      ],
+      "detail": "AWX job exists but its outcome is not established."
+    }
+  ]
+}
