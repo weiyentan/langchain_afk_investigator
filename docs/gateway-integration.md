@@ -78,8 +78,11 @@ Returns HTTP 200 `{"status": "ok"}` without contacting the Gateway.
 
 ## Read-only Gateway request
 
-Location and credentials come only from runtime configuration. The client
-issues exactly one request for a run:
+Location and credentials come only from runtime configuration. The bounded
+LangGraph loop, when an investigation model is configured, gathers Gateway
+once and exposes no Gateway tool, so exactly one Gateway request is issued per
+run lookup even with the investigation model configured. The client issues
+exactly one request for a run:
 
 ```http
 GET <normalized AFK_GATEWAY_BASE_URL>/api/v1/afk-runs/<encoded afk_run_id>

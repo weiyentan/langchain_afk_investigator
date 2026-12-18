@@ -33,7 +33,7 @@ structured `not_configured` unavailable summary.
 | Limit | Value |
 | --- | --- |
 | Model tool calls | At most 3 per investigation (`MAX_TOOL_CALLS`). Further tool calls are rejected and produce an unavailable summary (`tool_call_rejected`). |
-| Response evidence list | At most 50 items (`MAX_EVIDENCE_ITEMS`); bindings/uncertainties referencing dropped IDs are filtered. |
+| Response evidence list | At most 50 items (`MAX_EVIDENCE_ITEMS`); when over the cap, unique items keep round-robin slots across sources (so AWX evidence is not dropped merely because Gateway was gathered first) and are emitted in original order; bindings/uncertainties referencing dropped IDs are filtered. |
 | Structured summary | At most 20 findings, 20 hypotheses and 20 next checks; each `text` is non-empty and at most 2000 characters. |
 | Hard deadline | Configurable graph cap, default 180 seconds (`AFK_GRAPH_DEADLINE_SECONDS`, `graph_deadline_seconds=`); the effective deadline is the smaller of the remaining shared request budget and the graph cap, and the loop can finish earlier. |
 
@@ -51,9 +51,10 @@ states, uncertainties, tool usage and available tool metadata. It never
 receives credentials, bearer headers, raw upstream bodies or exception text.
 Source-state details are the existing fixed sanitized strings. Logs contain
 only fixed failure codes/messages; provider transport logs are suppressed.
-Summary output containing configured Gateway/AWX tokens, `Traceback`/
-`Authorization: Bearer`, action claims, malformed structures or citations to
-unknown evidence IDs is rejected and the summary is marked unavailable.
+Summary output containing configured Gateway/AWX tokens, the investigation-model
+provider API key, `Traceback`/`Authorization: Bearer`, action claims, malformed
+structures or citations to unknown evidence IDs is rejected and the summary is
+marked unavailable.
 
 ## Versioned structured summary
 

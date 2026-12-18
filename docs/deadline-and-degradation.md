@@ -129,8 +129,11 @@ configurable 180-second default graph hard cap:
   scoped read-only AWX jobs tool.
 - At most 3 model tool calls are executed; requests beyond the limit are
   rejected and the summary is marked unavailable (`tool_call_rejected`).
-- The response `evidence` list is capped at 50 items; bindings and uncertainty
-  references to dropped evidence IDs are filtered so validation stays honest.
+- The response `evidence` list is capped at 50 items; when over the cap, unique
+  items are selected round-robin across sources (then emitted in original
+  order) so AWX evidence is not dropped merely because Gateway was gathered
+  first. Bindings and uncertainty references to dropped evidence IDs are
+  filtered so validation stays honest.
 - Model and tool calls are bounded by the smaller of the remaining shared
   budget and the graph hard cap; slow sync calls run in daemon threads and are
   abandoned at the deadline. The graph can finish earlier whenever the model

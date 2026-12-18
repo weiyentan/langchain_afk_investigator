@@ -6,6 +6,7 @@ import json
 import logging
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
 
 import pytest
@@ -14,7 +15,9 @@ from langchain_core.messages import AIMessage
 
 from afk_investigator.api import create_app
 from afk_investigator.awx import AwxConfig, AwxFetchResult
+from afk_investigator.budget import RequestBudget
 from afk_investigator.gateway import GatewayConfig, GatewayFetchResult
+from afk_investigator.graph import GraphInvestigator, ok_summary
 from afk_investigator.validate import validate_document, validation_errors
 
 RUN_ID = "run-2026-001"
@@ -588,3 +591,220 @@ def test_graph_summary_schema_rejects_confirmed_hypothesis_and_unknown_citation(
         "failure": {"code": "timed_out", "detail": "Timed out."},
     }
     assert validation_errors(unavailable_with_findings)
+
+
+MODEL_API_KEY = "test-investigation-model-api-key-not-live-credential"
+
+
+@pytest.mark.parametrize("storage", ["config", "_resolved"])
+def test_graph_summary_policy_rejects_investigation_model_api_key_echo(storage, caplog):
+    gateway = FakeGateway()
+    awx = FakeAwx()
+    model = ScriptedModel(
+        [
+            summary_message(
+                findings=[
+                    {
+                        "text": "The model credential {} was echoed in summary text.".format(
+                            MODEL_API_KEY
+                        ),
+                        "evidence_ids": ["ev-gw-run"],
+                    }
+                ]
+            )
+        ]
+    )
+    if storage == "config":
+        model.config = SimpleNamespace(api_key=MODEL_API_KEY)
+    else:
+        model._resolved = SimpleNamespace(api_key=MODEL_API_KEY)
+
+    with caplog.at_level(logging.DEBUG):
+        response = post_investigation(make_app(gateway, awx, model))
+
+    assert response.status_code == 200
+    body = response.json()
+    assert validate_document(body) == "response"
+    assert body["summary"]["status"] == "unavailable"
+    assert body["summary"]["failure"]["code"] == "policy_violation"
+    assert body["summary"]["findings"] == []
+    assert MODEL_API_KEY not in response.text
+    assert MODEL_API_KEY not in caplog.text
+
+
+def test_graph_configured_secrets_tolerates_missing_model_and_configless_clients():
+    class ConfiglessGateway:
+        pass
+
+    investigator = GraphInvestigator(ConfiglessGateway(), None, None)
+    assert investigator._secrets == []
+
+    class EmptyConfigModel:
+        config = SimpleNamespace()
+        _resolved = None
+
+    investigator_with_model = GraphInvestigator(
+        ConfiglessGateway(), ConfiglessGateway(), EmptyConfigModel()
+    )
+    assert investigator_with_model._secrets == []
+
+
+def test_graph_ungrounded_citation_sets_result_failure_code():
+    gateway = FakeGateway()
+    awx = FakeAwx()
+    model = ScriptedModel(
+        [
+            summary_message(
+                findings=[
+                    {"text": "Cites missing evidence.", "evidence_ids": ["ev-ghost"]}
+                ]
+            )
+        ]
+    )
+    investigator = GraphInvestigator(gateway, awx, model)
+    result = asyncio.run(
+        investigator.investigate(RUN_ID, RequestBudget(deadline_seconds=30.0))
+    )
+
+    assert result.summary["status"] == "unavailable"
+    assert result.summary["failure"]["code"] == "ungrounded_output"
+    assert result.model_failed is True
+    assert result.failure_code == "ungrounded_output"
+
+
+def test_node_finalize_post_cap_downgrade_updates_failure_code():
+    investigator = GraphInvestigator(FakeGateway(), None, ScriptedModel([]))
+    evidence = [
+        make_evidence(
+            "ev-gw-execution-exec-{}".format(index),
+            "gateway",
+            "execution_status",
+            "succeeded",
+            execution_id="exec-{}".format(index),
+        )
+        for index in range(60)
+    ]
+    state = {
+        "afk_run_id": RUN_ID,
+        "budget": RequestBudget(deadline_seconds=30.0),
+        "graph_deadline_at": time.monotonic() + 30.0,
+        "evidence": evidence,
+        "execution_bindings": [],
+        "source_states": [{"source": "gateway", "status": "answered_with_match"}],
+        "uncertainties": [],
+        "tool_calls": 0,
+        "model_calls": 1,
+        "awx_fetched": False,
+        "pending_tool_calls": [],
+        "model_failed": False,
+        "failure_code": None,
+        "summary": ok_summary(
+            [
+                {
+                    "text": "Cites an evidence item dropped by the cap.",
+                    "evidence_ids": ["ev-gw-execution-exec-59"],
+                }
+            ],
+            [],
+            [],
+        ),
+    }
+    updates = asyncio.run(investigator._node_finalize(state))
+
+    assert updates["summary"]["status"] == "unavailable"
+    assert updates["summary"]["failure"]["code"] == "ungrounded_output"
+    assert updates["model_failed"] is True
+    assert updates["failure_code"] == "ungrounded_output"
+
+
+def test_node_finalize_missing_summary_sets_matching_failure_code():
+    investigator = GraphInvestigator(FakeGateway(), None, ScriptedModel([]))
+    state = {
+        "afk_run_id": RUN_ID,
+        "budget": RequestBudget(deadline_seconds=30.0),
+        "graph_deadline_at": time.monotonic() + 30.0,
+        "evidence": [],
+        "execution_bindings": [],
+        "source_states": [],
+        "uncertainties": [],
+        "tool_calls": 0,
+        "model_calls": 0,
+        "awx_fetched": False,
+        "pending_tool_calls": [],
+        "model_failed": False,
+        "failure_code": None,
+        "summary": None,
+    }
+    updates = asyncio.run(investigator._node_finalize(state))
+
+    assert updates["summary"]["status"] == "unavailable"
+    assert updates["summary"]["failure"]["code"] == "unexpected_error"
+    assert updates["failure_code"] == updates["summary"]["failure"]["code"]
+
+
+def test_graph_caps_evidence_fairly_and_retains_awx_when_gateway_exceeds_cap():
+    gateway_evidence = [
+        make_evidence(
+            "ev-gw-execution-exec-{}".format(index),
+            "gateway",
+            "execution_status",
+            "succeeded",
+            execution_id="exec-{}".format(index),
+        )
+        for index in range(60)
+    ]
+    gateway = FakeGateway(
+        GatewayFetchResult(
+            source_state={"source": "gateway", "status": "answered_with_match"},
+            evidence=gateway_evidence,
+        )
+    )
+    awx = FakeAwx()
+    model = ScriptedModel(
+        [
+            tool_call_message(),
+            summary_message(
+                findings=[
+                    {
+                        "text": "The AWX job for execution exec-1 failed.",
+                        "evidence_ids": ["ev-awx-job-101", "ev-gw-execution-exec-0"],
+                    }
+                ],
+                hypotheses=[
+                    {"text": "The failure may have an upstream cause.", "confirmed": False}
+                ],
+                next_checks=[
+                    {"text": "Inspect the linked AWX job and Gateway evidence."}
+                ],
+            )
+        ]
+    )
+    response = post_investigation(make_app(gateway, awx, model))
+
+    assert response.status_code == 200
+    body = response.json()
+    assert validate_document(body) == "response"
+    assert validation_errors(body) == []
+    assert len(body["evidence"]) <= 50
+    evidence_ids = {item["evidence_id"] for item in body["evidence"]}
+    assert "ev-awx-job-101" in evidence_ids
+    assert any(item["source"] == "awx" for item in body["evidence"])
+    assert len(model.inputs) == 2
+    assert len(model.inputs[0]["evidence"]) <= 50
+    assert len(model.inputs[1]["evidence"]) <= 50
+    assert "ev-awx-job-101" in {
+        item["evidence_id"] for item in model.inputs[1]["evidence"]
+    }
+    for binding in body["execution_bindings"]:
+        assert set(binding["evidence_ids"]).issubset(evidence_ids)
+    assert any(
+        binding["binding_id"] == "awx-binding-101"
+        for binding in body["execution_bindings"]
+    )
+    for uncertainty in body["uncertainties"]:
+        assert set(uncertainty["evidence_ids"]).issubset(evidence_ids)
+    assert body["summary"]["status"] == "ok"
+    assert body["summary"]["findings"][0]["evidence_ids"] == [
+        "ev-awx-job-101",
+        "ev-gw-execution-exec-0",
+    ]

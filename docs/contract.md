@@ -46,7 +46,7 @@ Required top-level fields:
 | --- | --- |
 | `schema_version` | Constant `"1.1"` for API responses (contract-1.0 responses remain valid). |
 | `afk_run_id` | The investigated AFK run; must match every evidence identity and execution binding. |
-| `evidence` | Source-linked facts about the run or an execution (the service caps the response list at 50 items and filters bindings/uncertainties that reference dropped IDs). |
+| `evidence` | Source-linked facts about the run or an execution (the service caps the response list at 50 items, distributing slots across evidence sources when truncating, and filters bindings/uncertainties that reference dropped IDs). |
 | `execution_bindings` | Recorded association between the run, an execution, and a job or session. |
 | `failure_stage` | `{"status": "established"|"unknown", "value": "gateway"|"awx"|"afk_run"|"execution"|"none"|null, "evidence_ids": [...]}`. Unknown has `value: null`. |
 | `decision` | Deterministic advisory classification: `category`, `recommended_action`, `advisory_only: true`, `authorizes_action: false`, `rule_id`, sorted `basis_evidence_ids`. |

@@ -224,8 +224,14 @@ def bound_evidence(
     execution_bindings: List[Dict[str, Any]],
     uncertainties: List[Dict[str, Any]],
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Dedupe/cap evidence to 50 items and drop references to dropped IDs."""
-    kept: List[Dict[str, Any]] = []
+    """Dedupe/cap evidence to 50 items and drop references to dropped IDs.
+
+    When over the cap, slots are distributed round-robin across evidence sources
+    (in first-appearance order) so no present source is dropped solely because
+    another source was gathered first.  Selected items are emitted in their
+    original order; a single source keeps the first ``MAX_EVIDENCE_ITEMS``.
+    """
+    unique: List[Dict[str, Any]] = []
     seen_evidence: Set[Any] = set()
     for item in evidence:
         if not isinstance(item, dict):
@@ -234,9 +240,33 @@ def bound_evidence(
         if evidence_id in seen_evidence:
             continue
         seen_evidence.add(evidence_id)
-        kept.append(copy.deepcopy(item))
-        if len(kept) >= MAX_EVIDENCE_ITEMS:
-            break
+        unique.append(copy.deepcopy(item))
+    if len(unique) <= MAX_EVIDENCE_ITEMS:
+        kept = unique
+    else:
+        groups: Dict[str, List[int]] = {}
+        for index, item in enumerate(unique):
+            source = item.get("source")
+            key = source if isinstance(source, str) and source else "__unknown__"
+            groups.setdefault(key, []).append(index)
+        selected: List[int] = []
+        cursors = {key: 0 for key in groups}
+        keys = list(groups)
+        while len(selected) < MAX_EVIDENCE_ITEMS:
+            progressed = False
+            for key in keys:
+                position = cursors[key]
+                bucket = groups[key]
+                if position >= len(bucket):
+                    continue
+                selected.append(bucket[position])
+                cursors[key] = position + 1
+                progressed = True
+                if len(selected) >= MAX_EVIDENCE_ITEMS:
+                    break
+            if not progressed:
+                break
+        kept = [unique[index] for index in sorted(selected)]
     kept_ids = {item.get("evidence_id") for item in kept}
 
     filtered_bindings: List[Dict[str, Any]] = []
@@ -595,8 +625,21 @@ class GraphInvestigator:
             if config is None:
                 continue
             token = getattr(config, "token", None)
-            if isinstance(token, str) and token:
+            if isinstance(token, str) and token and token not in secrets:
                 secrets.append(token)
+        model = self._model
+        if model is not None:
+            for attribute in ("config", "_resolved"):
+                config = getattr(model, attribute, None)
+                if config is None:
+                    continue
+                api_key = getattr(config, "api_key", None)
+                if (
+                    isinstance(api_key, str)
+                    and api_key
+                    and api_key not in secrets
+                ):
+                    secrets.append(api_key)
         return secrets
 
     def _remaining(self, state: Mapping[str, Any]) -> float:
@@ -906,10 +949,11 @@ class GraphInvestigator:
         updates = dict(state)
         model_failed = bool(state.get("model_failed", False))
         summary = state.get("summary")
-        if summary is None:
-            summary = unavailable_summary(
-                state.get("failure_code") or "unexpected_error"
-            )
+        failure_code = state.get("failure_code")
+        if not isinstance(summary, dict):
+            selected = failure_code or "unexpected_error"
+            failure_code = selected
+            summary = unavailable_summary(selected)
         if model_failed and self._awx_client is not None and not state.get(
             "awx_fetched", False
         ):
@@ -926,20 +970,35 @@ class GraphInvestigator:
             list(updates.get("execution_bindings", [])),
             list(updates.get("uncertainties", [])),
         )
-        if isinstance(summary, dict) and summary.get("status") == "ok":
+        if summary.get("status") == "ok":
             known_ids = {
                 item.get("evidence_id")
                 for item in evidence
                 if isinstance(item, dict)
             }
+            ungrounded = False
             for finding in summary.get("findings", []):
                 if any(
                     ref not in known_ids
                     for ref in finding.get("evidence_ids", [])
                 ):
-                    summary = unavailable_summary("ungrounded_output")
-                    model_failed = True
+                    ungrounded = True
                     break
+            if ungrounded:
+                summary = unavailable_summary("ungrounded_output")
+                model_failed = True
+                failure_code = "ungrounded_output"
+            else:
+                failure_code = None
+        else:
+            failure = summary.get("failure")
+            code = failure.get("code") if isinstance(failure, dict) else None
+            if isinstance(code, str) and code:
+                failure_code = code
+            else:
+                selected = failure_code or "unexpected_error"
+                failure_code = selected
+                summary = unavailable_summary(selected)
         return {
             "evidence": evidence,
             "execution_bindings": bindings,
@@ -947,6 +1006,7 @@ class GraphInvestigator:
             "uncertainties": uncertainties,
             "summary": summary,
             "model_failed": model_failed,
+            "failure_code": failure_code,
             "tool_calls": int(updates.get("tool_calls", 0)),
             "awx_fetched": bool(updates.get("awx_fetched", False)),
         }
