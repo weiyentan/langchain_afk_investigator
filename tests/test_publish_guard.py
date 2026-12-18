@@ -58,6 +58,16 @@ def _install_fake_docker(
     script = (
         "#!/usr/bin/env bash\n"
         "printf '%s\\n' \"$*\" >> \"$DOCKER_LOG\"\n"
+        "if [[ \"$*\" == *\"imagetools inspect\"* ]]; then\n"
+        "  for arg in \"$@\"; do\n"
+        "    case \"$arg\" in\n"
+        "      --platform|--platform=*)\n"
+        "        printf 'unknown flag: --platform\\n' >&2\n"
+        "        exit 125\n"
+        "        ;;\n"
+        "    esac\n"
+        "  done\n"
+        "fi\n"
         'ref="${@: -1}"\n'
         'case "$ref" in\n'
         + "\n".join(cases)
@@ -140,6 +150,47 @@ def test_publish_guard_skips_tag_already_at_same_revision(tmp_path):
     assert outputs["push_tags"] == ""
     assert outputs["skip_tags"] == tag
     assert "skipping" in result.stdout.lower()
+
+
+def test_publish_guard_inspects_absent_tag_with_installed_buildx(tmp_path):
+    tag = f"ghcr.io/example/app:{REVISION}"
+    result, docker_log, output_file = _run_guard(
+        tmp_path, [tag], {tag: _absent(tag)}
+    )
+
+    assert result.returncode == 0, result.stderr
+    outputs = _parse_outputs(output_file)
+    assert outputs["should_publish"] == "true"
+    assert outputs["push_tags"] == tag
+    assert outputs["skip_tags"] == ""
+    calls = docker_log.read_text(encoding="utf-8")
+    assert "imagetools inspect" in calls
+    assert "--platform" not in calls
+
+
+def test_publish_guard_skips_same_revision_tag_with_installed_buildx(tmp_path):
+    tag = f"ghcr.io/example/app:{REVISION}"
+    result, docker_log, output_file = _run_guard(
+        tmp_path, [tag], {tag: _existing(REVISION)}
+    )
+
+    assert result.returncode == 0, result.stderr
+    outputs = _parse_outputs(output_file)
+    assert outputs["should_publish"] == "false"
+    assert outputs["push_tags"] == ""
+    assert outputs["skip_tags"] == tag
+    assert "--platform" not in docker_log.read_text(encoding="utf-8")
+
+
+def test_publish_guard_inspect_invocation_omits_unsupported_platform_flag(tmp_path):
+    tag = f"ghcr.io/example/app:{REVISION}"
+    result, docker_log, _ = _run_guard(tmp_path, [tag], {tag: _absent(tag)})
+
+    assert result.returncode == 0, result.stderr
+    calls = docker_log.read_text(encoding="utf-8")
+    assert "buildx imagetools inspect" in calls
+    assert "--format {{json .Image}}" in calls
+    assert "--platform" not in calls
 
 
 def test_publish_guard_refuses_tag_from_different_revision(tmp_path):

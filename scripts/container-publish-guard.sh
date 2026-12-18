@@ -182,7 +182,6 @@ for tag in "${REQUESTED_TAGS[@]}"; do
   : > "$inspect_error_file"
   if inspect_output="$(
     docker buildx imagetools inspect \
-      --platform "${GUARD_INSPECT_PLATFORM:-linux/amd64}" \
       --format '{{json .Image}}' \
       "$tag" 2>"$inspect_error_file"
   )"; then
