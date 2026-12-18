@@ -4,18 +4,19 @@ This slice exposes the investigator as a running HTTP service for one AFK run.
 It authenticates a read-only Gateway lookup with runtime configuration, maps
 the Gateway response into source-linked evidence, applies the deterministic
 rules from the versioned contract, and returns a contract-valid investigation
-result. Issue #3 additionally gathers optional read-only AWX job/execution
-evidence and proven execution bindings (`docs/awx-integration.md`) before the
-same rules produce the combined decision; when an investigation model is
-configured, issue #13 instead exposes AWX only as the model-selected read-only
-`fetch_awx_jobs` tool inside the bounded LangGraph loop
-(`docs/graph-investigation.md`). Issue #5 attaches a LangChain explanation
-after the deterministic response is validated (`docs/explanations.md`); when
-no explanation runtime configuration is supplied, the response includes a
-structured `unknown`/`not_configured` explanation state. Contract-1.1
-responses include the required advisory `summary`. PR container builds and
-smoke checks are documented in `docs/container-builds.md`; image publishing
-remains out of scope.
+result. Issue #3 adds read-only AWX job/execution evidence and proven execution
+bindings (`docs/awx-integration.md`) before the same rules produce the combined
+decision. Required baseline Gateway and configured AWX evidence is collected
+deterministically before any model-directed work, including when an
+investigation model is configured. The approved issue #17 bounded LangGraph
+loop may then request only allowlisted read-only supplemental AWX inspections
+within fixed limits (`docs/graph-investigation.md`). Issue #5 attaches a
+LangChain explanation after the deterministic response is validated
+(`docs/explanations.md`); when no explanation runtime configuration is
+supplied, the response includes a structured `unknown`/`not_configured`
+explanation state. Contract-1.1 responses include the required advisory
+`summary`. PR container builds and smoke checks are documented in
+`docs/container-builds.md`; image publishing remains out of scope.
 
 ## Running the service
 
@@ -173,13 +174,13 @@ Mapped evidence and bindings:
 
 When AWX runtime configuration is absent (for example gateway-only tests),
 only the `gateway` source is queried, so `source_states` contains one Gateway
-state and evidence/bindings never claim AWX data. When AWX is configured and
-no investigation model is configured, the service also queries AWX eagerly
-and merges its source state, evidence, bindings and uncertainties before
-applying the deterministic rules. When an investigation model is configured,
-the bounded LangGraph loop gathers Gateway first and exposes AWX only as the
-read-only `fetch_awx_jobs` tool (with deterministic AWX fallback on model
-failure); see `docs/awx-integration.md` and `docs/graph-investigation.md`.
+state and evidence/bindings never claim AWX data. When AWX is configured, the
+service gathers required baseline AWX job evidence alongside Gateway evidence
+before applying the deterministic rules, regardless of whether an
+investigation model is configured; model choice, failure or unavailability
+cannot skip that baseline. The approved bounded LangGraph loop may request
+only allowlisted read-only supplemental AWX inspections afterwards; see
+`docs/awx-integration.md` and `docs/graph-investigation.md`.
 
 ### HTTP and source-state handling
 

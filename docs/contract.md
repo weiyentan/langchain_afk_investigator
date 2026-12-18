@@ -10,8 +10,11 @@ explanations with structured fallback states (`docs/explanations.md`);
 issue #6 adds PR-only container builds and smoke checks
 (`docs/container-builds.md`). Issue #13 adds the bounded LangGraph
 investigation loop and the versioned structured summary response contract
-(`docs/graph-investigation.md`). Image publishing and state-changing actions
-remain out of scope.
+(`docs/graph-investigation.md`); issue #17 records the approved
+documentation-first architecture for deterministic required baseline evidence
+and allowlisted supplemental read-only AWX inspections, keeping the existing
+request entry point unchanged. Image publishing, remediation and state-changing
+actions remain out of scope.
 
 The request and error documents stay on `"schema_version": "1.0"`. Responses
 use `"schema_version": "1.1"` and carry the required versioned `summary`
@@ -204,19 +207,26 @@ always yields the same decision and failure stage.
 ## ADR 0001 / 0002 boundary
 
 Per `docs/adr/0001-deterministic-investigation-decisions.md` and
-`docs/adr/0002-bounded-read-only-langgraph-evidence.md`, deterministic rules —
-not LangChain, LangGraph or any other model output — select
-`decision.category`, `decision.recommended_action` and `failure_stage`. The
-bounded graph may only select the read-only `fetch_awx_jobs` tool and draft
-the advisory `summary`; the `explanation` slot is optional in the schema (may
-be absent, null, or a success/failure/unknown explanation object; service
-responses always include a structured state). Neither `summary` nor
-`explanation` is an input to rule evaluation or semantic decision validation.
-Model output can neither change deterministic fields nor authorize an
-AFK/AWX/Kubernetes state change; the schema pins `advisory_only: true` and
-`authorizes_action: false`, and validation recomputes the deterministic fields
-from evidence regardless of any supplied summary or explanation. Structured
-summary/explanation failures (`status` `failed`/`unknown` or unavailable with
+`docs/adr/0002-bounded-read-only-langgraph-evidence.md`, deterministic rules,
+not LangChain, LangGraph or any other model output, select
+`decision.category`, `decision.recommended_action` and `failure_stage`.
+Required baseline Gateway and configured AWX evidence is collected
+deterministically before model-directed work, so model availability, failure,
+timeout or tool choice cannot change those fields. The bounded graph may only
+request allowlisted, narrowly scoped, read-only supplemental AWX job templates
+within three calls, a 180-second hard deadline and 50 evidence records, and
+draft the advisory `summary`; AWX job-event JSON is normalized into existing
+evidence contracts, and failures are informational or partial. The `explanation`
+slot is optional in the schema (may be absent, null, or a
+success/failure/unknown explanation object; service responses always include a
+structured state). Neither `summary` nor `explanation` is an input to rule
+evaluation or semantic decision validation. Model output can neither change
+deterministic fields nor authorize an AFK/AWX/Kubernetes mutation, remediation
+or recovery; the schema pins `advisory_only: true` and `authorizes_action: false`,
+and validation recomputes the deterministic fields from evidence regardless of
+any supplied summary or explanation. The existing `POST /v1/investigations`
+entry point and request remain unchanged. Structured summary/explanation
+failures (`status` `failed`/`unknown` or unavailable with
 `failure.code`/`failure.detail`, no raw secrets or upstream bodies) are
 validated by the schema; `docs/graph-investigation.md` and
 `docs/explanations.md` document the component-specific configuration and
@@ -267,8 +277,10 @@ and every hypothesis is unconfirmed. Responses are dispatched to the 1.0 or
   distinctions, failure-stage derivation, order-independent repeatability,
   explanation isolation, invalid fixture rejection and CLI exit behavior.
 - `tests/test_graph.py` — offline API-level LangGraph tests with a scripted
-  model and fake Gateway/AWX tools covering routing, tool-call/time/evidence
-  limits, citations, redaction and model failure.
+  model and fake Gateway/AWX tools. The issue #17 implementation updates them
+  to cover deterministic required baseline evidence, verdict invariance,
+  allowlisted supplemental AWX normalization, 3-call/180-second/50-record
+  limits, citations, partial/error statuses, redaction and model failure.
 
 Run tests from the repository worktree root:
 
