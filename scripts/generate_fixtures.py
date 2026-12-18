@@ -308,6 +308,41 @@ def build_documents():
         },
     }
 
+    summary_ok_response = copy.deepcopy(healthy)
+    summary_ok_response["schema_version"] = "1.1"
+    summary_ok_response["summary"] = {
+        "version": "1",
+        "status": "ok",
+        "findings": [
+            {
+                "text": "Gateway and AWX report a successful execution.",
+                "evidence_ids": ["ev-gw-run", "ev-awx-exec-1"],
+            }
+        ],
+        "hypotheses": [
+            {
+                "text": "No additional failure hypothesis is indicated by the evidence.",
+                "confirmed": False,
+            }
+        ],
+        "next_checks": [
+            {"text": "Review the linked Gateway run and AWX job source links."}
+        ],
+    }
+    summary_unavailable_response = copy.deepcopy(failure)
+    summary_unavailable_response["schema_version"] = "1.1"
+    summary_unavailable_response["summary"] = {
+        "version": "1",
+        "status": "unavailable",
+        "findings": [],
+        "hypotheses": [],
+        "next_checks": [],
+        "failure": {
+            "code": "not_configured",
+            "detail": "The investigation model is not configured.",
+        },
+    }
+
     request_minimal = {"afk_run_id": RUN_ID}
     error_invalid_request = {
         "schema_version": "1.0",
@@ -332,6 +367,8 @@ def build_documents():
         "response_unknown_empty.json": empty_unknown,
         "response_with_explanation.json": with_explanation,
         "response_with_explanation_failure.json": with_explanation_failure,
+        "response_summary_1_1.json": summary_ok_response,
+        "response_summary_unavailable_1_1.json": summary_unavailable_response,
         "error_invalid_request.json": error_invalid_request,
     }
 
@@ -369,6 +406,14 @@ def build_documents():
         "error": {"kind": "rejection", "message": "Missing code."},
     }
 
+    invalid_summary_unknown_citation = copy.deepcopy(summary_ok_response)
+    invalid_summary_unknown_citation["summary"]["findings"][0]["evidence_ids"] = [
+        "ev-ghost"
+    ]
+
+    invalid_summary_confirmed_hypothesis = copy.deepcopy(summary_ok_response)
+    invalid_summary_confirmed_hypothesis["summary"]["hypotheses"][0]["confirmed"] = True
+
     invalid_documents = {
         "request_extra_property.json": invalid_extra_request,
         "response_extra_property.json": invalid_extra_response,
@@ -376,6 +421,8 @@ def build_documents():
         "response_unknown_source_state.json": invalid_source_state,
         "response_conflicting_as_healthy.json": invalid_conflicting_as_healthy,
         "response_wrong_run_identity.json": invalid_wrong_run_identity,
+        "response_summary_unknown_citation.json": invalid_summary_unknown_citation,
+        "response_summary_confirmed_hypothesis.json": invalid_summary_confirmed_hypothesis,
         "error_missing_code.json": invalid_error_missing_code,
     }
     return valid_documents, invalid_documents

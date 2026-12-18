@@ -9,10 +9,20 @@ supplied, responses include a structured `unknown`/`not_configured` explanation
 state (`docs/explanations.md`); an explanation can never change AWX-facing
 decisions or authorize AWX action.
 
-The AWX lookup is strictly read-only: it issues one HTTP `GET` to a job-list
-endpoint, never follows redirects, ignores environment proxies, and has no code
-path to launch, retry, cancel, edit, create or delete an AWX job, workflow,
-template or any other AWX resource.
+On the deterministic path (no investigation model configured), optional AWX
+evidence is gathered eagerly alongside Gateway evidence. When an investigation
+model is configured, issue #13 exposes this same AWX lookup only as the
+model-selected read-only `fetch_awx_jobs` tool inside the bounded LangGraph
+loop; the model may skip AWX entirely, tool calls are capped at 3 and bounded
+by the shared deadline and graph hard cap, and on model failure AWX is fetched
+deterministically if it was not already fetched so deterministic fields match
+the baseline (`docs/graph-investigation.md`). The response `summary` is
+advisory and never changes deterministic fields.
+
+The AWX lookup is strictly read-only: each lookup issues one HTTP `GET` to a
+job-list endpoint, never follows redirects, ignores environment proxies, and
+has no code path to launch, retry, cancel, edit, create or delete an AWX job,
+workflow, template or any other AWX resource.
 
 ## Runtime configuration
 
@@ -46,8 +56,8 @@ explicit source failure rather than silently omitted.
 
 ## Read-only AWX request and assumed wire shape
 
-Location and credentials come only from runtime configuration. The client
-issues exactly one request per investigation for the requested AFK run:
+Location and credentials come only from runtime configuration. Each lookup
+issues exactly one HTTP `GET` for the requested AFK run:
 
 ```http
 GET <normalized AFK_AWX_BASE_URL>/api/v2/jobs/?afk_run_id=<percent-encoded afk_run_id>
@@ -59,6 +69,11 @@ Accept: application/json
   path, header, credential or write verb.
 - Redirect responses are not followed and environment proxies are ignored, so
   the bearer token cannot be forwarded to another location.
+- Without an investigation model the deterministic service performs one AWX
+  lookup per configured investigation. With an investigation model, the
+  read-only `fetch_awx_jobs` tool may perform at most 3 AWX lookups per
+  investigation (one per tool call, or the deterministic fallback only when
+  AWX was not already fetched).
 - The assumed single-page list response shape (no pagination `next` link is
   followed in this slice) is:
 
@@ -215,6 +230,10 @@ transports; no live credentials are used.
   AWX client exceptions, runtime env configuration, gateway-only compatibility,
   repeatability, contract validation via the reusable validator and token
   redaction in responses/logs.
+- `tests/test_graph.py` covers the offline API-level bounded graph loop with a
+  fake AWX tool: model-selected AWX lookup, the 3-call limit, the 50-evidence
+  cap, credential/raw-body/exception redaction and deterministic AWX fallback
+  on model failure.
 
 ```bash
 python3 -m pytest -q

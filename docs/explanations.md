@@ -7,6 +7,12 @@ explains only: it cannot choose or change `decision.category`,
 `decision.recommended_action`, `failure_stage`, evidence, source states or
 uncertainties, cannot authorize action and has no tools or write access.
 
+The bounded LangGraph investigation model introduced in issue #13 is separate:
+it reuses the same provider normalization and runtime base URL/API key patterns
+but is configured independently through `AFK_INVESTIGATION_PROVIDER` and
+`AFK_INVESTIGATION_MODEL`, and may invoke only the read-only `fetch_awx_jobs`
+tool while drafting the advisory `summary` (`docs/graph-investigation.md`).
+
 The deterministic response is computed and validated first. The explanation is
 attached afterwards to the contract's optional `explanation` slot; API responses
 always include a structured explanation state (either generated text or a
@@ -42,13 +48,22 @@ or inject a generator with `create_app(explanation_generator=...)`.
 `ExplanationConfig.from_env()` reads the variables above. The API key is
 excluded from the config's `repr`.
 
+The bounded LangGraph investigation model uses the same provider normalization,
+provider `*_BASE_URL`/`*_API_KEY` runtime variables and transport-log
+suppression, but is enabled independently by `AFK_INVESTIGATION_PROVIDER` and
+`AFK_INVESTIGATION_MODEL` (see `docs/graph-investigation.md`). Explanation
+variables do not enable the graph model, and investigation variables do not
+enable explanation generation.
+
 When none of the explanation environment variables are present and no
-explanation config/generator is supplied, no model or provider call is made and
-the response includes a structured `unknown`/`not_configured` explanation state
-with the deterministic fields and evidence intact. Supplying any explanation
-variable enables provider resolution: an explicit `none`, a missing provider or
-missing model/base URL/API key produces a structured `unknown`/`failed`
-explanation state rather than failing the investigation.
+explanation config/generator is supplied, no explanation model or provider call
+is made and the response includes a structured `unknown`/`not_configured`
+explanation state with the deterministic fields and evidence intact. A
+separately configured bounded graph investigation model may still call its
+provider (`docs/graph-investigation.md`). Supplying any explanation variable
+enables provider resolution: an explicit `none`, a missing provider or missing
+model/base URL/API key produces a structured `unknown`/`failed` explanation
+state rather than failing the investigation.
 
 ## Explanation response shape
 
@@ -96,8 +111,10 @@ Failure codes: `not_configured`, `invalid_configuration`,
 
 ## Shared deadline and fallback flow
 
-1. Gateway/AWX evidence is gathered, the deterministic `decision` and
-   `failure_stage` are computed from the rules and the response is validated.
+1. Evidence is gathered (Gateway/AWX concurrently on the deterministic path, or
+   through the bounded LangGraph loop when an investigation model is
+   configured), the deterministic `decision` and `failure_stage` are computed
+   from the rules and the response is validated.
 2. If an explanation generator is configured, it receives a deep copy of that
    deterministic response plus the same `RequestBudget` created when the
    request was accepted. It never receives a fresh deadline. When no provider
@@ -170,7 +187,9 @@ statuses or action claims. Untrusted output is additionally checked:
 The generator returns only the explanation text; deterministic fields,
 evidence, source states, uncertainties and bindings are never taken from model
 output. `advisory_only` remains `true`, `authorizes_action` remains `false`
-and the service has no AFK/AWX write path and grants the model no tools.
+and the service has no AFK/AWX write path and grants the explanation model no
+tools (the separate bounded graph model may invoke only the read-only
+`fetch_awx_jobs` tool).
 
 ## Tests
 

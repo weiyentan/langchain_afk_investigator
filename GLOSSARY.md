@@ -16,6 +16,12 @@ The recorded association between an **AFK run**, an **execution**, and the job o
 **Investigation**:
 A read-only assessment of one **AFK run** using available **evidence**.
 
+**Bounded graph investigation**:
+A per-request, in-memory LangGraph loop that gathers Gateway **evidence** first, may select a narrowly scoped read-only AWX evidence tool within fixed tool-call, evidence and deadline limits, and drafts a **structured summary**. It keeps no cross-request state and never authorizes an action.
+
+**Structured summary**:
+The advisory, versioned part of an **Investigation** response that separates findings (each citing evidence IDs present in the response), explicitly unconfirmed hypotheses, and read-only next checks. It never determines the **decision category** or **failure stage**.
+
 **Evidence**:
 A source-linked fact about an **AFK run** or **execution**, including its identity and time.
 
