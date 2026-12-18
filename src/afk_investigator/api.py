@@ -8,6 +8,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .awx import AwxClient, AwxConfig
 from .budget import (
@@ -110,6 +111,64 @@ def _internal_error_response() -> JSONResponse:
     )
 
 
+_SAFE_ERROR_HEADER_NAMES = frozenset({"allow"})
+
+
+def _safe_error_headers(headers: Optional[Any]) -> Dict[str, str]:
+    if not headers:
+        return {}
+    safe: Dict[str, str] = {}
+    for name, value in headers.items():
+        if str(name).lower() in _SAFE_ERROR_HEADER_NAMES:
+            safe[str(name)] = str(value)
+    return safe
+
+
+def _http_error_response(
+    status_code: int, headers: Optional[Dict[str, str]] = None
+) -> JSONResponse:
+    safe_headers = _safe_error_headers(headers)
+    if status_code == 404:
+        return JSONResponse(
+            status_code=404,
+            headers=safe_headers or None,
+            content=build_error_document(
+                "not_found", "error", "Resource not found."
+            ),
+        )
+    if status_code == 405:
+        if not any(name.lower() == "allow" for name in safe_headers):
+            safe_headers["Allow"] = "GET, POST"
+        return JSONResponse(
+            status_code=405,
+            headers=safe_headers,
+            content=build_error_document(
+                "invalid_request",
+                "rejection",
+                "Method not allowed.",
+                details=[{"field": "method", "issue": "method_not_allowed"}],
+            ),
+        )
+    if status_code >= 500:
+        return JSONResponse(
+            status_code=status_code,
+            headers=safe_headers or None,
+            content=build_error_document(
+                "internal_error", "error", "Internal server error."
+            ),
+        )
+    return JSONResponse(
+        status_code=status_code,
+        headers=safe_headers or None,
+        content=build_error_document(
+            "invalid_request",
+            "rejection",
+            "Request could not be processed.",
+            details=[{"field": "request", "issue": "rejected"}],
+        ),
+    )
+
+
 def create_app(
     config: Optional[GatewayConfig] = None,
     *,
@@ -174,9 +233,16 @@ def create_app(
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
+        redirect_slashes=False,
     )
     app.state.investigation_service = service
     app.state.deadline_seconds = resolved_deadline_seconds
+
+    @app.exception_handler(StarletteHTTPException)
+    async def http_error_handler(
+        request: Request, exc: StarletteHTTPException
+    ) -> JSONResponse:
+        return _http_error_response(exc.status_code, exc.headers)
 
     @app.exception_handler(Exception)
     async def unhandled_error_handler(request: Request, exc: Exception) -> JSONResponse:

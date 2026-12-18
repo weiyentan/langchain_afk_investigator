@@ -175,6 +175,120 @@ def test_oversized_request_body_is_rejected_without_contacting_sources():
         assert stub.requests == []
 
 
+def test_unknown_path_returns_contract_not_found_without_contacting_sources():
+    with StubGateway(lambda r: (200, fixture("run_success.json"))) as stub:
+        with TestClient(make_app(stub.base_url)) as client:
+            for method, path in [
+                ("GET", "/nope"),
+                ("POST", "/nope"),
+                ("GET", "/nope/secret-untrusted-value?probe=secret-query-value"),
+            ]:
+                response = client.request(method, path)
+                assert response.status_code == 404, (method, path)
+                body = response.json()
+                assert validation_errors(body) == []
+                assert validate_document(body) == "error"
+                assert body == {
+                    "schema_version": "1.0",
+                    "error": {
+                        "code": "not_found",
+                        "kind": "error",
+                        "message": "Resource not found.",
+                    },
+                }
+                assert "secret-untrusted-value" not in response.text
+                assert "secret-query-value" not in response.text
+                assert "Traceback" not in response.text
+        assert stub.requests == []
+
+
+def test_wrong_method_returns_contract_rejection_without_contacting_sources():
+    with StubGateway(lambda r: (200, fixture("run_success.json"))) as stub:
+        with TestClient(make_app(stub.base_url)) as client:
+            for method, path in [
+                ("GET", "/v1/investigations"),
+                ("PUT", "/v1/investigations"),
+                ("DELETE", "/v1/investigations"),
+                ("POST", "/healthz"),
+            ]:
+                response = client.request(method, path)
+                assert response.status_code == 405, (method, path)
+                body = response.json()
+                assert validation_errors(body) == []
+                assert validate_document(body) == "error"
+                assert body == {
+                    "schema_version": "1.0",
+                    "error": {
+                        "code": "invalid_request",
+                        "kind": "rejection",
+                        "message": "Method not allowed.",
+                        "details": [
+                            {"field": "method", "issue": "method_not_allowed"}
+                        ],
+                    },
+                }
+                assert "Traceback" not in response.text
+        assert stub.requests == []
+
+
+def test_wrong_method_response_preserves_allow_header_and_contract_body():
+    with StubGateway(lambda r: (200, fixture("run_success.json"))) as stub:
+        with TestClient(make_app(stub.base_url)) as client:
+            for method, path, expected_allowed in [
+                ("GET", "/v1/investigations", "POST"),
+                ("PUT", "/v1/investigations", "POST"),
+                ("DELETE", "/v1/investigations", "POST"),
+                ("POST", "/healthz", "GET"),
+            ]:
+                response = client.request(method, path)
+                assert response.status_code == 405, (method, path)
+                allow = response.headers.get("allow")
+                assert allow is not None, (method, path)
+                allowed_methods = {
+                    item.strip().upper() for item in allow.split(",") if item.strip()
+                }
+                assert expected_allowed in allowed_methods, (method, path, allow)
+                body = response.json()
+                assert validation_errors(body) == []
+                assert validate_document(body) == "error"
+                assert body == {
+                    "schema_version": "1.0",
+                    "error": {
+                        "code": "invalid_request",
+                        "kind": "rejection",
+                        "message": "Method not allowed.",
+                        "details": [
+                            {"field": "method", "issue": "method_not_allowed"}
+                        ],
+                    },
+                }
+                assert "Traceback" not in response.text
+        assert stub.requests == []
+
+
+def test_trailing_slash_returns_contract_not_found_instead_of_redirect():
+    with StubGateway(lambda r: (200, fixture("run_success.json"))) as stub:
+        with TestClient(make_app(stub.base_url)) as client:
+            post_response = client.post(
+                "/v1/investigations/",
+                json={"afk_run_id": RUN_ID},
+                follow_redirects=False,
+            )
+            health_response = client.get("/healthz/", follow_redirects=False)
+        for response in (post_response, health_response):
+            assert response.status_code == 404
+            assert "location" not in response.headers
+            body = response.json()
+            assert validation_errors(body) == []
+            assert validate_document(body) == "error"
+            assert body["error"] == {
+                "code": "not_found",
+                "kind": "error",
+                "message": "Resource not found.",
+            }
+        assert stub.requests == []
+
+
 def test_request_rejection_details_are_bounded():
     with StubGateway(lambda r: (200, fixture("run_success.json"))) as stub:
         with TestClient(make_app(stub.base_url)) as client:

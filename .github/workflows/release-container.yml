@@ -123,7 +123,7 @@ jobs:
           fi
 
           source_image="${IMAGE_REPOSITORY}@${digest}"
-          docker buildx imagetools create -t "$latest_image" "$source_image"
+          docker buildx imagetools create -t "$latest_image" --prefer-index=false "$source_image"
 
           latest_digest="$(inspect_digest "$latest_image")"
           if [[ "$latest_digest" != "$versioned_digest" ]]; then

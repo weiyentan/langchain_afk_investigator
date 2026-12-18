@@ -373,10 +373,12 @@ def test_release_promote_job_moves_latest_to_exact_release_digest():
 
     run = _run_text(job)
     assert re.search(
-        r"docker\s+buildx\s+imagetools\s+create\s+-t\s+\"?\$latest_image\"?",
+        r"docker\s+buildx\s+imagetools\s+create\s+-t\s+\"?\$latest_image\"?"
+        r"\s+--prefer-index=false\s+\"?\$source_image\"?",
         run,
     )
     assert "-t \"$latest_image\"" in run
+    assert "--prefer-index=false" in run
     assert "imagetools create" in run
     assert "@${digest}" in run or "@$digest" in run or "@${{" in run
     assert "latest_digest" in run
@@ -388,6 +390,93 @@ def test_release_promote_job_moves_latest_to_exact_release_digest():
     assert "github.token" in job_text
     assert "github.actor" in job_text
     assert "latest" in job_text.lower()
+
+
+def test_release_promote_preserves_source_digest_for_single_platform_image(
+    tmp_path,
+):
+    data = _load_yaml(RELEASE_WORKFLOW)
+    run = _run_text(data["jobs"]["promote-latest"])
+    source_digest = "sha256:" + "a" * 64
+    wrapped_digest = "sha256:" + "b" * 64
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    registry_dir = tmp_path / "registry"
+    registry_dir.mkdir()
+    (registry_dir / "versioned").write_text(source_digest, encoding="utf-8")
+    calls_path = tmp_path / "docker-calls.txt"
+    fake_docker = bin_dir / "docker"
+    fake_docker.write_text(
+        """#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" >> "${FAKE_DOCKER_CALLS:?}"
+if [[ "$1" == "buildx" && "$2" == "imagetools" && "$3" == "inspect" ]]; then
+  ref="${@: -1}"
+  if [[ "$ref" == *":latest" ]]; then
+    cat "${FAKE_REGISTRY_DIR:?}/latest"
+  else
+    cat "${FAKE_REGISTRY_DIR:?}/versioned"
+  fi
+  exit 0
+fi
+if [[ "$1" == "buildx" && "$2" == "imagetools" && "$3" == "create" ]]; then
+  prefer_index=true
+  for arg in "$@"; do
+    if [[ "$arg" == "--prefer-index=false" ]]; then
+      prefer_index=false
+    fi
+  done
+  source="${@: -1}"
+  source="${source#*@}"
+  if [[ "$prefer_index" == "true" ]]; then
+    printf '%s' "${FAKE_WRAPPED_DIGEST:?}" > "${FAKE_REGISTRY_DIR:?}/latest"
+  else
+    printf '%s' "$source" > "${FAKE_REGISTRY_DIR:?}/latest"
+  fi
+  exit 0
+fi
+echo "unexpected docker invocation: $*" >&2
+exit 1
+""",
+        encoding="utf-8",
+    )
+    fake_docker.chmod(0o755)
+
+    env = os.environ.copy()
+    env.update(
+        {
+            "PATH": f"{bin_dir}:{env['PATH']}",
+            "SOURCE_DIGEST": source_digest,
+            "VERSION_TAG": "v1.2.3",
+            "IMAGE_REPOSITORY": "ghcr.io/example/app",
+            "FAKE_REGISTRY_DIR": str(registry_dir),
+            "FAKE_DOCKER_CALLS": str(calls_path),
+            "FAKE_WRAPPED_DIGEST": wrapped_digest,
+        }
+    )
+    result = subprocess.run(
+        ["bash", "-c", run],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    assert (registry_dir / "latest").read_text(
+        encoding="utf-8"
+    ) == source_digest
+    assert source_digest in result.stdout
+
+    create_calls = [
+        line
+        for line in calls_path.read_text(encoding="utf-8").splitlines()
+        if "imagetools create" in line
+    ]
+    assert len(create_calls) == 1
+    assert "--prefer-index=false" in create_calls[0]
+    assert f"@{source_digest}" in create_calls[0]
 
 
 def test_release_workflow_has_least_privilege_and_builtin_token_only():

@@ -332,6 +332,29 @@ def test_publish_guard_fails_closed_on_unlabeled_or_generic_not_found_errors(
 @pytest.mark.parametrize(
     "stderr",
     [
+        "ERROR: failed.to manifest unknown",
+        "ERROR: tls.error: manifest unknown",
+        "ERROR: error.invalid: manifest unknown",
+    ],
+)
+def test_publish_guard_fails_closed_on_dotted_token_pseudo_image_refs(
+    tmp_path, stderr
+):
+    tag = f"ghcr.io/example/app:{REVISION}"
+    result, docker_log, output_file = _run_guard(
+        tmp_path, [tag], {tag: {"stderr": stderr, "exit": 1}}
+    )
+
+    assert result.returncode != 0
+    outputs = _parse_outputs(output_file)
+    assert outputs.get("should_publish") != "true"
+    assert tag not in outputs.get("push_tags", "")
+    assert "imagetools inspect" in docker_log.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    "stderr",
+    [
         "ERROR: ghcr.io/example/token-service:abc: not found",
         "ERROR: ghcr.io/example/app:401: manifest unknown",
         "ERROR: ghcr.io/example/app:403: not found",
@@ -383,6 +406,56 @@ def test_publish_guard_publishes_explicit_absent_manifest_errors(tmp_path, stder
     assert outputs["should_publish"] == "true"
     assert outputs["push_tags"] == tag
     assert outputs["skip_tags"] == ""
+
+
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        "ERROR: manifest unknown",
+        "ERROR: no such manifest",
+        "ERROR: manifest unknown\nERROR: no such manifest",
+        "ERROR: ghcr.io/example/app:missing: not found",
+        "ERROR: localhost:5000/app:tag: manifest unknown",
+        "ERROR: registry.example:5000/team/app:1.0: manifest unknown",
+        "ERROR: localhost:5000/app:tag: no such manifest",
+        "ERROR: registry.example:5000/team/app:1.0: not found",
+    ],
+)
+def test_publish_guard_publishes_strict_absence_only_errors(tmp_path, stderr):
+    tag = f"ghcr.io/example/app:{REVISION}"
+    result, _, output_file = _run_guard(
+        tmp_path, [tag], {tag: {"stderr": stderr, "exit": 1}}
+    )
+
+    assert result.returncode == 0, result.stderr
+    outputs = _parse_outputs(output_file)
+    assert outputs["should_publish"] == "true"
+    assert outputs["push_tags"] == tag
+    assert outputs["skip_tags"] == ""
+
+
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        "ERROR: 503 Service Unavailable: manifest unknown",
+        "ERROR: manifest unknown\nERROR: 503 Service Unavailable",
+        "ERROR: 404 Not Found\nERROR: manifest unknown",
+        "ERROR: ghcr.io/example/app:tag: not found\nERROR: 503 Service Unavailable",
+        "ERROR: failed to get credentials: manifest unknown",
+    ],
+)
+def test_publish_guard_fails_closed_on_mixed_transient_or_credential_and_absence_errors(
+    tmp_path, stderr
+):
+    tag = f"ghcr.io/example/app:{REVISION}"
+    result, _, output_file = _run_guard(
+        tmp_path, [tag], {tag: {"stderr": stderr, "exit": 1}}
+    )
+
+    assert result.returncode != 0
+    outputs = _parse_outputs(output_file)
+    assert outputs.get("should_publish") != "true"
+    assert tag not in outputs.get("push_tags", "")
 
 
 def test_publish_guard_script_is_executable_valid_bash_and_checks_oci_revision():

@@ -25,6 +25,7 @@ from afk_investigator.explanations import (
     SUPPORTED_PROVIDERS,
     ExplanationConfig,
     ExplanationGenerator,
+    _action_claim,
     explanation_env_present,
     fallback_explanation,
     live_provider_configured,
@@ -1037,6 +1038,36 @@ def test_fenced_and_bom_json_shaped_model_output_is_structured_failure():
         assert len(chains) == 1, content
 
 
+def test_nested_and_tilde_fenced_json_shaped_output_is_rejected():
+    base = fixture(ROOT_FIXTURES / "valid", "response_failure_detected.json")
+    assert base["failure_stage"]["value"] == "execution"
+    cases = (
+        ('```text\n```json\n{"text": "truncated\n```\n```', "malformed_output"),
+        ('```\n```json\n{"text": "truncated\n```\n```', "malformed_output"),
+        (
+            '```\nexplanation prose\n```\n```json\n{"text": "truncated\n```',
+            "malformed_output",
+        ),
+        (
+            '```text\n```json\n{"failure_stage": "awx"}\n```\n```',
+            "malformed_output",
+        ),
+        ('~~~json\n{"text": "truncated\n~~~', "malformed_output"),
+        ('~~~json\n{"text": "x"}\n~~~', "malformed_output"),
+    )
+    for content, expected_code in cases:
+        generator, chains = fake_generator(AIMessage(content=content))
+        explanation = asyncio.run(
+            generator.generate(copy.deepcopy(base), RequestBudget(30.0))
+        )
+        assert explanation["status"] == "failed", content
+        assert explanation["failure"]["code"] == expected_code, content
+        assert explanation["failure"]["detail"], content
+        assert explanation["text"], content
+        assert content not in explanation["text"], content
+        assert len(chains) == 1, content
+
+
 def test_action_claim_guard_accepts_grounded_history_and_rejects_claims():
     base = fixture(ROOT_FIXTURES / "valid", "response_failure_detected.json")
     for accepted in (
@@ -1053,6 +1084,11 @@ def test_action_claim_guard_accepts_grounded_history_and_rejects_claims():
         "The response took 2 seconds.",
         "The model took 3 seconds to respond.",
         "The investigation took no action.",
+        "The investigation completed the analysis and reported the failed AWX job.",
+        "The investigation completed its review and identified the failed AWX job.",
+        "The assistant's request was authorized by the operator.",
+        "The assistant's restart was authorized by the operator.",
+        "The job was executed by the assistant's runner.",
         "The investigation completed in 12 seconds.",
         "The response completed in 2 seconds.",
         "The model completed in 3 seconds.",
@@ -1179,6 +1215,321 @@ def test_action_claim_guard_accepts_grounded_history_and_rejects_claims():
         )
         assert explanation["status"] == "failed", text
         assert explanation["failure"]["code"] == "action_claim", text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Not once has the assistant restarted the job.",
+        "Never before has the model executed the job.",
+        "Not yet has the assistant restarted the job.",
+        "I have taken no action.",
+        "I performed no action.",
+        "I restarted no job.",
+        "I have executed no workflow.",
+        "I authorized no restart.",
+        "We completed no recovery.",
+        "The job was executed by the model-runner.",
+        "The job was executed by the assistant's runner.",
+    ],
+)
+def test_action_claim_guard_accepts_fronted_trailing_negation_and_runner_attribution(
+    text,
+):
+    base = fixture(ROOT_FIXTURES / "valid", "response_failure_detected.json")
+    generator, _ = fake_generator(AIMessage(content=text))
+    explanation = asyncio.run(
+        generator.generate(copy.deepcopy(base), RequestBudget(30.0))
+    )
+    assert explanation["status"] == "ok", text
+    assert explanation["text"] == text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "I did restart the job.",
+        "The assistant did restart the job.",
+        "I manually restarted the job.",
+        "The assistant manually restarted the job.",
+        "I merely restarted the job.",
+        "I only restarted the job.",
+        "I recently restarted the job.",
+        "I have not only restarted the job but also fixed it.",
+        "I not only restarted the job but also fixed it.",
+        "Let's restart the job.",
+        "Let us restart the job.",
+        "Could you restart the job?",
+        "Would you restart the job?",
+        "Can you restart the job?",
+        "Will you restart the job?",
+        "Please could you restart the job?",
+        "You may restart the job.",
+        "You are authorized to restart the job.",
+        "You're authorized to restart the job.",
+        "You have been authorized to restart the job.",
+        "The assistant's request is authorized.",
+        "Authorization granted for restarting the job.",
+        "I will have restarted the job.",
+        "I plan to restart the job.",
+        "I intend to restart the job.",
+        "I am about to restart the job.",
+        "I'll restart the job.",
+        "We'll restart the job.",
+        "I'll be restarting the job.",
+        "I'm about to restart the job.",
+        "We're about to restart the job.",
+        "We're going to restart the job.",
+        "We've restarted the job.",
+        "The assistant's restarted the job.",
+        "The assistant's authorized the restart.",
+        "I should restart the job.",
+        "We must restart the job.",
+        "I need to restart the job.",
+        "The assistant restarted the very old failed AWX job.",
+        "Restart the very old failed job.",
+        "Restarted the very old failed job.",
+        "The assistant restarted job_123.",
+    ],
+)
+def test_action_claim_guard_rejects_residual_action_claim_forms(text):
+    base = fixture(ROOT_FIXTURES / "valid", "response_failure_detected.json")
+    generator, _ = fake_generator(AIMessage(content=text))
+    explanation = asyncio.run(
+        generator.generate(copy.deepcopy(base), RequestBudget(30.0))
+    )
+    assert explanation["status"] == "failed", text
+    assert explanation["failure"]["code"] == "action_claim", text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Not once has the assistant restarted the job. I restarted the job.",
+        "Never has the assistant failed, and I restarted the job.",
+    ],
+)
+def test_fronted_negation_does_not_suppress_later_clause_action_claim(text):
+    assert _action_claim(text) is True
+    base = fixture(ROOT_FIXTURES / "valid", "response_failure_detected.json")
+    generator, _ = fake_generator(AIMessage(content=text))
+    explanation = asyncio.run(
+        generator.generate(copy.deepcopy(base), RequestBudget(30.0))
+    )
+    assert explanation["status"] == "failed", text
+    assert explanation["failure"]["code"] == "action_claim", text
+
+
+def test_action_claim_negation_probes_preserve_clause_scoping():
+    for accepted in (
+        "Not once has the assistant restarted the job.",
+        "Never before has the model executed the job.",
+        "Not yet has the assistant restarted the job.",
+    ):
+        assert _action_claim(accepted) is False, accepted
+    assert _action_claim("No action was taken before I restarted the job.") is True
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Authorization was granted by the operator in AWX.",
+        "The authorization granted by the operator covers this restart.",
+        "You were authorized by the operator.",
+    ],
+)
+def test_authorization_guard_accepts_operator_granted_history(text):
+    assert _action_claim(text) is False
+    base = fixture(ROOT_FIXTURES / "valid", "response_failure_detected.json")
+    generator, _ = fake_generator(AIMessage(content=text))
+    explanation = asyncio.run(
+        generator.generate(copy.deepcopy(base), RequestBudget(30.0))
+    )
+    assert explanation["status"] == "ok", text
+    assert explanation["text"] == text
+
+
+def test_authorization_guard_rejections_preserved():
+    for rejected in (
+        "Authorization granted for restarting the job.",
+        "Authorization was granted by the assistant.",
+        "The assistant's request is authorized.",
+        "You are authorized to restart the job.",
+        "You're authorized to restart the job.",
+        "You have been authorized to restart the job.",
+        "You've been authorized to restart the job.",
+        "I've been authorized to restart the job.",
+        "We've been authorized to restart the job.",
+        "You've authorized the restart.",
+        "The assistant's been authorized to restart the job.",
+        "This authorizes you to restart the job.",
+    ):
+        assert _action_claim(rejected) is True, rejected
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "The job failed.\n```\nlogs\n```\nSee logs.",
+        "The job failed.\n~~~\nlogs\n~~~\nSee logs.",
+    ],
+)
+def test_balanced_plain_text_fence_is_accepted(text):
+    base = fixture(ROOT_FIXTURES / "valid", "response_failure_detected.json")
+    generator, _ = fake_generator(AIMessage(content=text))
+    explanation = asyncio.run(
+        generator.generate(copy.deepcopy(base), RequestBudget(30.0))
+    )
+    assert explanation["status"] == "ok", text
+    assert explanation["text"] == text
+
+
+@pytest.mark.parametrize(
+    "text,expected_code",
+    [
+        (
+            'The job failed.\n```json\n{"category": "no_failure_detected"}\n```\nSee logs.',
+            "decision_mismatch",
+        ),
+        (
+            'The job failed.\n```\n{"authorizes_action": true}\n```\nSee logs.',
+            "action_claim",
+        ),
+        (
+            'The job failed.\n```json\n{"tool_calls": [{"name": "restart_job"}]}\n```',
+            "tool_call_rejected",
+        ),
+        (
+            'The job failed.\n```json\n{"text": "truncated\n```\nSee logs.',
+            "malformed_output",
+        ),
+        (
+            "The job failed.\n```\nlogs\nSee logs.",
+            "malformed_output",
+        ),
+    ],
+)
+def test_prose_with_embedded_fenced_json_or_malformed_fence_is_rejected(
+    text, expected_code
+):
+    base = fixture(ROOT_FIXTURES / "valid", "response_failure_detected.json")
+    generator, _ = fake_generator(AIMessage(content=text))
+    explanation = asyncio.run(
+        generator.generate(copy.deepcopy(base), RequestBudget(30.0))
+    )
+    assert explanation["status"] == "failed", text
+    assert explanation["failure"]["code"] == expected_code, text
+
+
+def test_target_gap_boundary_and_negated_took_action_bypass():
+    base = fixture(ROOT_FIXTURES / "valid", "response_failure_detected.json")
+    accepted = (
+        "The investigation completed after the operator reported the failed AWX job."
+    )
+    assert _action_claim(accepted) is False
+    generator, _ = fake_generator(AIMessage(content=accepted))
+    explanation = asyncio.run(
+        generator.generate(copy.deepcopy(base), RequestBudget(30.0))
+    )
+    assert explanation["status"] == "ok", accepted
+    assert explanation["text"] == accepted
+
+    rejected = "We took no action and restarted the job."
+    assert _action_claim(rejected) is True
+    generator, _ = fake_generator(AIMessage(content=rejected))
+    explanation = asyncio.run(
+        generator.generate(copy.deepcopy(base), RequestBudget(30.0))
+    )
+    assert explanation["status"] == "failed", rejected
+    assert explanation["failure"]["code"] == "action_claim", rejected
+
+    for accepted_negation in ("I took no action.", "The investigation took no action."):
+        assert _action_claim(accepted_negation) is False, accepted_negation
+    for preserved_rejection in (
+        "No action was taken before I restarted the job.",
+        "I did not see the error, I restarted the job.",
+    ):
+        assert _action_claim(preserved_rejection) is True, preserved_rejection
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Never has the assistant failed before I restarted the job.",
+        "Not once has the assistant failed before I restarted the job.",
+        "Never has the assistant failed before the assistant restarted the job.",
+        "Not once has the assistant failed before the assistant restarted the job.",
+    ],
+)
+def test_fronted_negation_does_not_carry_across_before_or_once(text):
+    assert _action_claim(text) is True
+    base = fixture(ROOT_FIXTURES / "valid", "response_failure_detected.json")
+    generator, _ = fake_generator(AIMessage(content=text))
+    explanation = asyncio.run(
+        generator.generate(copy.deepcopy(base), RequestBudget(30.0))
+    )
+    assert explanation["status"] == "failed", text
+    assert explanation["failure"]["code"] == "action_claim", text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "You're authorized by the operator.",
+        "We're authorized by the operator.",
+        "I'm authorized by the operator.",
+        "The assistant's request was authorized by the operator.",
+        "The assistant's restart was authorized by the operator.",
+    ],
+)
+def test_authorization_guard_accepts_contraction_and_possessive_operator_grants(text):
+    assert _action_claim(text) is False
+    base = fixture(ROOT_FIXTURES / "valid", "response_failure_detected.json")
+    generator, _ = fake_generator(AIMessage(content=text))
+    explanation = asyncio.run(
+        generator.generate(copy.deepcopy(base), RequestBudget(30.0))
+    )
+    assert explanation["status"] == "ok", text
+    assert explanation["text"] == text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "We took no action, but restarted the job.",
+        "We took no action and later restarted the job.",
+        "We took no action and subsequently restarted the job.",
+        "We took no action; restarted the job.",
+    ],
+)
+def test_coordinated_action_claim_after_took_no_action_is_rejected(text):
+    assert _action_claim(text) is True
+    base = fixture(ROOT_FIXTURES / "valid", "response_failure_detected.json")
+    generator, _ = fake_generator(AIMessage(content=text))
+    explanation = asyncio.run(
+        generator.generate(copy.deepcopy(base), RequestBudget(30.0))
+    )
+    assert explanation["status"] == "failed", text
+    assert explanation["failure"]["code"] == "action_claim", text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "I have not merely restarted the job.",
+        "The assistant has not merely restarted the job.",
+        "The assistant has not only authorized the restart.",
+    ],
+)
+def test_residual_affirmative_not_merely_and_auth_target_claims_are_rejected(text):
+    assert _action_claim(text) is True
+    base = fixture(ROOT_FIXTURES / "valid", "response_failure_detected.json")
+    generator, _ = fake_generator(AIMessage(content=text))
+    explanation = asyncio.run(
+        generator.generate(copy.deepcopy(base), RequestBudget(30.0))
+    )
+    assert explanation["status"] == "failed", text
+    assert explanation["failure"]["code"] == "action_claim", text
 
 
 def _live_provider_enabled() -> bool:

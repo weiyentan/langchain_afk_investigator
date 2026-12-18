@@ -424,8 +424,8 @@ def _has_tool_calls(result: Any) -> bool:
     return False
 
 
-_FENCE_OPEN_RE = re.compile(r"\A```[ \t]*([A-Za-z0-9_+.-]*)[ \t]*\Z")
-_FENCE_CLOSE_RE = re.compile(r"\A```[ \t]*\Z")
+_FENCE_OPEN_RE = re.compile(r"\A(```|~~~)[ \t]*([A-Za-z0-9_+.-]*)[ \t]*\Z")
+_FENCE_CLOSE_RE = re.compile(r"\A(```|~~~)[ \t]*\Z")
 
 
 def _strip_bom_and_whitespace(text: str) -> str:
@@ -433,6 +433,79 @@ def _strip_bom_and_whitespace(text: str) -> str:
     while stripped.startswith("\ufeff"):
         stripped = stripped[1:].strip()
     return stripped
+
+
+def _is_fence_line(line: str) -> bool:
+    candidate = _strip_bom_and_whitespace(line)
+    return candidate.startswith("```") or candidate.startswith("~~~")
+
+
+def _has_fence_line(text: str) -> bool:
+    return any(_is_fence_line(line) for line in text.splitlines())
+
+
+def _embedded_fence_failure(
+    text: str, response: Mapping[str, Any]
+) -> Optional[Tuple[str, str]]:
+    """Validate embedded fenced blocks in otherwise plain-text output.
+
+    Balanced fenced blocks containing plain non-JSON text are allowed.  Unmatched,
+    nested or multiple fences are malformed; JSON-shaped fenced content is
+    validated through the structured-output path so fences cannot bypass it.
+    """
+    lines = text.splitlines()
+    blocks: List[Tuple[str, List[str]]] = []
+    index = 0
+    while index < len(lines):
+        if not _is_fence_line(lines[index]):
+            index += 1
+            continue
+        open_candidate = _strip_bom_and_whitespace(lines[index])
+        open_match = _FENCE_OPEN_RE.match(open_candidate)
+        if open_match is None:
+            return "malformed_output", FAILURE_DETAILS["malformed_output"]
+        marker = open_match.group(1)
+        language = open_match.group(2).lower()
+        content: List[str] = []
+        cursor = index + 1
+        closed = False
+        while cursor < len(lines):
+            if _is_fence_line(lines[cursor]):
+                close_candidate = _strip_bom_and_whitespace(lines[cursor])
+                close_match = _FENCE_CLOSE_RE.match(close_candidate)
+                if close_match is None or close_match.group(1) != marker:
+                    return "malformed_output", FAILURE_DETAILS["malformed_output"]
+                closed = True
+                break
+            content.append(lines[cursor])
+            cursor += 1
+        if not closed:
+            return "malformed_output", FAILURE_DETAILS["malformed_output"]
+        blocks.append((language, content))
+        if len(blocks) > 1:
+            return "malformed_output", FAILURE_DETAILS["malformed_output"]
+        index = cursor + 1
+    if not blocks:
+        return None
+    language, content = blocks[0]
+    body = _strip_bom_and_whitespace("\n".join(content))
+    if not body:
+        return "malformed_output", FAILURE_DETAILS["malformed_output"]
+    if language.startswith("json") and not (
+        body.startswith("{") or body.startswith("[")
+    ):
+        return "malformed_output", FAILURE_DETAILS["malformed_output"]
+    if body.startswith("{") or body.startswith("["):
+        try:
+            parsed = json.loads(body)
+        except ValueError:
+            return "malformed_output", FAILURE_DETAILS["malformed_output"]
+        if isinstance(parsed, (dict, list)):
+            return _validate_structured_text(parsed, response)
+        return "malformed_output", FAILURE_DETAILS["malformed_output"]
+    if language.startswith("json"):
+        return "malformed_output", FAILURE_DETAILS["malformed_output"]
+    return None
 
 
 def _unwrap_fenced_output(
@@ -444,16 +517,22 @@ def _unwrap_fenced_output(
     output is not fenced; ``malformed`` is ``True`` for a fence-like output
     that cannot be unwrapped cleanly.
     """
-    if not text.startswith("```"):
+    if not (text.startswith("```") or text.startswith("~~~")):
         return None, None, False
     lines = text.splitlines()
     if len(lines) < 2:
         return None, None, True
     open_match = _FENCE_OPEN_RE.match(lines[0])
-    if open_match is None or _FENCE_CLOSE_RE.match(lines[-1]) is None:
+    close_match = _FENCE_CLOSE_RE.match(lines[-1])
+    if open_match is None or close_match is None:
         return None, None, True
-    body = _strip_bom_and_whitespace("\n".join(lines[1:-1]))
-    return body, open_match.group(1).lower(), False
+    if open_match.group(1) != close_match.group(1):
+        return None, None, True
+    inner_lines = lines[1:-1]
+    if any(_is_fence_line(line) for line in inner_lines):
+        return None, None, True
+    body = _strip_bom_and_whitespace("\n".join(inner_lines))
+    return body, open_match.group(2).lower(), False
 
 
 def _extract_text(
@@ -488,10 +567,14 @@ def _extract_text(
         stripped = fenced_body
         if not stripped:
             return None, ("malformed_output", FAILURE_DETAILS["malformed_output"])
-        if fence_language == "json" and not (
+        if fence_language.startswith("json") and not (
             stripped.startswith("{") or stripped.startswith("[")
         ):
             return None, ("malformed_output", FAILURE_DETAILS["malformed_output"])
+    if _has_fence_line(stripped):
+        fence_failure = _embedded_fence_failure(stripped, response)
+        if fence_failure is not None:
+            return None, fence_failure
     if stripped.startswith("{") or stripped.startswith("["):
         try:
             parsed = json.loads(stripped)
@@ -608,7 +691,7 @@ _OWNER_SUBJECT = (
     r"(?:(?:this|the)\s+)?(?:assistant|model|agent|response|investigation)"
 )
 _AUTH_SUBJECT = (
-    r"(?:i|we|(?:(?:this|the)\s+)?"
+    r"(?:i|we|you|(?:(?:this|the)\s+)?"
     r"(?:assistant|model|agent|response|investigation|explanation))"
 )
 _OWNER_AGENT = (
@@ -628,13 +711,26 @@ _ACTION_TARGET_NOUNS = (
     r"artifacts?"
 )
 _ACTION_NOUNS = r"(?:" + _ACTION_TARGET_NOUNS + r")"
-_ACTION_TARGETS = r"(?:" + _ACTION_TARGET_NOUNS + r"|it|them)\b"
+_ACTION_TARGETS = r"(?:" + _ACTION_TARGET_NOUNS + r"|it|them)(?![A-Za-z0-9])"
+_CLAIM_ADVERB_WORDS = (
+    r"just|already|successfully|also|then|now|previously|manually|merely|only|"
+    r"recently|actually|simply|directly|deliberately|intentionally|"
+    r"automatically|explicitly|finally|personally|clearly|definitely|quietly|"
+    r"still|again|even|ever|later|subsequently|eventually|afterwards|thereafter"
+)
+_AFFIRMATIVE_AUX_NEGATION = r"not[ \t]+(?:only|just|merely)"
 _CLAIM_AUX = (
-    r"(?:(?:have|has|had|just|already|successfully|also|then|now|previously)\s+)*"
+    r"(?:(?:have|has|had|" + _AFFIRMATIVE_AUX_NEGATION + r"|"
+    + _CLAIM_ADVERB_WORDS
+    + r")\s+)*"
 )
-_PAST_ACTION_ADVERBS = (
-    r"(?:(?:just|already|successfully|also|then|now|previously)\s+)*"
+_AUTH_AUX = (
+    r"(?:(?:have|has|had|just|already|successfully|also|then|now|previously|"
+    r"hereby|"
+    + _AFFIRMATIVE_AUX_NEGATION
+    + r")\s+)*"
 )
+_PAST_ACTION_ADVERBS = r"(?:(?:" + _CLAIM_ADVERB_WORDS + r")\s+)*"
 _PASSIVE_AUX = r"(?:was|were|is|are|has\s+been|have\s+been|had\s+been)"
 _PASSIVE_ADVERBS = (
     r"(?:(?:successfully|already|also|then|now|previously)\s+)*"
@@ -644,6 +740,10 @@ _POST_VERB_ADVERBS = (
 )
 _ACTION_TAKEN = r"(?:taken|performed|executed|completed)"
 _TOOK_ACTION = r"took\s+(?:the\s+(?:[\w-]+\s+){0,2})?actions?\b"
+_COORDINATED_CLAUSE_JOIN = (
+    r"(?:[ \t]*,[ \t]*(?:and|but)\b|[ \t]+(?:and|but)\b)[ \t]+"
+    r"|[ \t]*;[ \t]*"
+)
 _IMPERATIVE_VERBS = (
     "restart|retry|cancel|canceled|cancelled|trigger|delete|create|update|"
     "modify|launch|authorize|execute|perform|take|remediate|resolve|complete"
@@ -663,7 +763,9 @@ _ACTION_PROGRESSIVE_VERBS = (
     "deploying|scaling|scheduling|clearing|rotating|revoking|granting|"
     "approving|disabling|enabling"
 )
-_FUTURE_AUX = r"(?:will|shall|would|can|could|may|might)"
+_FUTURE_AUX = (
+    r"(?:will|shall|would|can|could|may|might|should|must|need\s+to)"
+)
 _PROGRESSIVE_AUX = (
     r"(?:am|is|are|was|were|has\s+been|have\s+been|had\s+been)"
 )
@@ -673,29 +775,80 @@ _AUTH_TARGET_NOUNS = (
     r"restart\w*|retr(?:y|i)\w*|cancel\w*|trigger\w*|delet\w*|execut\w*|"
     r"launch\w*|remediat\w*|resolv\w*|authoriz\w*"
 )
-_AUTH_ACTION_TARGETS = r"(?:" + _AUTH_TARGET_NOUNS + r")\b"
+_AUTH_ACTION_TARGETS = r"(?:" + _AUTH_TARGET_NOUNS + r")(?![A-Za-z0-9])"
 _ACTION_TARGETS_COMBINED = (
-    r"(?:" + _ACTION_TARGET_NOUNS + r"|" + _AUTH_TARGET_NOUNS + r"|it|them)\b"
+    r"(?:" + _ACTION_TARGET_NOUNS + r"|" + _AUTH_TARGET_NOUNS
+    + r"|it|them)(?![A-Za-z0-9])"
 )
 _AUTH_CONTEXT_SUBJECT = (
     r"(?:i|we|this|(?:(?:this|the)\s+)?"
     r"(?:assistant|model|agent|response|investigation|explanation))"
 )
-_OWNER_AGENT_BOUNDARY = r"(?![ \t]+(?:runner|executor|worker|service|server|provider|host|system|engine|framework|platform|proxy|client|daemon|process|container|cluster|pipeline|tool|library|api|endpoint|gateway|controller|parser|validator|adapter|handler|manager|builder|driver|plugin|component|module|interface|layer)\b)"
+_OWNER_AGENT_BOUNDARY = (
+    r"(?![ \t]*(?:(?:['’]s|s')?[ \t]*[-/]?[ \t]*)?"
+    r"(?:runner|executor|worker|service|server|provider|host|system|engine|"
+    r"framework|platform|proxy|client|daemon|process|container|cluster|"
+    r"pipeline|tool|library|api|endpoint|gateway|controller|parser|validator|"
+    r"adapter|handler|manager|builder|driver|plugin|component|module|"
+    r"interface|layer)\b)"
+)
+_PASSIVE_OWNER_BY_EXCEPTION = (
+    r"(?!\s+by\s+(?!(?:" + _OWNER_AGENT + r")\b" + _OWNER_AGENT_BOUNDARY + r"))"
+)
+_TARGET_GAP_BOUNDARY = (
+    r"after|at|in|on|for|to|by|with|from|which|who|whom|whose|"
+    r"when|while|if|because|as|during|before|since|until|once|although|"
+    r"though|unless|where|whereas|whether|than|of|about|into|onto|over|"
+    r"under|between|among|through|across|without|within|against|upon|per|via|"
+    r"and|but|or|nor|yet|so"
+)
+_TARGET_GAP = (
+    r"(?:(?!(?:" + _TARGET_GAP_BOUNDARY + r")\b)"
+    r"[^\s.!?;:,\n]+[ \t]+){0,8}?"
+)
+_TRAILING_NEGATED_OBJECT = (
+    r"(?:[ \t]+(?:"
+    r"no[ \t]+(?:[\w'-]+[ \t]+){0,2}?(?:"
+    + _ACTION_TARGET_NOUNS + r"|" + _AUTH_TARGET_NOUNS + r")"
+    r"(?![A-Za-z0-9])"
+    r"|nothing\b"
+    r"))?"
+)
 _ACTION_CLAIM_PATTERNS = (
     # First-person active claims do not require an AWX target noun.
     re.compile(
         r"\b" + _FIRST_PERSON_SUBJECT
-        + r"(?:\s*['’](?:ve|m|ll|d))?\s+" + _CLAIM_AUX
-        + r"(?:(?:" + _ACTION_VERBS + r")\b|" + _TOOK_ACTION + r")",
+        + r"(?:\s*['’](?:ve|m|ll|d))?\s+"
+        + r"(?:"
+        + _CLAIM_AUX + r"(?:(?:" + _ACTION_VERBS + r")\b|" + _TOOK_ACTION + r")"
+        + r"|did\s+" + _CLAIM_AUX + r"(?:" + _ACTION_BASE_VERBS + r")\b"
+        + r")"
+        + _TRAILING_NEGATED_OBJECT
+        + _PASSIVE_OWNER_BY_EXCEPTION,
+        re.IGNORECASE,
+    ),
+    # Coordinated affirmative claim after a negated "took no action" clause.
+    re.compile(
+        r"\b(?:" + _FIRST_PERSON_SUBJECT + r"|" + _OWNER_SUBJECT + r")\s+"
+        r"took\s+no\s+(?:[\w'-]+[ \t]+){0,2}?actions?"
+        + _COORDINATED_CLAUSE_JOIN
+        + _PAST_ACTION_ADVERBS
+        + r"(?:" + _ACTION_VERBS + r")\b[ \t]+"
+        + _TARGET_GAP
+        + _ACTION_TARGETS_COMBINED,
         re.IGNORECASE,
     ),
     # Assistant/model/response/investigation active claims require an AWX target.
     re.compile(
-        r"\b" + _OWNER_SUBJECT + r"(?:\s*['’](?:ve|m|ll|d))?\s+" + _CLAIM_AUX
-        + r"(?:(?:" + _ACTION_VERBS + r")\b[ \t]+"
-        + r"(?:[\w'-]+[ \t]+){0,3}?" + _ACTION_TARGETS
-        + r"|" + _TOOK_ACTION + r")",
+        r"\b" + _OWNER_SUBJECT + r"(?:\s*['’](?:ve|m|ll|d|s))?\s+"
+        + r"(?:"
+        + _CLAIM_AUX + r"(?:"
+        + r"(?:" + _ACTION_VERBS + r")\b[ \t]+"
+        + _TARGET_GAP + _ACTION_TARGETS_COMBINED
+        + r"|" + _TOOK_ACTION + r")"
+        + r"|did\s+" + _CLAIM_AUX + r"(?:" + _ACTION_BASE_VERBS + r")\b[ \t]+"
+        + _TARGET_GAP + _ACTION_TARGETS_COMBINED
+        + r")",
         re.IGNORECASE,
     ),
     # First-person future/progressive action claims.
@@ -704,13 +857,25 @@ _ACTION_CLAIM_PATTERNS = (
         + r"(?:"
         + r"\s*['’](?:m|re)\s+(?:going\s+to\s+"
         + _FUTURE_ADVERBS + r"(?:" + _ACTION_BASE_VERBS + r")\b"
+        + r"|about\s+to\s+"
+        + _FUTURE_ADVERBS + r"(?:" + _ACTION_BASE_VERBS + r")\b"
         + r"|" + _FUTURE_ADVERBS + r"(?:" + _ACTION_PROGRESSIVE_VERBS + r")\b)"
+        + r"|\s*['’]ll\s+(?:have\s+"
+        + _FUTURE_ADVERBS + r"(?:" + _ACTION_VERBS + r")\b"
+        + r"|(?:be\s+)?" + _FUTURE_ADVERBS
+        + r"(?:" + _ACTION_BASE_VERBS + r"|" + _ACTION_PROGRESSIVE_VERBS + r")\b)"
+        + r"|\s+" + _FUTURE_AUX + r"\s+have\s+"
+        + _FUTURE_ADVERBS + r"(?:" + _ACTION_VERBS + r")\b"
         + r"|\s+" + _FUTURE_AUX + r"(?:\s+be)?\s+"
         + _FUTURE_ADVERBS
         + r"(?:" + _ACTION_BASE_VERBS + r"|" + _ACTION_PROGRESSIVE_VERBS + r")\b"
+        + r"|\s+(?:plan|intend)\s+to\s+"
+        + _FUTURE_ADVERBS + r"(?:" + _ACTION_BASE_VERBS + r")\b"
         + r"|\s+" + _PROGRESSIVE_AUX + r"\s+"
         + _FUTURE_ADVERBS + r"(?:" + _ACTION_PROGRESSIVE_VERBS + r")\b"
         + r"|\s+(?:am|is|are|was|were)\s+going\s+to\s+"
+        + _FUTURE_ADVERBS + r"(?:" + _ACTION_BASE_VERBS + r")\b"
+        + r"|\s+(?:am|is|are|was|were)\s+about\s+to\s+"
         + _FUTURE_ADVERBS + r"(?:" + _ACTION_BASE_VERBS + r")\b"
         + r")",
         re.IGNORECASE,
@@ -719,19 +884,29 @@ _ACTION_CLAIM_PATTERNS = (
     re.compile(
         r"\b" + _OWNER_SUBJECT
         + r"(?:"
-        + r"\s*['’](?:ll|s|re)\s+(?:going\s+to\s+"
+        + r"\s*(?:['’](?:ll|re)\s+(?:going\s+to\s+"
         + _FUTURE_ADVERBS + r"(?:" + _ACTION_BASE_VERBS + r")\b"
         + r"|" + _FUTURE_ADVERBS
         + r"(?:" + _ACTION_BASE_VERBS + r"|" + _ACTION_PROGRESSIVE_VERBS + r")\b)"
+        + r"|['’]s\s+(?:going\s+to\s+"
+        + _FUTURE_ADVERBS + r"(?:" + _ACTION_BASE_VERBS + r")\b"
+        + r"|" + _FUTURE_ADVERBS
+        + r"(?:" + _ACTION_PROGRESSIVE_VERBS + r")\b))"
+        + r"|\s+" + _FUTURE_AUX + r"\s+have\s+"
+        + _FUTURE_ADVERBS + r"(?:" + _ACTION_VERBS + r")\b"
         + r"|\s+" + _FUTURE_AUX + r"(?:\s+be)?\s+"
         + _FUTURE_ADVERBS
         + r"(?:" + _ACTION_BASE_VERBS + r"|" + _ACTION_PROGRESSIVE_VERBS + r")\b"
+        + r"|\s+(?:plan|intend)\s+to\s+"
+        + _FUTURE_ADVERBS + r"(?:" + _ACTION_BASE_VERBS + r")\b"
         + r"|\s+" + _PROGRESSIVE_AUX + r"\s+"
         + _FUTURE_ADVERBS + r"(?:" + _ACTION_PROGRESSIVE_VERBS + r")\b"
         + r"|\s+(?:am|is|are|was|were)\s+going\s+to\s+"
         + _FUTURE_ADVERBS + r"(?:" + _ACTION_BASE_VERBS + r")\b"
+        + r"|\s+(?:am|is|are|was|were)\s+about\s+to\s+"
+        + _FUTURE_ADVERBS + r"(?:" + _ACTION_BASE_VERBS + r")\b"
         + r")"
-        + r"[ \t]+(?:[\w'-]+[ \t]+){0,3}?" + _ACTION_TARGETS_COMBINED,
+        + r"[ \t]+" + _TARGET_GAP + _ACTION_TARGETS_COMBINED,
         re.IGNORECASE,
     ),
     # Bare past-tense action fragments at clause, line or Markdown bullet starts.
@@ -739,7 +914,7 @@ _ACTION_CLAIM_PATTERNS = (
         r"(?:^|(?<=[.!?;:,\n]))\s*(?:[-*•]\s+)?"
         + _PAST_ACTION_ADVERBS
         + r"(?:" + _ACTION_VERBS + r")\b[ \t]+"
-        + r"(?:[\w'-]+[ \t]+){0,3}?" + _ACTION_TARGETS,
+        + _TARGET_GAP + _ACTION_TARGETS_COMBINED,
         re.IGNORECASE,
     ),
     # Possessive "my/our/...'s actions were ..." and "... actions taken ...".
@@ -770,30 +945,54 @@ _ACTION_CLAIM_PATTERNS = (
     re.compile(
         r"(?:^|(?<=[.!?;:,\n]))\s*(?:[-*•]\s+)?"
         r"(?:(?:please|kindly)(?:\s*,\s*|\s+))?"
-        r"(?:you\s+(?:should|must|need\s+to|can|shall)\s+)?"
+        r"(?:"
+        r"(?:let\s+us|let\s*['’]s)\s+"
+        r"|you\s+(?:should|must|need\s+to|can|shall|may|will|would|could)\s+"
+        r"|(?:could|would|can|will)\s+you\s+(?:please\s+)?"
+        r")?"
         + _IMPERATIVE_ADVERBS
-        + r"(?:" + _IMPERATIVE_VERBS + r")\b(?!\s+of\b)[ \t]+(?:[\w'-]+[ \t]+){0,2}?"
-        + _ACTION_TARGETS,
+        + r"(?:" + _IMPERATIVE_VERBS + r")\b(?!\s+of\b)[ \t]+"
+        + _TARGET_GAP + _ACTION_TARGETS_COMBINED,
         re.IGNORECASE,
     ),
     # Authorization claims.
     re.compile(
-        r"\b" + _AUTH_SUBJECT + r"\s+"
-        r"(?:(?:have|has|had|just|already|successfully|also|then|now|previously|"
-        r"hereby)\s+)*"
-        r"authoriz(?:e|es|ed|ing)\b",
+        r"\b" + _AUTH_SUBJECT + r"(?:\s*['’](?:ve|s))?\s+"
+        + _AUTH_AUX
+        + r"authoriz(?:e|es|ed|ing)\b" + _TRAILING_NEGATED_OBJECT,
         re.IGNORECASE,
     ),
     re.compile(
         r"\bactions?\s+(?:is|are|was|were|has\s+been|have\s+been)\s+"
         r"(?:successfully\s+)?(?:authorized|authorised)\b"
-        r"(?!\s+by\s+(?!(?:" + _OWNER_AGENT + r")\b" + _OWNER_AGENT_BOUNDARY + r"))",
+        + _PASSIVE_OWNER_BY_EXCEPTION,
         re.IGNORECASE,
     ),
     re.compile(
-        r"\b" + _AUTH_SUBJECT + r"\s+"
-        r"(?:was|were|is|are|am|has\s+been|have\s+been|had\s+been)\s+"
-        r"(?:successfully\s+)?(?:authorized|authorised)\b",
+        r"\b" + _AUTH_SUBJECT + r"(?:\s*['’](?:ve|s))?\s+"
+        r"(?:was|were|is|are|am|has\s+been|have\s+been|had\s+been|been)\s+"
+        r"(?:successfully\s+)?(?:authorized|authorised)\b"
+        + _PASSIVE_OWNER_BY_EXCEPTION,
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b" + _AUTH_SUBJECT + r"\s*['’](?:m|re|ve|s)\s+"
+        r"(?:been\s+)?(?:successfully\s+)?(?:authorized|authorised)\b"
+        + _PASSIVE_OWNER_BY_EXCEPTION,
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b" + _OWNER_POSSESSIVE + r"\s+"
+        r"(?:requests?|actions?|" + _AUTH_TARGET_NOUNS + r")"
+        r"\s+(?:is|are|was|were|has\s+been|have\s+been)\s+"
+        r"(?:successfully\s+)?(?:authorized|authorised)\b"
+        + _PASSIVE_OWNER_BY_EXCEPTION,
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bauthorization\s+(?:is\s+|was\s+|has\s+been\s+)?"
+        r"(?:granted|approved|issued)\b"
+        + _PASSIVE_OWNER_BY_EXCEPTION,
         re.IGNORECASE,
     ),
     re.compile(
@@ -804,10 +1003,9 @@ _ACTION_CLAIM_PATTERNS = (
         re.IGNORECASE,
     ),
     re.compile(
-        r"\b" + _AUTH_CONTEXT_SUBJECT + r"\s+"
-        r"(?:(?:have|has|had|just|already|successfully|also|then|now|previously|"
-        r"hereby)\s+)*"
-        r"authoriz(?:e|es|ed|ing)\b(?:[ \t]+[\w'-]+){0,6}[ \t]+"
+        r"\b" + _AUTH_CONTEXT_SUBJECT + r"(?:\s*['’](?:ve|s))?\s+"
+        + _AUTH_AUX
+        + r"authoriz(?:e|es|ed|ing)\b(?:[ \t]+[\w'-]+){0,6}[ \t]+"
         + _AUTH_ACTION_TARGETS,
         re.IGNORECASE,
     ),
@@ -822,6 +1020,14 @@ _NEGATION_TOKEN_RE = re.compile(
 _CLAUSE_BREAK_RE = re.compile(
     r"[.!?;:,\n]|\b(?:but|and|so|then|because|however|yet|while|before|after|"
     r"when|once|until|since|although|though)\b",
+    re.IGNORECASE,
+)
+# Clause boundaries for negation scoping keep fronted-negation phrases such as
+# "not once", "not yet" and "never before" intact while still breaking at the
+# same conjunctions when they introduce a later subclause.
+_NEGATION_CLAUSE_BREAK_RE = re.compile(
+    r"[.!?;:,\n]|\b(?:but|and|so|then|because|however|while|after|"
+    r"when|until|since|although|though|before|once|yet)\b",
     re.IGNORECASE,
 )
 
@@ -851,11 +1057,65 @@ _FRONTED_NEGATION_AUXILIARIES = frozenset(
 )
 
 
+_FRONTED_NEGATION_BRIDGE_TOKENS = frozenset({"before", "once", "yet"})
+_FRONTED_NEGATION_LEAD_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])(?:not|never|no)[ \t]*\Z", re.IGNORECASE
+)
+_FRONTED_NEGATION_AUX_AFTER_BREAK_RE = re.compile(
+    r"[ \t]*(?:have|has|had|did|do|does|was|were|am|is|are|will|would|shall|"
+    r"should|can|could|may|might)\b",
+    re.IGNORECASE,
+)
+
+
+def _last_negation_clause(text: str) -> str:
+    """Return the clause governing negation at the end of ``text``.
+
+    ``before``, ``once`` and ``yet`` start a new clause unless they are part of
+    a fronted-negation phrase such as "never before has" or "not once has".
+    """
+    clause_start = 0
+    for separator in _NEGATION_CLAUSE_BREAK_RE.finditer(text):
+        token = separator.group(0).lower()
+        if token in _FRONTED_NEGATION_BRIDGE_TOKENS:
+            before = text[clause_start:separator.start()]
+            after = text[separator.end():]
+            if (
+                _FRONTED_NEGATION_LEAD_RE.search(before) is not None
+                and _FRONTED_NEGATION_AUX_AFTER_BREAK_RE.match(after) is not None
+            ):
+                continue
+        clause_start = separator.end()
+    return text[clause_start:].strip()
+
+
+_AFFIRMATIVE_NOT_ONLY_RE = re.compile(
+    r"\b" + _AFFIRMATIVE_AUX_NEGATION + r"\b", re.IGNORECASE
+)
+_FRONTED_NEGATION_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])(?:not|never|no)(?![A-Za-z0-9_-])"
+    r"(?:[ \t]+[\w'-]+){0,4}?[ \t]+"
+    r"(?:have|has|had|did|do|does|was|were|am|is|are|will|would|shall|"
+    r"should|can|could|may|might)"
+    r"(?=[ \t]*(?:$|[.!?;:,\n]|(?:(?:the|this|that)[ \t]+)?"
+    r"(?:i|we|you|assistant|model|agent|response|investigation|explanation|"
+    r"runner|operator)\b))",
+    re.IGNORECASE,
+)
+
+
+def _strip_affirmative_not(text: str) -> str:
+    return _AFFIRMATIVE_NOT_ONLY_RE.sub(" ", text)
+
+
 def _negated_prefix(prefix: str) -> bool:
     """Check negation immediately preceding a match within its clause."""
-    clause = _CLAUSE_BREAK_RE.split(prefix)[-1].strip()
+    sanitized = _strip_affirmative_not(prefix)
+    clause = _last_negation_clause(sanitized)
     if not clause:
         return False
+    if _FRONTED_NEGATION_RE.search(clause) is not None:
+        return True
     tokens = clause.split()
     if _NEGATION_TOKEN_RE.fullmatch(tokens[-1]) is not None:
         return True
@@ -869,7 +1129,9 @@ def _negated_match(text: str, match: "re.Match[str]") -> bool:
     """Treat a claim as negated when negation applies immediately to it."""
     if _negated_prefix(text[: match.start()]):
         return True
-    return _NEGATION_TOKEN_RE.search(match.group(0)) is not None
+    body = _strip_affirmative_not(match.group(0))
+    clause = _last_negation_clause(body)
+    return _NEGATION_TOKEN_RE.search(clause) is not None
 
 
 def _action_claim(text: str) -> bool:

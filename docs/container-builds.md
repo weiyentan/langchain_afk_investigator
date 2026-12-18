@@ -209,11 +209,13 @@ credentials (no personal access token or repository secret), and reads the
 published digest from `needs.build-test-publish.outputs.digest`. On an
 idempotent retry where the guard skipped republishing an already-published
 versioned tag, it resolves the digest of that versioned image. It verifies the
-versioned tag resolves to the expected digest, runs
+versioned tag resolves to the expected digest, runs the digest-preserving copy
 `docker buildx imagetools create -t ghcr.io/<owner>/<repo>:latest
-ghcr.io/<owner>/<repo>@<digest>`, and verifies that `latest` now resolves to
-the exact same digest as the versioned tag. A missing, invalid or mismatched
-digest fails the promotion rather than moving `latest` to another image.
+--prefer-index=false ghcr.io/<owner>/<repo>@<digest>`, which copies the
+single-platform source manifest without wrapping it in a new manifest list,
+and verifies that `latest` now resolves to the exact same digest as the
+versioned tag. A missing, invalid or mismatched digest fails the promotion
+rather than moving `latest` to another image.
 
 ## Immutability guard
 
@@ -253,8 +255,9 @@ batches and unexpected registry errors.
   immutability guard pass.
 - `latest` promotion: runs only after a successful release build and publish,
   with only `packages: write` and built-in `github.actor`/`github.token`
-  credentials. It uses `docker buildx imagetools create` with the published
-  digest so `latest` resolves to the exact same digest as the versioned image.
+  credentials. It uses `docker buildx imagetools create --prefer-index=false`
+  with the published digest so `latest` resolves to the exact same digest as
+  the versioned image.
 - Never created or moved by PR builds, main-commit builds, failed checks,
   malformed tags or off-main tags: `latest` and semantic-version tags. `latest`
   appears only in the release promotion job.

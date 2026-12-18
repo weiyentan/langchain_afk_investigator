@@ -56,11 +56,15 @@ Rejections are contract-valid error documents, never stack traces:
 | HTTP | `error.code` | `error.kind` | Cause |
 | --- | --- | --- | --- |
 | 400 | `invalid_request` | `rejection` | Malformed JSON, empty body, invalid UTF-8, duplicate JSON object keys, or non-standard constants. |
+| 404 | `not_found` | `error` | Unknown path or trailing-slash mismatch (redirects are disabled). Message is always `"Resource not found."`; the requested path is never reflected. |
+| 405 | `invalid_request` | `rejection` | Wrong HTTP method for an existing path (for example `GET /v1/investigations` or `POST /healthz`). Message is always `"Method not allowed."` with fixed `method`/`method_not_allowed` details. |
+| 413 | `invalid_request` | `rejection` | Request body exceeds 64 KiB (`MAX_REQUEST_BODY_BYTES`); fixed `body`/`body_too_large` detail. |
 | 422 | `invalid_request` | `rejection` | Body fails the request schema (missing, extra, wrong-type, empty or whitespace-containing `afk_run_id`), or unexpected query parameters are supplied. |
 | 500 | `internal_error` | `error` | Unexpected internal failure. Message is always `"Internal server error."`; no internal detail is exposed. |
 
-Missing, malformed or extra/ambiguous input makes zero Gateway requests. A
-caller cannot supply a Gateway URL, path, header or credentials.
+Missing, malformed or extra/ambiguous input, unknown paths and wrong methods make
+zero Gateway requests. A caller cannot supply a Gateway URL, path, header or
+credentials.
 
 ### `GET /healthz`
 
