@@ -1,10 +1,12 @@
 """Allowlisted, bounded, read-only supplemental AWX inspection.
 
-Two fixed inspections are approved: the Kubernetes ``cluster_overview`` query
+Three fixed inspections are approved: the Kubernetes ``cluster_overview`` query
 through read-only AWX job template #500 against an explicitly configured
-public-cluster context, and the OpenCode session-activity inspection through
+public-cluster context, the OpenCode session-activity inspection through
 read-only AWX job template #219 using a trusted configured database path and a
-proven session binding for the requested AFK run.  The model may name an
+proven session binding for the requested AFK run, and the OpenCode runner
+tmux/process inspection through read-only AWX job template #303 using the same
+proven session binding.  The model may name an
 allowlisted tool and optionally repeat its fixed query name; templates, URLs,
 targets, contexts, database paths, sessions, namespaces, commands and write
 operations never come from model input.  AWX job-event JSON is deterministically
@@ -42,8 +44,12 @@ CLUSTER_OVERVIEW_TOOL_NAME = "cluster_overview"
 OPENCODE_TEMPLATE_ID = 219
 OPENCODE_ACTIVITY_QUERY = "opencode_activity"
 OPENCODE_ACTIVITY_TOOL_NAME = "opencode_activity"
+OPENCODE_RUNNER_TEMPLATE_ID = 303
+OPENCODE_RUNNER_QUERY = "opencode_runner"
+OPENCODE_RUNNER_TOOL_NAME = "opencode_runner"
 MAX_SUPPLEMENTAL_CALLS = 3
 MAX_ACTIVITY_RECORDS = 50
+MAX_RUNNER_RECORDS = 50
 MAX_INSPECTION_EVIDENCE = 50
 MAX_ENVELOPE_WARNINGS = 20
 MAX_JOB_POLLS = 600
@@ -91,6 +97,19 @@ OPENCODE_COST_SUMMARY_FIELDS = (
     "total_tokens",
     "total_cost_usd",
 )
+OPENCODE_RUNNER_SESSION_STRING_FIELDS = ("name", "status", "state")
+OPENCODE_RUNNER_SESSION_NUMBER_FIELDS = ("windows", "panes", "clients")
+OPENCODE_RUNNER_SESSION_BOOLEAN_FIELDS = ("attached",)
+OPENCODE_RUNNER_PROCESS_STRING_FIELDS = ("name", "status", "state")
+OPENCODE_RUNNER_PROCESS_NUMBER_FIELDS = (
+    "cpu_percent",
+    "memory_percent",
+    "memory_mb",
+    "rss_kb",
+    "ppid",
+    "threads",
+    "elapsed_seconds",
+)
 
 
 @dataclass(frozen=True)
@@ -116,14 +135,24 @@ OPENCODE_ACTIVITY_ENTRY = InspectionAllowlistEntry(
     query=OPENCODE_ACTIVITY_QUERY,
     playbook="session_activity.yml",
 )
+OPENCODE_RUNNER_ENTRY = InspectionAllowlistEntry(
+    family="opencode_runner",
+    tool_name=OPENCODE_RUNNER_TOOL_NAME,
+    template_id=OPENCODE_RUNNER_TEMPLATE_ID,
+    query=OPENCODE_RUNNER_QUERY,
+    playbook="runner_inspection.yml",
+)
 INSPECTION_ALLOWLIST: Dict[str, InspectionAllowlistEntry] = {
     KUBERNETES_CLUSTER_OVERVIEW_ENTRY.tool_name: KUBERNETES_CLUSTER_OVERVIEW_ENTRY,
     OPENCODE_ACTIVITY_ENTRY.tool_name: OPENCODE_ACTIVITY_ENTRY,
+    OPENCODE_RUNNER_ENTRY.tool_name: OPENCODE_RUNNER_ENTRY,
 }
 
 
 def available_tool_specs(
-    include_cluster: bool = True, include_opencode: bool = False
+    include_cluster: bool = True,
+    include_opencode: bool = False,
+    include_opencode_runner: bool = False,
 ) -> List[Dict[str, Any]]:
     """Return model-facing metadata for configured approved tools."""
     specs: List[Dict[str, Any]] = []
@@ -167,6 +196,28 @@ def available_tool_specs(
                         "query": {
                             "type": "string",
                             "enum": [OPENCODE_ACTIVITY_QUERY],
+                        }
+                    },
+                },
+            }
+        )
+    if include_opencode_runner:
+        specs.append(
+            {
+                "name": OPENCODE_RUNNER_TOOL_NAME,
+                "description": (
+                    "Run the fixed read-only OpenCode runner tmux/process inspection "
+                    "through approved AWX job template #303 using the proven session "
+                    "binding for the requested AFK run. No target, template, session, "
+                    "command, flag or write options are accepted."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "query": {
+                            "type": "string",
+                            "enum": [OPENCODE_RUNNER_QUERY],
                         }
                     },
                 },
@@ -702,6 +753,272 @@ def normalize_opencode_activity_events(
     return evidence, assumed_now, _finalize_warnings(warnings), malformed, matched
 
 
+
+def _coerce_runner_bool(value: Any) -> Optional[str]:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return None
+
+
+def _runner_record_id(
+    record: Mapping[str, Any], keys: Tuple[str, ...], fallback: str
+) -> str:
+    for key in keys:
+        candidate = record.get(key)
+        if isinstance(candidate, bool):
+            continue
+        if isinstance(candidate, int):
+            if candidate >= 0:
+                return str(candidate)
+            continue
+        if isinstance(candidate, str) and _ACTIVITY_ID_RE.match(candidate):
+            return candidate
+    return fallback
+
+
+def normalize_opencode_runner_events(
+    afk_run_id: str,
+    execution_id: str,
+    session_id: str,
+    job_id: str,
+    base_url: str,
+    payload: Any,
+    now: Callable[[], str],
+) -> Tuple[List[Dict[str, Any]], str, List[str], bool, bool]:
+    """Normalize bounded AWX job-event JSON for template #303 tmux/process facts.
+
+    Returns ``(evidence, observed_at, warnings, partial_or_malformed, matched)``.
+    Only an allowlisted set of bounded session and process scalar fields is
+    copied; sensitive command arguments, command lines, environments, working
+    directories, raw event bodies, logs and credentials never enter output.
+    """
+    warnings: List[str] = []
+    fallback_time = _safe_now(now)
+    if not isinstance(payload, Mapping) or not isinstance(
+        payload.get("results"), list
+    ):
+        return [], fallback_time, ["AWX job-event data was malformed."], True, False
+
+    results = list(payload["results"])
+    malformed = False
+    if len(results) > MAX_EVENT_ROWS:
+        results = results[:MAX_EVENT_ROWS]
+        malformed = True
+        warnings.append("AWX job-event data was truncated.")
+
+    matched = False
+    latest_time: Optional[str] = None
+    latest_key: Optional[float] = None
+    runner_records: List[Tuple[str, str, str, str]] = []
+    seen_runner = set()
+    total_runner_records = 0
+    unsupported = False
+
+    for item in results:
+        if not isinstance(item, Mapping):
+            malformed = True
+            warnings.append("AWX job-event data was malformed.")
+            continue
+        if item.get("event") != "runner_on_ok":
+            continue
+        event_data = item.get("event_data")
+        if not isinstance(event_data, Mapping):
+            malformed = True
+            warnings.append("AWX job-event data was malformed.")
+            continue
+        if event_data.get("task") != OPENCODE_RUNNER_QUERY:
+            continue
+        result = event_data.get("res")
+        if not isinstance(result, Mapping):
+            malformed = True
+            warnings.append("AWX job-event data was malformed.")
+            continue
+        if (
+            result.get("query") != OPENCODE_RUNNER_QUERY
+            or result.get("session_id") != session_id
+        ):
+            malformed = True
+            warnings.append("Ignored AWX event for a different inspection scope.")
+            continue
+        matched = True
+        observed_at = _event_time(item) or fallback_time
+        observed_key = _timestamp_key(observed_at)
+        if observed_key is not None and (
+            latest_key is None or observed_key > latest_key
+        ):
+            latest_key = observed_key
+            latest_time = observed_at
+
+        record_groups = (
+            (
+                "session",
+                "sessions",
+                ("id", "session_id", "name"),
+                OPENCODE_RUNNER_SESSION_STRING_FIELDS,
+                OPENCODE_RUNNER_SESSION_NUMBER_FIELDS,
+                OPENCODE_RUNNER_SESSION_BOOLEAN_FIELDS,
+            ),
+            (
+                "process",
+                "processes",
+                ("pid", "id"),
+                OPENCODE_RUNNER_PROCESS_STRING_FIELDS,
+                OPENCODE_RUNNER_PROCESS_NUMBER_FIELDS,
+                (),
+            ),
+        )
+        for (
+            kind,
+            records_key,
+            id_keys,
+            string_fields,
+            number_fields,
+            boolean_fields,
+        ) in record_groups:
+            if records_key not in result:
+                raw_records: List[Any] = []
+            else:
+                raw_records = result.get(records_key)
+                if not isinstance(raw_records, list):
+                    malformed = True
+                    warnings.append("AWX job-event data was malformed.")
+                    raw_records = []
+                else:
+                    total_runner_records += len(raw_records)
+            for offset, record in enumerate(raw_records):
+                if not isinstance(record, Mapping):
+                    malformed = True
+                    warnings.append("AWX job-event data was malformed.")
+                    continue
+                record_id = _runner_record_id(
+                    record, id_keys, "{}-{:02d}".format(kind, offset)
+                )
+                fields: Dict[str, str] = {}
+                for name in string_fields:
+                    if name in record:
+                        value = _coerce_activity_string(record.get(name))
+                        if value is None:
+                            unsupported = True
+                        else:
+                            fields[name] = value
+                for name in number_fields:
+                    if name in record:
+                        value = _coerce_activity_number(record.get(name))
+                        if value is None:
+                            unsupported = True
+                        else:
+                            fields[name] = value
+                for name in boolean_fields:
+                    if name in record:
+                        value = _coerce_runner_bool(record.get(name))
+                        if value is None:
+                            unsupported = True
+                        else:
+                            fields[name] = value
+                record_observed_at = observed_at
+                raw_timestamp = record.get("timestamp", record.get("observed_at"))
+                if raw_timestamp is not None:
+                    if _is_valid_timestamp(raw_timestamp):
+                        record_observed_at = raw_timestamp
+                    else:
+                        unsupported = True
+                if not fields:
+                    malformed = True
+                    warnings.append("Ignored unsupported OpenCode runner records.")
+                    continue
+                fields_text = "; ".join(
+                    "{}={}".format(name, fields[name]) for name in sorted(fields)
+                )
+                signature = (kind, record_id, fields_text, record_observed_at)
+                if signature in seen_runner:
+                    continue
+                seen_runner.add(signature)
+                runner_records.append(signature)
+
+    if unsupported:
+        malformed = True
+        warnings.append("Ignored unsupported OpenCode runner records.")
+    if total_runner_records > MAX_RUNNER_RECORDS:
+        malformed = True
+        warnings.append("OpenCode runner output was truncated to 50 records.")
+    if len(runner_records) > MAX_RUNNER_RECORDS:
+        runner_records = runner_records[:MAX_RUNNER_RECORDS]
+        malformed = True
+        warnings.append("OpenCode runner output was truncated to 50 records.")
+
+    assumed_now = latest_time or fallback_time
+    job_link = build_job_url(base_url, job_id)
+
+    def _evidence(
+        evidence_id: str, observed_at: str, fact_value: str
+    ) -> Dict[str, Any]:
+        if len(fact_value) > MAX_FACT_VALUE_CHARS:
+            fact_value = fact_value[:MAX_FACT_VALUE_CHARS]
+        return {
+            "evidence_id": evidence_id,
+            "source": "awx",
+            "source_link": job_link,
+            "identity": {
+                "afk_run_id": afk_run_id,
+                "execution_id": execution_id,
+            },
+            "observed_at": observed_at,
+            "fact_kind": "inspection_result",
+            "fact_state": "established",
+            "fact_value": fact_value,
+        }
+
+    summary_items: List[Dict[str, Any]] = []
+    if matched and runner_records:
+        session_count = sum(
+            1 for kind, _id, _fields, _ts in runner_records if kind == "session"
+        )
+        process_count = sum(
+            1 for kind, _id, _fields, _ts in runner_records if kind == "process"
+        )
+        summary_items.append(
+            _evidence(
+                "ev-awx-inspection-{}-{}-runner-summary".format(
+                    OPENCODE_RUNNER_TEMPLATE_ID, job_id
+                ),
+                assumed_now,
+                "opencode_runner[{}].runner_summary: sessions={}; processes={}".format(
+                    session_id, session_count, process_count
+                ),
+            )
+        )
+
+    record_items: List[Dict[str, Any]] = []
+    for index, (kind, record_id, fields_text, record_observed_at) in enumerate(
+        runner_records
+    ):
+        record_items.append(
+            _evidence(
+                "ev-awx-inspection-{}-{}-{:02d}-{}".format(
+                    OPENCODE_RUNNER_TEMPLATE_ID, job_id, index, kind
+                ),
+                record_observed_at,
+                "opencode_runner[{}].{}[{}]: {}".format(
+                    session_id, kind, record_id, fields_text
+                ),
+            )
+        )
+
+    evidence = summary_items + record_items
+    if len(evidence) > MAX_INSPECTION_EVIDENCE:
+        evidence = evidence[:MAX_INSPECTION_EVIDENCE]
+        malformed = True
+        warnings.append(
+            "OpenCode runner evidence was truncated to the shared 50-record cap."
+        )
+    if not evidence and not malformed:
+        if matched:
+            warnings.append("AWX job events contained no opencode_runner records.")
+        else:
+            warnings.append("AWX job events contained no opencode_runner result.")
+    return evidence, assumed_now, _finalize_warnings(warnings), malformed, matched
+
+
 def _accepts_keyword(func: Any, name: str) -> bool:
     try:
         signature = inspect.signature(func)
@@ -804,20 +1121,31 @@ class AwxInspectionAdapter:
         )
 
     @property
+    def opencode_runner_available(self) -> bool:
+        return bool(self._client is not None and self._base_url is not None)
+
+    @property
     def available(self) -> bool:
-        return self.cluster_overview_available or self.opencode_activity_available
+        return (
+            self.cluster_overview_available
+            or self.opencode_activity_available
+            or self.opencode_runner_available
+        )
 
     def is_tool_available(self, tool_name: Any) -> bool:
         if tool_name == CLUSTER_OVERVIEW_TOOL_NAME:
             return self.cluster_overview_available
         if tool_name == OPENCODE_ACTIVITY_TOOL_NAME:
             return self.opencode_activity_available
+        if tool_name == OPENCODE_RUNNER_TOOL_NAME:
+            return self.opencode_runner_available
         return False
 
     def available_tool_specs(self) -> List[Dict[str, Any]]:
         return available_tool_specs(
             include_cluster=self.cluster_overview_available,
             include_opencode=self.opencode_activity_available,
+            include_opencode_runner=self.opencode_runner_available,
         )
 
     @property
@@ -1070,6 +1398,8 @@ class AwxInspectionAdapter:
         afk_run_id: str,
         execution_bindings: Optional[List[Mapping[str, Any]]],
         evidence: Optional[List[Mapping[str, Any]]],
+        *,
+        label: str = "OpenCode activity",
     ) -> Tuple[Optional[str], Optional[str], Optional[str]]:
         bindings = execution_bindings if isinstance(execution_bindings, list) else []
         matching: List[Mapping[str, Any]] = []
@@ -1086,13 +1416,14 @@ class AwxInspectionAdapter:
         if not matching:
             if foreign:
                 warning = (
-                    "OpenCode activity session binding referenced a different "
-                    "AFK run."
+                    "{} session binding referenced a different AFK run.".format(
+                        label
+                    )
                 )
             else:
                 warning = (
-                    "OpenCode activity session binding was not established for "
-                    "the requested AFK run."
+                    "{} session binding was not established for "
+                    "the requested AFK run.".format(label)
                 )
             return None, None, warning
         evidence_by_id: Dict[str, Mapping[str, Any]] = {}
@@ -1109,16 +1440,24 @@ class AwxInspectionAdapter:
             if not isinstance(execution_id, str) or not _JOB_ID_RE.match(
                 execution_id
             ):
-                return None, None, "OpenCode activity session binding was not proven."
+                return (
+                    None,
+                    None,
+                    "{} session binding was not proven.".format(label),
+                )
             if session_id is None:
-                return None, None, "OpenCode activity session binding was not proven."
+                return (
+                    None,
+                    None,
+                    "{} session binding was not proven.".format(label),
+                )
             if isinstance(evidence, list):
                 evidence_ids = binding.get("evidence_ids")
                 if not isinstance(evidence_ids, list) or not evidence_ids:
                     return (
                         None,
                         None,
-                        "OpenCode activity session binding was not proven.",
+                        "{} session binding was not proven.".format(label),
                     )
                 linked = False
                 for evidence_id in evidence_ids:
@@ -1139,11 +1478,15 @@ class AwxInspectionAdapter:
                     return (
                         None,
                         None,
-                        "OpenCode activity session binding was not proven.",
+                        "{} session binding was not proven.".format(label),
                     )
             targets.add((execution_id, session_id))
         if len(targets) != 1:
-            return None, None, "OpenCode activity session binding was ambiguous."
+            return (
+                None,
+                None,
+                "{} session binding was ambiguous.".format(label),
+            )
         execution_id, session_id = next(iter(targets))
         return execution_id, session_id, None
 
@@ -1202,6 +1545,85 @@ class AwxInspectionAdapter:
                 afk_run_id=afk_run_id,
                 execution_id=execution_id,
                 database_path=self._opencode_database_path,
+                session_id=session_id,
+                job_id=job_id,
+                base_url=self._base_url,
+                payload=events_payload,
+                now=lambda: _safe_now(self._now),
+            )
+        )
+        if evidence_items:
+            status = "partial" if malformed else "ok"
+        else:
+            status = "error" if malformed else "unavailable"
+        terminal_failure = ("failed", "error", "canceled", "cancelled", "timed_out")
+        if status_value in terminal_failure:
+            warnings.append("AWX inspection job did not complete successfully.")
+            status = "partial" if evidence_items else "error"
+        return InspectionEnvelope(
+            status=status,
+            target=target,
+            observed_at=observed_at,
+            evidence=evidence_items,
+            warnings=warnings,
+        )
+
+    async def inspect_opencode_runner(
+        self,
+        afk_run_id: str,
+        *,
+        execution_bindings: Optional[List[Mapping[str, Any]]] = None,
+        evidence: Optional[List[Mapping[str, Any]]] = None,
+        budget: Optional[RequestBudget] = None,
+        deadline_at: Optional[float] = None,
+    ) -> InspectionEnvelope:
+        now = lambda: _safe_now(self._now)
+        if not self.opencode_runner_available or budget is None:
+            return InspectionEnvelope(
+                status="unavailable",
+                target="unconfigured",
+                observed_at=now(),
+                evidence=[],
+                warnings=["OpenCode runner inspection is not configured."],
+            )
+        execution_id, session_id, binding_warning = self._prove_activity_binding(
+            afk_run_id,
+            execution_bindings,
+            evidence,
+            label="OpenCode runner",
+        )
+        if (
+            binding_warning is not None
+            or session_id is None
+            or execution_id is None
+        ):
+            warning = binding_warning or (
+                "OpenCode runner session binding was not proven."
+            )
+            return InspectionEnvelope(
+                status="error" if "ambiguous" in warning else "unavailable",
+                target="unproven",
+                observed_at=now(),
+                evidence=[],
+                warnings=[warning],
+            )
+        entry = INSPECTION_ALLOWLIST[OPENCODE_RUNNER_TOOL_NAME]
+        target = session_id
+        extra_vars = {
+            "query": entry.query,
+            "session_id": session_id,
+        }
+        result, error = await self._execute_inspection_job(
+            entry, extra_vars, now, budget, deadline_at, target
+        )
+        if error is not None:
+            return error
+        assert result is not None
+        job_id, status_value, events_payload = result
+        evidence_items, observed_at, warnings, malformed, _matched = (
+            normalize_opencode_runner_events(
+                afk_run_id=afk_run_id,
+                execution_id=execution_id,
                 session_id=session_id,
                 job_id=job_id,
                 base_url=self._base_url,

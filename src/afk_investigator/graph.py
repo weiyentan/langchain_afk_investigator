@@ -46,6 +46,7 @@ from .inspection import (
     CLUSTER_OVERVIEW_TOOL_NAME,
     MAX_SUPPLEMENTAL_CALLS,
     OPENCODE_ACTIVITY_TOOL_NAME,
+    OPENCODE_RUNNER_TOOL_NAME,
     AwxInspectionAdapter,
     InspectionEnvelope,
     validate_tool_arguments,
@@ -62,7 +63,11 @@ TOOL_FETCH_AWX_JOBS = "fetch_awx_jobs"
 # Required baseline collection runs before model-directed work; the only
 # model-selectable tools are the fixed, allowlisted inspection families.
 ALLOWED_TOOL_NAMES: frozenset = frozenset(
-    (CLUSTER_OVERVIEW_TOOL_NAME, OPENCODE_ACTIVITY_TOOL_NAME)
+    (
+        CLUSTER_OVERVIEW_TOOL_NAME,
+        OPENCODE_ACTIVITY_TOOL_NAME,
+        OPENCODE_RUNNER_TOOL_NAME,
+    )
 )
 
 INVESTIGATION_PROVIDER_ENV = "AFK_INVESTIGATION_PROVIDER"
@@ -1379,6 +1384,16 @@ class GraphInvestigator:
             if tool_name == OPENCODE_ACTIVITY_TOOL_NAME:
                 envelope = (
                     await self._inspection_adapter.inspect_opencode_activity(
+                        state["afk_run_id"],
+                        execution_bindings=bindings,
+                        evidence=evidence,
+                        budget=state["budget"],
+                        deadline_at=float(state.get("graph_deadline_at", 0.0)),
+                    )
+                )
+            elif tool_name == OPENCODE_RUNNER_TOOL_NAME:
+                envelope = (
+                    await self._inspection_adapter.inspect_opencode_runner(
                         state["afk_run_id"],
                         execution_bindings=bindings,
                         evidence=evidence,

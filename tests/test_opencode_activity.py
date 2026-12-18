@@ -313,7 +313,8 @@ def test_opencode_activity_uses_template_219_trusted_db_and_proven_session(caplo
     assert len(model.inputs) == 2
     first_payload, second_payload = model.inputs
     assert [tool_item["name"] for tool_item in first_payload["available_tools"]] == [
-        "opencode_activity"
+        "opencode_activity",
+        "opencode_runner",
     ]
     assert second_payload["tool_calls_used"] == 1
     envelope = second_payload["tool_results"][0]
@@ -413,7 +414,8 @@ def test_unapproved_opencode_activity_tools_arguments_and_parameters_are_rejecte
     assert awx.launch_calls == []
     assert len(model.inputs) == 1
     assert [item["name"] for item in model.inputs[0]["available_tools"]] == [
-        "opencode_activity"
+        "opencode_activity",
+        "opencode_runner",
     ]
     assert body["summary"]["status"] == "unavailable"
     assert body["summary"]["failure"]["code"] == "tool_call_rejected"
@@ -433,7 +435,9 @@ def test_opencode_activity_requires_configured_trusted_database_path(database_pa
     assert response.status_code == 200
     body = response.json()
     assert validate_document(body) == "response"
-    assert model.inputs[0]["available_tools"] == []
+    assert [item["name"] for item in model.inputs[0]["available_tools"]] == [
+        "opencode_runner"
+    ]
     assert awx.launch_calls == []
     assert body["summary"]["failure"]["code"] == "tool_call_rejected"
     assert body["decision"]["category"] == "no_failure_detected"
@@ -818,6 +822,7 @@ def test_shared_three_call_limit_across_inspection_families():
     assert [item["name"] for item in model.inputs[0]["available_tools"]] == [
         "cluster_overview",
         "opencode_activity",
+        "opencode_runner",
     ]
     assert body["summary"]["status"] == "unavailable"
     assert body["summary"]["failure"]["code"] == "tool_call_rejected"

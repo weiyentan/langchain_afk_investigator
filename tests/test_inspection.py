@@ -314,7 +314,8 @@ def test_cluster_overview_uses_approved_template_normalizes_events_and_redacts(c
     assert len(model.inputs) == 2
     first_payload, second_payload = model.inputs
     assert [tool_item["name"] for tool_item in first_payload["available_tools"]] == [
-        "cluster_overview"
+        "cluster_overview",
+        "opencode_runner",
     ]
     assert second_payload["tool_calls_used"] == 1
     assert len(second_payload["tool_results"]) == 1
@@ -401,7 +402,8 @@ def test_unapproved_tools_arguments_templates_and_writes_are_rejected(tool_name,
     assert awx.launch_calls == []
     assert len(model.inputs) == 1
     assert [item["name"] for item in model.inputs[0]["available_tools"]] == [
-        "cluster_overview"
+        "cluster_overview",
+        "opencode_runner",
     ]
     assert body["summary"]["status"] == "unavailable"
     assert body["summary"]["failure"]["code"] == "tool_call_rejected"
@@ -742,7 +744,9 @@ def test_cluster_overview_tool_unavailable_without_configured_cluster_context():
     assert response.status_code == 200
     body = response.json()
     assert validate_document(body) == "response"
-    assert model.inputs[0]["available_tools"] == []
+    assert [item["name"] for item in model.inputs[0]["available_tools"]] == [
+        "opencode_runner"
+    ]
     assert awx.launch_calls == []
     assert body["summary"]["failure"]["code"] == "tool_call_rejected"
     assert body["decision"]["category"] == "no_failure_detected"

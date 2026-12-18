@@ -63,13 +63,15 @@ def build_job_url(base_url: str, job_id: str) -> str:
     return "{}/api/v2/jobs/{}/".format(base_url, _encode_segment(job_id))
 
 
-APPROVED_INSPECTION_TEMPLATE_IDS = frozenset((219, 500))
+APPROVED_INSPECTION_TEMPLATE_IDS = frozenset((219, 303, 500))
 APPROVED_INSPECTION_QUERIES = {
     219: frozenset(("opencode_activity",)),
+    303: frozenset(("opencode_runner",)),
     500: frozenset(("cluster_overview",)),
 }
 APPROVED_INSPECTION_EXTRA_VARS = {
     219: frozenset(("query", "database_path", "session_id")),
+    303: frozenset(("query", "session_id")),
     500: frozenset(("query", "cluster_context")),
 }
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
@@ -613,6 +615,12 @@ class AwxClient:
                 or validate_inspection_session_id(
                     extra_vars.get("session_id")
                 )
+                is None
+            ):
+                raise AwxInspectionError("unapproved_template")
+        elif template_id == 303:
+            if (
+                validate_inspection_session_id(extra_vars.get("session_id"))
                 is None
             ):
                 raise AwxInspectionError("unapproved_template")

@@ -240,7 +240,7 @@ def test_api_graph_collects_required_baseline_before_model_and_returns_cited_sum
     assert "ev-awx-job-101" in {
         item["evidence_id"] for item in model.inputs[0]["evidence"]
     }
-    assert model.inputs[0]["available_tools"] == []
+    assert [item["name"] for item in model.inputs[0]["available_tools"]] == ["opencode_runner"]
     assert all(
         item.get("source_link", "").startswith("https://")
         for item in model.inputs[0]["evidence"]
@@ -325,7 +325,7 @@ def test_graph_model_tool_request_is_rejected_without_extra_awx_lookup():
     assert validate_document(body) == "response"
     assert awx.calls == 1
     assert len(model.inputs) == 1
-    assert model.inputs[0]["available_tools"] == []
+    assert [item["name"] for item in model.inputs[0]["available_tools"]] == ["opencode_runner"]
     assert body["summary"]["status"] == "unavailable"
     assert body["summary"]["failure"]["code"] == "tool_call_rejected"
     assert body["summary"]["findings"] == []
@@ -884,7 +884,7 @@ def test_issue19_required_baseline_collected_before_model_for_all_model_behavior
             assert "ev-awx-job-101" in {
                 item["evidence_id"] for item in model.inputs[0]["evidence"]
             }, name
-            assert model.inputs[0]["available_tools"] == [], name
+            assert [item["name"] for item in model.inputs[0]["available_tools"]] == ["opencode_runner"], name
         fields = _deterministic_fields(body)
         if baseline is None:
             baseline = fields

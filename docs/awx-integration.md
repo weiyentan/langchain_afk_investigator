@@ -42,7 +42,15 @@ the adapter may issue `POST <base>/api/v2/job_templates/219/launch/` only with
 the fixed `opencode_activity` query, the configured trusted `database_path`
 extra var, and a `session_id` proven from the requested run's established
 execution bindings (matching baseline evidence), followed by the same status and
-bounded event reads; the model never supplies the database path or session.
+bounded event reads; the model never supplies the database path or session. For
+the OpenCode runner, the adapter may issue `POST
+<base>/api/v2/job_templates/303/launch/` only with the fixed `opencode_runner`
+query and a `session_id` proven from the requested run's established execution
+bindings (matching baseline evidence), followed by the same status and bounded
+event reads; the model never supplies a target, session, process identifier,
+command or flag. No additional runtime variable is required beyond the
+configured AWX base URL and token; template #303 defines the fixed read-only
+runner target inventory.
 
 ## Runtime configuration
 

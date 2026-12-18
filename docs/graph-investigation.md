@@ -10,10 +10,13 @@
 > activity family (`opencode_activity`) through read-only AWX template #219 and
 > its `session_activity.yml` playbook, pinned to `AFK_AWX_OPENCODE_DATABASE_PATH`
 > and a proven session binding for the requested AFK run, normalized into
-> bounded activity and cost summary evidence. OpenCode runner and FastAPI
-> gateway inspection families remain follow-up implementation work. The existing
-> `POST /v1/investigations` endpoint and `{"afk_run_id": "..."}` request shape
-> remain unchanged.
+> bounded activity and cost summary evidence. Issue #22 adds the OpenCode runner
+> family (`opencode_runner`) through read-only AWX template #303 and its
+> read-only tmux/process `runner_inspection.yml` playbook, pinned to a proven
+> session binding for the requested AFK run and normalized into bounded session
+> and process facts. The FastAPI gateway inspection family remains follow-up
+> implementation work. The existing `POST /v1/investigations` endpoint and
+> `{"afk_run_id": "..."}` request shape remain unchanged.
 
 ## Boundary and verdict invariance
 
@@ -235,6 +238,32 @@ job-event JSON; live AWX launches are not part of normal CI.
   and AWX source links. Rules ignore informational `inspection_result` evidence.
 - Tests use the offline API-level graph harness with scripted models, fake AWX
   clients and `tests/fixtures/awx/job_events_opencode_activity.json`.
+
+## OpenCode runner implementation notes
+
+- The allowlisted tool `opencode_runner` is exposed whenever AWX supplemental
+  inspection is configured (client and valid base URL). The model may pass `{}`
+  or `{"query": "opencode_runner"}`; any template, playbook, target, session,
+  process ID, command, flag or write argument is rejected before any AWX launch.
+- The adapter requires an established execution binding for the requested
+  `afk_run_id` whose referenced baseline AWX evidence matches the binding's
+  execution identity and that identifies exactly one proven session. Missing,
+  ambiguous or foreign bindings are rejected with a sanitized envelope warning
+  and no AWX launch.
+- Only template #303 with the fixed `query` and proven `session_id` extra vars
+  is launched, within the shared 3-call limit, 180-second graph hard deadline
+  and 50-record response cap. Forced task results are matched on query and
+  session.
+- Session and process records are normalized using allowlists of bounded scalar
+  fields (session name/status/state/attached/window/panel/client counts; process
+  name/status/state/PID/CPU/memory/RSS/threads/parent/elapsed metrics).
+  Sensitive command arguments, command lines, environments, working
+  directories, raw logs, stdout, credentials and raw event bodies are ignored.
+  Output is capped at 50 session/process records and total inspection evidence
+  at 50 records, with deterministic runner summary evidence and AWX source
+  links. Rules ignore informational `inspection_result` evidence.
+- Tests use the offline API-level graph harness with scripted models, fake AWX
+  clients and `tests/fixtures/awx/job_events_opencode_runner.json`.
 
 ## Required test coverage
 
