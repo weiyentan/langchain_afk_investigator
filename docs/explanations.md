@@ -10,8 +10,10 @@ uncertainties, cannot authorize action and has no tools or write access.
 The bounded LangGraph investigation model introduced in issue #13 is separate:
 it reuses the same provider normalization and runtime base URL/API key patterns
 but is configured independently through `AFK_INVESTIGATION_PROVIDER` and
-`AFK_INVESTIGATION_MODEL`, and may invoke only the read-only `fetch_awx_jobs`
-tool while drafting the advisory `summary` (`docs/graph-investigation.md`).
+`AFK_INVESTIGATION_MODEL`. Required baseline Gateway and configured AWX
+evidence is gathered deterministically before it runs; the model may request
+only allowlisted, narrowly scoped, read-only supplemental AWX job templates
+while drafting the advisory `summary` (`docs/graph-investigation.md`).
 
 The deterministic response is computed and validated first. The explanation is
 attached afterwards to the contract's optional `explanation` slot; API responses
@@ -111,10 +113,12 @@ Failure codes: `not_configured`, `invalid_configuration`,
 
 ## Shared deadline and fallback flow
 
-1. Evidence is gathered (Gateway/AWX concurrently on the deterministic path, or
-   through the bounded LangGraph loop when an investigation model is
-   configured), the deterministic `decision` and `failure_stage` are computed
-   from the rules and the response is validated.
+1. Required baseline evidence is gathered deterministically from Gateway and,
+   when configured, AWX before any model-directed work. When an investigation
+   model is configured, the bounded LangGraph loop may request allowlisted
+   supplemental read-only AWX inspections within its limits. The deterministic
+   `decision` and `failure_stage` are computed from the baseline rules and the
+   response is validated.
 2. If an explanation generator is configured, it receives a deep copy of that
    deterministic response plus the same `RequestBudget` created when the
    request was accepted. It never receives a fresh deadline. When no provider
@@ -187,9 +191,9 @@ statuses or action claims. Untrusted output is additionally checked:
 The generator returns only the explanation text; deterministic fields,
 evidence, source states, uncertainties and bindings are never taken from model
 output. `advisory_only` remains `true`, `authorizes_action` remains `false`
-and the service has no AFK/AWX write path and grants the explanation model no
-tools (the separate bounded graph model may invoke only the read-only
-`fetch_awx_jobs` tool).
+and the service has no AFK, AWX or Kubernetes mutation, remediation or recovery
+path and grants the explanation model no tools (the separate bounded graph
+model may request only allowlisted read-only supplemental AWX job templates).
 
 ## Tests
 

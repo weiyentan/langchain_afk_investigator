@@ -2,27 +2,36 @@
 
 Issue #3 extends the one-run investigation with read-only AWX job and execution
 evidence. The service still gathers the Gateway evidence documented in
-`docs/gateway-integration.md`, merges optional AWX evidence with it, and lets
-only the deterministic rule table in `src/afk_investigator/rules.py` select
-`decision` and `failure_stage`. When no explanation runtime configuration is
-supplied, responses include a structured `unknown`/`not_configured` explanation
-state (`docs/explanations.md`); an explanation can never change AWX-facing
-decisions or authorize AWX action.
+`docs/gateway-integration.md`, merges configured AWX job evidence with it as
+part of the required baseline, and lets only the deterministic rule table in
+`src/afk_investigator/rules.py` select `decision` and `failure_stage`. When no
+explanation runtime configuration is supplied, responses include a structured
+`unknown`/`not_configured` explanation state (`docs/explanations.md`); an
+explanation can never change AWX-facing decisions or authorize AWX action.
 
-On the deterministic path (no investigation model configured), optional AWX
-evidence is gathered eagerly alongside Gateway evidence. When an investigation
-model is configured, issue #13 exposes this same AWX lookup only as the
-model-selected read-only `fetch_awx_jobs` tool inside the bounded LangGraph
-loop; the model may skip AWX entirely, tool calls are capped at 3 and bounded
-by the shared deadline and graph hard cap, and on model failure AWX is fetched
-deterministically if it was not already fetched so deterministic fields match
-the baseline (`docs/graph-investigation.md`). The response `summary` is
-advisory and never changes deterministic fields.
+Required AWX job evidence is gathered deterministically alongside Gateway
+evidence as part of the required baseline, regardless of whether an
+investigation model is configured. This baseline collection issues one `GET`
+per configured investigation and cannot be skipped by model choice,
+unavailability or failure; the deterministic rules produce `decision` and
+`failure_stage` from the baseline independently of the model. The response
+`summary` is advisory and never changes deterministic fields.
 
-The AWX lookup is strictly read-only: each lookup issues one HTTP `GET` to a
-job-list endpoint, never follows redirects, ignores environment proxies, and
-has no code path to launch, retry, cancel, edit, create or delete an AWX job,
-workflow, template or any other AWX resource.
+On top of that baseline, the approved issue #17 architecture lets LangGraph
+request only allowlisted, narrowly scoped, read-only supplemental AWX job
+templates (at most 3 calls, within the shared request budget and 180-second
+hard deadline, capped at 50 evidence records). AWX job-event JSON is
+normalized into existing evidence contracts, and missing templates, malformed
+or unavailable event data, timeouts and tool failures are informational or
+partial (`docs/graph-investigation.md`). Supplemental inspections never replace
+or alter required baseline evidence.
+
+The baseline AWX lookup is strictly read-only: each lookup issues one HTTP
+`GET` to a job-list endpoint, never follows redirects, ignores environment
+proxies, and has no code path to launch, retry, cancel, edit, create or delete
+an AWX job, workflow, template or any other AWX resource. Supplemental
+inspections are limited to the approved read-only job templates and have no
+remediation, mutation or recovery path.
 
 ## Runtime configuration
 
@@ -69,11 +78,14 @@ Accept: application/json
   path, header, credential or write verb.
 - Redirect responses are not followed and environment proxies are ignored, so
   the bearer token cannot be forwarded to another location.
-- Without an investigation model the deterministic service performs one AWX
-  lookup per configured investigation. With an investigation model, the
-  read-only `fetch_awx_jobs` tool may perform at most 3 AWX lookups per
-  investigation (one per tool call, or the deterministic fallback only when
-  AWX was not already fetched).
+- The deterministic service performs one AWX job-evidence lookup per
+  configured investigation as required baseline evidence, regardless of
+  whether an investigation model is configured or what the model requests.
+- Supplemental AWX inspections are separate from this baseline lookup: the
+  model may request at most 3 allowlisted read-only AWX job templates per
+  investigation, within the shared request budget, 180-second hard deadline
+  and 50 evidence-record cap. AWX job-event JSON is normalized into existing
+  evidence contracts (`docs/graph-investigation.md`).
 - The assumed single-page list response shape (no pagination `next` link is
   followed in this slice) is:
 
@@ -230,10 +242,12 @@ transports; no live credentials are used.
   AWX client exceptions, runtime env configuration, gateway-only compatibility,
   repeatability, contract validation via the reusable validator and token
   redaction in responses/logs.
-- `tests/test_graph.py` covers the offline API-level bounded graph loop with a
-  fake AWX tool: model-selected AWX lookup, the 3-call limit, the 50-evidence
-  cap, credential/raw-body/exception redaction and deterministic AWX fallback
-  on model failure.
+- The follow-up issue #17 implementation updates `tests/test_graph.py` to
+  cover the offline API-level bounded graph loop with fake Gateway/AWX clients:
+  deterministic required baseline evidence, verdict invariance, allowlisted
+  supplemental AWX job-event normalization, the 3-call/180-second/50-record
+  limits, partial/error statuses, credential/raw-body/exception redaction and
+  model fallback.
 
 ```bash
 python3 -m pytest -q

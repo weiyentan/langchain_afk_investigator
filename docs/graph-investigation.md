@@ -1,125 +1,188 @@
 # Bounded LangGraph Investigation
 
-Issue #13 adds a bounded, read-only LangGraph model/tool loop to
-`POST /v1/investigations` without changing the endpoint or the
-`{"afk_run_id": "..."}` request shape. The deterministic rule table remains
-authoritative for `decision` and `failure_stage` (ADR 0001/0002); the model
-only selects narrowly scoped read-only evidence tools and drafts the advisory
-structured summary.
+> **Status:** This document records the approved target architecture from issue
+> #17 (child context for issue #16), prepared documentation-first. The current
+> code on `main` remains the issue #13 implementation until the follow-up
+> implementation lands. The existing `POST /v1/investigations` endpoint and
+> `{"afk_run_id": "..."}` request shape remain unchanged.
 
-## Graph and per-request state
+## Boundary and verdict invariance
 
-`src/afk_investigator/graph.py` defines a LangGraph `StateGraph` with four
-nodes:
+The deterministic Python rules in `src/afk_investigator/rules.py` remain
+authoritative for `decision.category`, `decision.recommended_action` and
+`failure_stage`. Required baseline evidence is collected deterministically
+before any model-directed work; LangGraph only requests allowlisted, narrowly
+scoped, read-only supplemental AWX inspections and drafts the advisory
+`summary`.
 
-1. `gather_gateway` — always queries the configured Gateway first (required
-   Gateway evidence) using the existing read-only `GatewayClient` mapping.
-2. `model_decide` — sends the model only a sanitized evidence projection and
-   chooses either a read-only tool call or a final structured summary.
-3. `run_tools` — executes only the `fetch_awx_jobs` read-only tool through the
-   configured `AwxClient` (single GET, no redirects, no mutations), bounded by
-   the shared deadline.
-4. `finalize` — bounds evidence/references and marks the summary unavailable
-   on model failure, falling back to the deterministic investigation.
+For the same baseline evidence, model availability, model failure or timeout,
+or the model's choice to request or skip supplemental inspections cannot change
+the official deterministic decision or failure stage. Missing, incomplete,
+unavailable, timed-out or no-match required sources remain explicit source
+states and uncertainties; the investigator never infers a clean outcome from
+an omitted or incomplete required source. Supplemental findings remain advisory
+unless a separately defined deterministic rule and evidence acquisition policy
+explicitly makes them authoritative.
 
-The graph is compiled per request with fresh in-memory state and **no
-checkpointer**, persistence or cross-request state. Existing deterministic
-investigations without a configured investigation model continue to gather
-Gateway/AWX concurrently and return the deterministic response with a
-structured `not_configured` unavailable summary.
+## Required baseline collection
 
-## Model and tool limits
+Before model selection:
+
+1. Gateway evidence is gathered with the existing read-only `GatewayClient`.
+2. When AWX is configured, the existing read-only AWX job lookup and proven
+   execution bindings are gathered deterministically for the requested
+   `afk_run_id`, regardless of model availability, tool choice or failure. When
+   AWX is not configured, baseline collection remains Gateway-only.
+3. The deterministic rules evaluate the baseline evidence and produce the
+   official decision and failure stage even if no model is configured or model
+   generation fails, times out or is rejected.
+
+Required collection runs under the single shared request deadline, preserving
+partial evidence and explicit `unavailable`, `no match`, `timed out` and
+`incomplete` source states. This supersedes the issue #13 behavior in which a
+configured investigation model could choose whether to query configured AWX.
+
+## Supplemental AWX inspections
+
+AWX is the execution boundary for supplemental infrastructure inspection. The
+model has no direct Gateway, AWX or Kubernetes API tool and cannot supply
+arbitrary URLs, shell commands, target hosts, cluster contexts, namespaces or
+write operations. It may request only an allowlisted read-only AWX job template
+with bounded options whose trusted identifiers come from configuration or
+proven bindings and earlier evidence.
+
+Every supplemental inspection uses a shared result envelope containing:
+
+- `status`: `ok`, `partial`, `unavailable` or `error`;
+- `target`: the configured or proven target identity;
+- observation time;
+- bounded, source-linked `evidence`;
+- `warnings`.
+
+The AWX adapter launches only the approved read-only template, waits within the
+remaining shared request budget and the 180-second hard deadline, reads
+structured AWX job-event JSON, and deterministically normalizes expected task
+results into the existing evidence contracts. Missing templates, malformed or
+unavailable event data, timeouts and tool failures become informational or
+partial tool statuses with sanitized warnings. Raw AWX payloads, credentials,
+sensitive command arguments, Secret data, raw sensitive logs and exception text
+are never exposed or included in model input.
+
+## Allowlisted inspection families
+
+| Inspection family | AWX template and playbook | Bounded read-only scope | Normalized evidence |
+| --- | --- | --- | --- |
+| OpenCode activity | Existing template #219 and its session-activity playbook | Pin the database path; cap activity output at 50 records | Activity and cost summaries |
+| OpenCode runner | Existing template #303 and its read-only tmux/process playbook | No model-provided target or command; omit sensitive command arguments | Bounded session and process facts |
+| FastAPI gateway | New read-only playbook and AWX job template | Configured targets only; probe `/health` and `/ready`; collect up to 50 redacted pod-log lines; return numeric summaries only for allowlisted `/metrics` names | Health, readiness, redacted log and allowlisted metric facts |
+| Kubernetes | Existing template #500 | Explicit configured cluster context and allowlisted read queries only; cap at 50 records; block Secret data, pod exec and all writes | Bounded cluster query facts |
+
+The template numbers and read-only playbooks above are the approved allowlist.
+Adding or changing an inspection requires an explicit documentation update.
+The model cannot invent template IDs, add targets or pass arbitrary commands.
+
+## Smallest prototype
+
+The first end-to-end slice is one fixed Kubernetes `cluster_overview` query
+using the existing read-only template #500 against the configured public
+cluster. The prototype proves required baseline collection, one allowlisted
+supplemental inspection, AWX job-event normalization, partial and error
+handling, the shared limits and verdict invariance. The other three inspection
+families follow under the same envelope and allowlist. Arbitrary Kubernetes
+queries or additional templates are not part of the prototype.
+
+## Evidence normalization, identity, freshness and conflicts
+
+Supplemental AWX job-event JSON is normalized into the existing evidence
+contracts with deterministic identity, source links and bounded values; raw
+JSON is never returned to the model or caller. Repeated observations use
+deterministic observation identity and freshness rules so a later observation
+does not silently erase an earlier fact or create a contradictory duplicate.
+Changed status, contradictory observations and ambiguous or missing bindings
+remain explicit. Historical failed executions remain failed even when a later
+recovery execution succeeds, and a later recovery is not confused with an
+earlier failure.
+
+At the 50-record cap, unique evidence is retained deterministically and
+decision-critical baseline evidence is preserved or the result fails closed
+with explicit uncertainty. It is never silently dropped merely because
+supplemental evidence consumed the available slots.
+
+## Limits and per-request state
 
 | Limit | Value |
 | --- | --- |
-| Model tool calls | At most 3 per investigation (`MAX_TOOL_CALLS`). Further tool calls are rejected and produce an unavailable summary (`tool_call_rejected`). |
-| Response evidence list | At most 50 items (`MAX_EVIDENCE_ITEMS`); when over the cap, unique items keep round-robin slots across sources (so AWX evidence is not dropped merely because Gateway was gathered first) and are emitted in original order; bindings/uncertainties referencing dropped IDs are filtered. |
-| Structured summary | At most 20 findings, 20 hypotheses and 20 next checks; each `text` is non-empty and at most 2000 characters. |
-| Hard deadline | Configurable graph cap, default 180 seconds (`AFK_GRAPH_DEADLINE_SECONDS`, `graph_deadline_seconds=`); the effective deadline is the smaller of the remaining shared request budget and the graph cap, and the loop can finish earlier. |
+| Supplemental AWX calls | At most 3 per investigation across the approved inspection families. |
+| Evidence records | At most 50 evidence records in the response. Inspection outputs are also independently capped (for example 50 activity records or redacted pod-log lines); decision-critical baseline evidence is preserved or explicit uncertainty is reported. |
+| Deadline | The shared request budget (60-second default) is created once at request acceptance and never reset. Supplemental inspection is bounded by the 180-second graph hard deadline, so the effective deadline is the smaller of the remaining shared request budget and 180 seconds; the investigation can finish earlier. |
+| Per-request state | In-memory only: run ID, baseline and supplemental evidence, call/deadline/record budgets, tool status and warnings, deterministic decision fields and the final summary. There is no checkpointer, persistent store or cross-request state. |
+| Structured summary | Contract version `"1"` keeps at most 20 findings, 20 hypotheses and 20 next checks; each `text` is non-empty and at most 2000 characters. |
 
-The only model tool is `fetch_awx_jobs`: a read-only AWX jobs lookup for the
-requested `afk_run_id`. It is exposed only when AWX is configured; tool
-arguments are restricted to an optional matching `afk_run_id`, unknown or
-excessive calls are rejected, and no AFK/AWX/Kubernetes mutation, deployment,
-recovery, launch or restart exists.
+## Failure handling and no-mutation boundary
 
-## Sanitized model input and redaction
+Missing templates, malformed or unavailable AWX event data, timeouts and tool
+errors are informational or partial results with sanitized warnings. They do
+not replace baseline evidence or turn an unresolved required source into a
+clean outcome. When model generation fails, is unconfigured or exceeds a limit,
+the deterministic investigation is returned unchanged and the summary is
+marked `unavailable` with a fixed sanitized failure.
 
-The model receives a strict allowlisted payload containing `afk_run_id`,
-contract evidence (including `source_link`), execution bindings, source
-states, uncertainties, tool usage and available tool metadata. It never
-receives credentials, bearer headers, raw upstream bodies or exception text.
-Source-state details are the existing fixed sanitized strings. Logs contain
-only fixed failure codes/messages; provider transport logs are suppressed.
-Summary output containing configured Gateway/AWX tokens, the investigation-model
-provider API key, `Traceback`/`Authorization: Bearer`, action claims, malformed
-structures or citations to unknown evidence IDs is rejected and the summary is
-marked unavailable.
+No remediation, mutation or recovery is permitted. In particular, there are no
+AFK/AWX/Kubernetes writes, job retries or cancellations, launches unrelated to
+an approved read-only inspection, deployments, recovery actions, arbitrary
+shell/exec access, or direct model access to Gateway or Kubernetes APIs. The
+`authorizes_action` field remains `false` and `advisory_only` remains `true`.
 
-## Versioned structured summary
+## Sanitized model input and summary guardrails
 
-Contract-1.1 responses include a required `summary` validated against
-`src/afk_investigator/schemas/contract-1.1.schema.json`:
+The model receives a strict allowlisted payload containing the `afk_run_id`,
+normalized baseline and supplemental evidence, execution bindings, source
+states, uncertainties, tool status/warnings and available allowlisted tool
+metadata. Source links remain available. The model never receives credentials,
+bearer headers, raw upstream or AWX event bodies, raw sensitive logs, Secret
+data, sensitive command arguments or exception text.
 
-```json
-{
-  "version": "1",
-  "status": "ok",
-  "findings": [
-    {"text": "The AWX job for execution exec-1 failed.", "evidence_ids": ["ev-awx-job-101"]}
-  ],
-  "hypotheses": [
-    {"text": "The failure may be related to an upstream error.", "confirmed": false}
-  ],
-  "next_checks": [
-    {"text": "Inspect the linked AWX job and Gateway run source links."}
-  ]
-}
-```
+Summary output is advisory: findings cite evidence IDs present in the capped
+response, hypotheses are explicitly `confirmed: false`, and next checks are
+read-only. The existing guardrails continue to reject unknown citations,
+credentials or secrets, action claims, malformed output, decision mismatches
+and unavailable summaries with fixed sanitized failure details.
 
-- `findings` cite evidence IDs present in the capped response evidence list;
-  semantic validation rejects unknown citations.
-- `hypotheses` are always explicitly `confirmed: false`.
-- `next_checks` are advisory read-only checks.
-- On model generation failure (including timeout, malformed/ungrounded output,
-  tool limit or configuration failure) the deterministic investigation is
-  returned unchanged with:
-  `{"version": "1", "status": "unavailable", "findings": [], "hypotheses": [], "next_checks": [], "failure": {"code": "...", "detail": "..."}}`.
-  When AWX is configured but was not already fetched, the fallback gathers AWX
-  deterministically within the remaining budget (or records a structured
-  `timed_out` AWX state if no budget remains) so the deterministic decision and
-  failure stage match the normal deterministic investigation.
+## API entry point and contract compatibility
 
-## Configuration and injection
+`POST /v1/investigations` and the `{"afk_run_id": "..."}` request remain the
+only entry point and input. The contract-1.1 response continues to carry the
+deterministic decision fields, evidence, bindings, source states, uncertainties,
+versioned `summary` and optional `explanation`. Supplemental inspection results
+are normalized into the existing evidence contracts rather than exposed as raw
+AWX payloads. The response contract or schema version changes only if the
+implementation requires a backward-compatible addition; existing callers must
+stay compatible or an explicit migration must be documented.
 
-- `create_app(..., investigation_model=...)` injects a scripted/offline model
-  (any object with async/sync `ainvoke(payload)`, `invoke(payload)` or callable),
-  and `create_app(..., graph_deadline_seconds=...)` overrides the graph cap.
-  Existing `client=`/`awx_client=` seams inject fake tools for offline API tests.
-- Runtime provider configuration uses `AFK_INVESTIGATION_PROVIDER` (`openai`,
-  `opencode_go`, `openrouter`, `none`, normalized like the explanation
-  provider) and `AFK_INVESTIGATION_MODEL`, reusing the existing `OPENAI_*`,
-  `OPENCODE_GO_*` and `OPENROUTER_*` base URL/API key variables and provider
-  normalization/fallback mapping from `explanations.py`. Provider URLs/keys are
-  never returned or logged.
-- If neither `AFK_INVESTIGATION_PROVIDER` nor `AFK_INVESTIGATION_MODEL` is
-  present (and no model is injected), no investigation model is built and the
-  response summary is `unavailable` with `not_configured`. If either variable
-  is present, the graph loop runs with fail-closed summary fallback: an explicit
-  `none` (or an unset provider with `AFK_INVESTIGATION_MODEL` set) yields
-  `not_configured`, while an unrecognized provider or missing/invalid model,
-  base URL or API key yields `invalid_configuration`. Deterministic evidence
-  and decision/failure-stage fields are still returned in every case.
-- Existing explanation configuration (`AFK_EXPLANATION_*`) remains independent
-  so optional explanation generation guardrails are unchanged.
+## Configuration and test seams
 
-## Tests
+Existing Gateway and AWX runtime configuration, model provider configuration
+and `create_app(...)` test seams remain the basis for the implementation.
+Allowlisted templates, targets, cluster contexts and database paths come from
+trusted runtime configuration or proven bindings, never from model input.
+Offline tests use scripted models and fake Gateway/AWX clients and fixture AWX
+job-event JSON; live AWX launches are not part of normal CI.
 
-`tests/test_graph.py` is an offline API-level suite using a scripted model and
-fake Gateway/AWX tools. It covers required Gateway routing, model-selected AWX
-tool use, the 3-tool-call limit, the 50-evidence cap, configurable graph
-deadline/early completion, citation and unconfirmed-hypothesis validation,
-credential/raw-body/exception redaction, and deterministic fallback on model
-failure. `fixtures/valid/response_summary_1_1.json`,
-`fixtures/valid/response_summary_unavailable_1_1.json` and
-`fixtures/invalid/response_summary_*.json` cover contract validation.
+## Required test coverage
+
+The implementation must add or update offline API-level graph tests covering:
+
+- deterministic required Gateway and configured AWX evidence collection,
+  including explicit missing/partial/timeout/unavailable states and no false
+  clean result;
+- verdict invariance for the same baseline evidence when the model requests
+  AWX, summarizes immediately, fails, is unconfigured or times out;
+- AWX job-event normalization into the existing evidence contracts, citation
+  validity, redaction and the shared result envelope statuses;
+- changed status across repeated observations, duplicate or contradictory
+  observations, failed-then-recovered executions, missing or ambiguous bindings
+  and cap handling that preserves decision-critical evidence or fails closed;
+- the 3 supplemental-call limit, 180-second hard deadline, shared request
+  budget and 50-record cap, plus tool failures and partial/informational status;
+- the unchanged request entry point, read-only allowlist and absence of any
+  remediation or mutation path.
