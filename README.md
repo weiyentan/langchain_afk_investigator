@@ -338,7 +338,7 @@ The reusable workflow declares no `permissions` and references no `secrets.*`; i
 
 ### Immutability guard
 
-`scripts/container-publish-guard.sh` runs after tests/smoke and GHCR login, before any push. Given `--revision` and one or more tags, it inspects each tag's `org.opencontainers.image.revision` label via `docker buildx imagetools inspect --platform ${GUARD_INSPECT_PLATFORM:-linux/amd64}`:
+`scripts/container-publish-guard.sh` runs after tests/smoke and GHCR login, before any push. Given `--revision` and one or more tags, it inspects each tag's `org.opencontainers.image.revision` label via `docker buildx imagetools inspect --format '{{json .Image}}'`:
 
 - Tag absent: added to `push_tags`, `should_publish=true`.
 - Tag exists with the same revision: skipped idempotently (`skip_tags`), not republished.
