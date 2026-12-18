@@ -507,48 +507,30 @@ class InvestigationService:
         source_states: List[Dict[str, Any]] = []
         uncertainties: List[Dict[str, Any]] = []
         failed_sources: List[tuple] = []
-        if self._investigation_model is not None:
-            graph = GraphInvestigator(
-                self._gateway_client,
-                self._awx_client,
-                self._investigation_model,
-                graph_deadline_seconds=self._graph_deadline_seconds,
-            )
-            graph_result = await graph.investigate(afk_run_id, active_budget)
-            evidence.extend(copy.deepcopy(item) for item in graph_result.evidence)
-            bindings.extend(
-                copy.deepcopy(item) for item in graph_result.execution_bindings
-            )
-            source_states.extend(
-                copy.deepcopy(item) for item in graph_result.source_states
-            )
-            uncertainties.extend(
-                copy.deepcopy(item) for item in graph_result.uncertainties
-            )
-            summary = copy.deepcopy(graph_result.summary)
-            for state in source_states:
-                source = state.get("source")
-                status = state.get("status")
-                if (
-                    source in rules.KNOWN_SOURCES
-                    and status in FAILED_SOURCE_STATUSES
-                ):
-                    failed_sources.append((source, status))
-                    uncertainties.append(_evidence_uncertainty(source, status))
-        else:
-            fetch_results = await self._gather(afk_run_id, active_budget)
-            for result in fetch_results:
-                evidence.extend(dict(item) for item in result.evidence)
-                bindings.extend(dict(item) for item in result.execution_bindings)
-                state = dict(result.source_state)
-                source_states.append(state)
-                uncertainties.extend(dict(item) for item in result.uncertainties)
-                source = state.get("source")
-                status = state.get("status")
-                if source in rules.KNOWN_SOURCES and status in FAILED_SOURCE_STATUSES:
-                    failed_sources.append((source, status))
-                    uncertainties.append(_evidence_uncertainty(source, status))
-            summary = unavailable_summary("not_configured")
+        graph = GraphInvestigator(
+            self._gateway_client,
+            self._awx_client,
+            self._investigation_model,
+            graph_deadline_seconds=self._graph_deadline_seconds,
+        )
+        graph_result = await graph.investigate(afk_run_id, active_budget)
+        evidence.extend(copy.deepcopy(item) for item in graph_result.evidence)
+        bindings.extend(
+            copy.deepcopy(item) for item in graph_result.execution_bindings
+        )
+        source_states.extend(
+            copy.deepcopy(item) for item in graph_result.source_states
+        )
+        uncertainties.extend(
+            copy.deepcopy(item) for item in graph_result.uncertainties
+        )
+        summary = copy.deepcopy(graph_result.summary)
+        for state in source_states:
+            source = state.get("source")
+            status = state.get("status")
+            if source in rules.KNOWN_SOURCES and status in FAILED_SOURCE_STATUSES:
+                failed_sources.append((source, status))
+                uncertainties.append(_evidence_uncertainty(source, status))
 
         evidence, bindings, uncertainties = bound_evidence(
             evidence, bindings, uncertainties

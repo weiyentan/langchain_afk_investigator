@@ -1,9 +1,12 @@
 # Bounded LangGraph Investigation
 
 > **Status:** This document records the approved target architecture from issue
-> #17 (child context for issue #16), prepared documentation-first. The current
-> code on `main` remains the issue #13 implementation until the follow-up
-> implementation lands. The existing `POST /v1/investigations` endpoint and
+> #17 (child context for issue #16). Issue #19 implements the deterministic
+> required-baseline foundation: Gateway and configured AWX job evidence are
+> collected before any model-directed work, evidence observations are normalized
+> deterministically, and the model is not relied on to request baseline AWX
+> evidence. Allowlisted supplemental AWX inspection families remain follow-up
+> implementation work. The existing `POST /v1/investigations` endpoint and
 > `{"afk_run_id": "..."}` request shape remain unchanged.
 
 ## Boundary and verdict invariance
@@ -41,6 +44,10 @@ Required collection runs under the single shared request deadline, preserving
 partial evidence and explicit `unavailable`, `no match`, `timed out` and
 `incomplete` source states. This supersedes the issue #13 behavior in which a
 configured investigation model could choose whether to query configured AWX.
+The required baseline uses the single read-only Gateway lookup and, when
+configured, the single read-only AWX job lookup; no model-selected AWX baseline
+tool is exposed in this slice. Missing or incomplete required results fail
+closed with explicit source states or uncertainties rather than a clean outcome.
 
 ## Supplemental AWX inspections
 
@@ -103,10 +110,20 @@ remain explicit. Historical failed executions remain failed even when a later
 recovery execution succeeds, and a later recovery is not confused with an
 earlier failure.
 
+Identical repeated observations are deduplicated to the freshest observation.
+Changed status across repeated observations, contradictory observations and
+duplicate evidence IDs with different content remain explicit (conflicting
+duplicate IDs are deterministically disambiguated rather than silently
+collapsed), and a later recovery execution remains distinct from an earlier
+failed execution.
+
 At the 50-record cap, unique evidence is retained deterministically and
-decision-critical baseline evidence is preserved or the result fails closed
-with explicit uncertainty. It is never silently dropped merely because
-supplemental evidence consumed the available slots.
+decision-critical baseline evidence (failed, timed-out, in-progress,
+non-established, failure-stage, malformed/unsupported or uncertainty-referenced
+facts) is preserved first; if more than 50 critical records exist the result
+fails closed with an explicit uncertainty. It is never silently dropped merely
+because supplemental evidence or non-critical records consumed the available
+slots.
 
 ## Limits and per-request state
 
