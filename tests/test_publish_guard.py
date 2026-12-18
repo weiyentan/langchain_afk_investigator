@@ -413,6 +413,22 @@ def test_publish_guard_fails_closed_on_dotted_token_pseudo_image_refs(
             "registry.example:5000/team/app:1.0",
             "ERROR: registry.example:5000/team/app:1.0: not found",
         ),
+        (
+            "unauthorized:latest",
+            "ERROR: unauthorized:latest: not found",
+        ),
+        (
+            "denied:latest",
+            "ERROR: denied:latest: not found",
+        ),
+        (
+            "unauthorized:latest",
+            "ERROR: unauthorized:latest: manifest unknown",
+        ),
+        (
+            "denied:latest",
+            "ERROR: denied:latest: no such manifest",
+        ),
     ],
 )
 def test_publish_guard_publishes_absent_errors_with_auth_like_image_refs(

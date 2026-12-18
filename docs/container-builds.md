@@ -229,6 +229,8 @@ through `docker buildx imagetools inspect`:
   `manifest unknown` or `no such manifest`, or an absence message naming an
   image reference that matches the inspected tag exactly. An absence message
   naming a different repository, tag or registry is not treated as absence.
+  A matching reference is publishable even when its name contains auth-like
+  words (for example `unauthorized:latest` or `denied:latest`).
 - Tag exists with the same revision label: the tag is skipped idempotently
   (`skip_tags`) and is not republished.
 - Tag exists with a different revision label, has no revision label, the

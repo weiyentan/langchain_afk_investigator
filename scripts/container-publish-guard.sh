@@ -8,14 +8,11 @@ usage() {
 REVISION=""
 OUTPUT_FILE="${GITHUB_OUTPUT:-}"
 REQUESTED_TAGS=()
-# Word/context-bounded auth failure markers; avoids matching image names or
-# tags that merely contain substrings like "token", "credential", "401" or "403".
-AUTH_ERROR_PATTERN='(^|[^0-9A-Za-z_./:-])((unauthori[sz]ed|unauthenticated|forbidden|denied|authori[sz](e|es|ed|ing|ation|ations)|authenticat(e|es|ed|ing|ion|ions)|permission|401|403)|(auth([[:space:]]*:[[:space:]]*|[[:space:]]+)(fail(ed|ure|ures|s)?|error|errors|denied|required|rejected|invalid))|((token|credentials?)[[:space:]]+([A-Za-z]+[[:space:]]+){0,2}(expired|invalid|missing|required|denied|rejected|failed|failure|bad|unavailable|error|errors|not[[:space:]]+found))|((invalid|missing|rejected|expired|bad|wrong|incorrect|unavailable|denied|failed)[[:space:]]+(token|credentials?)))([^0-9A-Za-z_./-]|\.([[:space:]]|$)|$)'
-# HTTP status codes, transport failures, and credential-context errors are
-# never absence; they are checked before the strict absence whitelist below.
-STATUS_ERROR_PATTERN='(^|[^0-9A-Za-z_./:-])[45][0-9][0-9]([^0-9A-Za-z_./-]|\.([[:space:]]|$)|$)'
-TRANSIENT_ERROR_PATTERN='(^|[^0-9A-Za-z_./:-])(timeout|timed[[:space:]]+out|dial[[:space:]]+(tcp|udp|unix)|connection[[:space:]]+(refused|reset|closed|timed[[:space:]]+out|error|failed)|no[[:space:]]+such[[:space:]]+host|temporary[[:space:]]+failure|try[[:space:]]+again[[:space:]]+later|i/o[[:space:]]+timeout|context[[:space:]]+deadline[[:space:]]+exceeded|unexpected[[:space:]]+eof|tls[[:space:]]+handshake[[:space:]]+failed|x509:|eof)([^0-9A-Za-z_./-]|\.([[:space:]]|$)|$)'
-CREDENTIAL_ERROR_PATTERN='(failed|failure|unable|missing|invalid|expired|bad|wrong|denied|rejected|unavailable|error)[[:space:]]+([A-Za-z]+[[:space:]]+){0,2}(credentials?|token)([^0-9A-Za-z_./-]|\.([[:space:]]|$)|$)'
+# Absence classification for failed `imagetools inspect` calls is strict:
+# every non-blank stderr line must be a bare absence phrase or an absence
+# phrase naming the inspected tag exactly. Any other inspect error (auth,
+# HTTP status, transport, credential-helper, mixed or empty output) is never
+# absence and fails closed.
 # Image-ref syntax recognized in absence-only inspect errors. A bare error
 # word such as "failed:" or a dotted token such as "failed.to" cannot match
 # because refs require either a "/"-separated path or a name:tag pair.
@@ -193,18 +190,13 @@ for tag in "${REQUESTED_TAGS[@]}"; do
   else
     inspect_error="$(cat "$inspect_error_file")"
     classification_error="$(sed -E 's/(^|[[:space:]])[Ee][Rr][Rr][Oo][Rr]:[[:space:]]*/\1/g' <<<"$inspect_error")"
-    if grep -Eiq "$AUTH_ERROR_PATTERN" <<<"$classification_error" \
-      || grep -Eiq "$STATUS_ERROR_PATTERN" <<<"$classification_error" \
-      || grep -Eiq "$TRANSIENT_ERROR_PATTERN" <<<"$classification_error" \
-      || grep -Eiq "$CREDENTIAL_ERROR_PATTERN" <<<"$classification_error"; then
-      echo "ERROR: failed to inspect existing tag ${tag}: ${inspect_error}" >&2
-      exit 1
-    fi
     if classify_absence_error "$classification_error" "$tag"; then
       echo "Tag ${tag} is not present in the registry yet; it will be published."
       push_tags+=("$tag")
       continue
     fi
+    # Any inspect error that is not a strict, exact-reference absence message
+    # fails closed and publishes nothing.
     echo "ERROR: failed to inspect existing tag ${tag}: ${inspect_error}" >&2
     exit 1
   fi
