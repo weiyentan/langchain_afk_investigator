@@ -108,7 +108,7 @@ using the existing read-only template #500 against the configured public
 cluster. The prototype proves required baseline collection, one allowlisted
 supplemental inspection, AWX job-event normalization, partial and error
 handling, the shared limits and verdict invariance. The other three inspection
-families follow under the same envelope and allowlist. Arbitrary Kubernetes
+families follow the same envelope and allowlist. Arbitrary Kubernetes
 queries or additional templates are not part of the prototype.
 
 ## Evidence normalization, identity, freshness and conflicts
@@ -200,8 +200,9 @@ job-event JSON; live AWX launches are not part of normal CI.
 
 ## Kubernetes prototype implementation notes
 
-- The only model-selectable tool is `cluster_overview`, exposed when AWX and a
-  valid configured public-cluster context are present. The model may pass `{}`
+- The Kubernetes family exposes only the model-selectable tool
+  `cluster_overview`, available when AWX and a valid configured public-cluster
+  context are present. The model may pass `{}`
   or `{"query": "cluster_overview"}`; any other tool, template, target,
   query, namespace, command, context or write argument is rejected before any
   AWX launch. The model never supplies URLs, template IDs, credentials or

@@ -85,7 +85,11 @@ create_app(client=gateway_client, awx_client=awx_client)
 
 `AwxClient` accepts an `httpx` transport via `transport=`/`awx_transport=` and a
 clock via `clock=` for deterministic tests. `AwxConfig.from_env()` reads the
-runtime variables above.
+runtime variables above; `create_app(...)` also accepts the trusted inspection
+targets directly as `cluster_context=`, `opencode_database_path=`,
+`fastapi_gateway_url=`, `fastapi_gateway_namespace=` and `fastapi_gateway_pod=`
+(with matching fields on `AwxConfig`). Invalid, incomplete or missing trusted
+targets simply leave the corresponding tool unexposed.
 
 If no AWX configuration is supplied (neither base URL nor token), AWX is not
 queried and no `awx` entry is added to `source_states`; this preserves
@@ -325,7 +329,11 @@ never reported as `no_failure_detected`.
 Recorded offline fixtures live in `tests/fixtures/awx/` (single/multiple
 executions with sessions, empty results, conflicting binding, ambiguous
 execution binding, missing run binding, foreign run, invalid shape and
-`job_events_fastapi_gateway.json` for template #501) and
+job-event fixtures for each allowlisted template:
+`job_events_cluster_overview.json` for #500,
+`job_events_opencode_activity.json` for #219,
+`job_events_opencode_runner.json` for #303 and
+`job_events_fastapi_gateway.json` for #501) and
 `tests/fixtures/gateway/` (including a multi-execution fixture with matching
 sessions). Tests use local fake HTTP servers on `127.0.0.1` and injected/mocked
 transports; no live credentials are used.
@@ -341,6 +349,18 @@ transports; no live credentials are used.
   AWX client exceptions, runtime env configuration, gateway-only compatibility,
   repeatability, contract validation via the reusable validator and token
   redaction in responses/logs.
+- `tests/test_inspection.py` covers the allowlisted Kubernetes
+  `cluster_overview` template #500 tool, `AFK_AWX_CLUSTER_CONTEXT` gating,
+  bounded facts, shared limits and sanitized failure envelopes using
+  `tests/fixtures/awx/job_events_cluster_overview.json`.
+- `tests/test_opencode_activity.py` covers the allowlisted OpenCode activity
+  template #219 tool, `AFK_AWX_OPENCODE_DATABASE_PATH` gating, proven session
+  binding, 50-record activity/cost summaries, shared limits and secret
+  redaction using `tests/fixtures/awx/job_events_opencode_activity.json`.
+- `tests/test_opencode_runner.py` covers the allowlisted OpenCode runner
+  template #303 tool, proven session binding, bounded session/process facts
+  with sensitive command arguments omitted, shared limits and secret redaction
+  using `tests/fixtures/awx/job_events_opencode_runner.json`.
 - `tests/test_fastapi_gateway.py` covers the allowlisted FastAPI Gateway
   template #501 tool, configured target gating, `/health`/`/ready`, 50-line
   redacted pod logs, `/metrics` allowlist numeric summaries, shared limits,

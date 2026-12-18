@@ -91,7 +91,8 @@ Each evidence item includes `evidence_id`, `source` (`gateway` or `awx`),
 run-level facts), `observed_at` (RFC 3339 date-time), `fact_kind`,
 `fact_state`, and `fact_value`.
 
-- `fact_kind`: `run_status`, `execution_status`, `failure_stage`.
+- `fact_kind`: `run_status`, `execution_status`, `failure_stage`,
+  `inspection_result`.
 - `fact_state`: `established`, `unknown`, `not_established`, `conflicting`,
   `ambiguous`.
 - Only `fact_state: "established"` may have a non-null `fact_value` (validated
@@ -101,6 +102,10 @@ run-level facts), `observed_at` (RFC 3339 date-time), `fact_kind`,
 - `execution_status` values: `succeeded`, `failed`, `running`, `pending`,
   `cancelled`, `timed_out`.
 - `failure_stage` values: `gateway`, `awx`, `afk_run`, `execution`, `none`.
+- `inspection_result` is informational supplemental inspection evidence added
+  compatibly to contract 1.1. Its established `fact_value` is a bounded
+  non-empty string (at most 512 characters); well-formed records are ignored by
+  the deterministic rules for `decision` and `failure_stage`.
 - `execution_status` evidence requires a non-null `execution_id`; `run_status`
   requires `execution_id: null`.
 
