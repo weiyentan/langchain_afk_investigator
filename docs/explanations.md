@@ -126,13 +126,44 @@ statuses or action claims. Untrusted output is additionally checked:
 
 - `tool_call_rejected` — output contains LangChain tool calls/function calls.
 - `empty_output` / `malformed_output` — whitespace-only, non-string content,
-  oversized output, control characters or JSON-shaped structured output.
+  oversized output, control characters or JSON-shaped structured output. Valid
+  JSON objects/arrays are routed through structured-output validation wherever
+  they appear (top-level, fenced, prefixed or embedded), and malformed
+  JSON-shaped segments (unbalanced/mismatched brackets, quoted keys or other
+  strong JSON syntax, JSON arrays, JSON-announcing labels such as `JSON:` /
+  `Here is the JSON:`, or non-placeholder segments under generic labels/list
+  markers) degrade to `malformed_output`. Balanced non-JSON prose placeholders
+  (`{status}`, `{braces}`, `[see logs]`), solitary unmatched brace/bracket
+  mentions in ordinary prose without JSON syntax (`A single brace { is
+  harmless?`), single-number citations (`[1]`) and quoted literal braces
+  (`"{}"`, `"{"`/`"}"`, including a single quoted `"{"`) remain accepted as
+  plain text; unmatched openers with JSON lexical shape or under JSON/list
+  context are still rejected.
 - `decision_mismatch` — output emits a different decision category,
   recommended action or failure stage, or tries to supply structured decision
   fields.
-- `action_claim` — output claims or implies an action was taken/authorized
-  (including `authorizes_action: true` or `advisory_only: false`). Negated
-  statements such as "No action has been taken" are allowed.
+- `action_claim` — output claims or implies an assistant, first-person,
+  imperative, future/modal or targetless action was taken or authorized
+  (including passive modal claims such as "The job will be restarted by the
+  assistant.", "The job should/may have been restarted by the assistant." and
+  "The job is going/about to be restarted by the assistant.", "Not only did
+  ..." subject-auxiliary inversion claims such as "Not only did the assistant
+  restart the job." / "Not only did I restart the job.", "Restarting the job
+  now.", targetless future/modal/progressive/intent claims such as "The
+  assistant will restart.", "The assistant needs to restart.", "The assistant
+  is restarting.", "The model should execute." and "The response is deleting.",
+  and `authorizes_action: true` or `advisory_only: false`). Grounded
+  historical third-person descriptions of investigation/model/response/agent
+  activity such as "The investigation started at 10:00.", "The investigation
+  stopped after 12 seconds.", "The model updated its confidence." and "The
+  agent created a report." are allowed, as are grounded passive/history
+  descriptions of AWX jobs or external and owner-possessed runner/agent
+  attributions such as "The AWX job was executed by the runner and failed.",
+  "The assistant's runner executed the job." and "The assistant's job runner
+  restarted the job.", negated statements such as "No action has been taken",
+  and gerund-subject advisory/prohibition descriptions such as "Restarting the
+  job is not allowed.", "Restarting the job requires authorization." and
+  "Retrying the execution is not part of the decision.".
 - `ungrounded_output` — output invents `ev-...` evidence identifiers or URLs
   not present in the supplied source-linked evidence/bindings.
 

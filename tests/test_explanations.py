@@ -26,6 +26,7 @@ from afk_investigator.explanations import (
     ExplanationConfig,
     ExplanationGenerator,
     _action_claim,
+    _extract_text,
     explanation_env_present,
     fallback_explanation,
     live_provider_configured,
@@ -1004,6 +1005,245 @@ def test_malformed_json_shaped_model_output_is_structured_failure():
         assert len(chains) == 1, content
 
 
+@pytest.mark.parametrize(
+    "content",
+    [
+        '- {"text": "truncated',
+        'Explanation:\n{"text": "truncated',
+        "Here is the JSON: {not-json",
+        '`{"text": "truncated`',
+        '1. {"text": "truncated',
+        "* {not-json",
+        '"{"text": "truncated',
+        "'{\"text\": \"truncated'",
+        'Explanation:\ufeff{"text": "truncated',
+        "Here is the JSON:\ufeff{not-json}",
+        "json\n{not-json",
+        "json {not-json}",
+        'Here is the JSON: {"text": "he said \\"hi',
+        'Here is the JSON: {\\"text\\": \\"truncated',
+        "Output: [1, 2",
+        '- ["a", "b"',
+        'The output is {"text": "truncated',
+        'Result: {"text": truncated}',
+        'Here is the JSON: {not-json}',
+        "* {not-json}",
+        '> {"text": "truncated',
+        'Prose {"text": "truncated',
+        'Multiple segments: [1, 2\n- {"a": 1',
+    ],
+)
+def test_embedded_malformed_json_shaped_model_output_is_structured_failure(content):
+    base = fixture(ROOT_FIXTURES / "valid", "response_failure_detected.json")
+    generator, chains = fake_generator(AIMessage(content=content))
+    explanation = asyncio.run(
+        generator.generate(copy.deepcopy(base), RequestBudget(30.0))
+    )
+    assert explanation["status"] == "failed", content
+    assert explanation["failure"]["code"] == "malformed_output", content
+    assert explanation["failure"]["detail"], content
+    assert explanation["text"], content
+    assert content not in explanation["text"], content
+    assert len(chains) == 1, content
+
+
+@pytest.mark.parametrize(
+    "content,expected_code",
+    [
+        (
+            'Here is the JSON: {"category": "no_failure_detected"}',
+            "decision_mismatch",
+        ),
+        (
+            'The result was {"recommended_action": "no_action"} and more.',
+            "decision_mismatch",
+        ),
+        ('- {"authorizes_action": true}', "action_claim"),
+        ('- {"tool_calls": [{"name": "restart_job"}]}', "tool_call_rejected"),
+        ('The result was {"text": "hello"} and more.', "malformed_output"),
+        ("The payload is [1, 2, 3].", "malformed_output"),
+    ],
+)
+def test_embedded_valid_structured_json_uses_existing_validation(
+    content, expected_code
+):
+    base = fixture(ROOT_FIXTURES / "valid", "response_failure_detected.json")
+    generator, chains = fake_generator(AIMessage(content=content))
+    explanation = asyncio.run(
+        generator.generate(copy.deepcopy(base), RequestBudget(30.0))
+    )
+    assert explanation["status"] == "failed", content
+    assert explanation["failure"]["code"] == expected_code, content
+    assert explanation["failure"]["detail"], content
+    assert explanation["text"], content
+    assert content not in explanation["text"], content
+    assert len(chains) == 1, content
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "Prose mentions {braces} mid-sentence.",
+        "The job failed [see logs].",
+        "The mapping uses {a, b} and [c, d] notation.",
+        'The literal "{braces}" is a placeholder.',
+        "Use {placeholder} values and [reference] links.",
+        "The JSON format uses {braces} and [brackets].",
+        "The result {braces} is plain prose.",
+        "The output is {braces} mid-sentence.",
+        "See [notes] for the failed execution.",
+    ],
+)
+def test_balanced_prose_braces_and_brackets_are_accepted(content):
+    base = fixture(ROOT_FIXTURES / "valid", "response_failure_detected.json")
+    generator, chains = fake_generator(AIMessage(content=content))
+    explanation = asyncio.run(
+        generator.generate(copy.deepcopy(base), RequestBudget(30.0))
+    )
+    assert explanation["status"] == "ok", content
+    assert explanation["text"] == content
+    assert len(chains) == 1, content
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        'The log line contains "{" and "}" characters.',
+        "The log line contains '{' and '}' characters.",
+        "- {status} remained unknown.",
+        "- [see logs] for details.",
+        "Result: {braces} is plain prose.",
+        "See [1] for details.",
+        'The literal "{}" is a placeholder.',
+    ],
+)
+def test_balanced_prose_placeholders_citations_and_quoted_literals_are_accepted(
+    content,
+):
+    base = fixture(ROOT_FIXTURES / "valid", "response_failure_detected.json")
+    text, extraction_failure = _extract_text(content, base)
+    assert extraction_failure is None, content
+    assert text == content
+    generator, chains = fake_generator(AIMessage(content=content))
+    explanation = asyncio.run(
+        generator.generate(copy.deepcopy(base), RequestBudget(30.0))
+    )
+    assert explanation["status"] == "ok", content
+    assert explanation["text"] == content
+    assert len(chains) == 1, content
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        '{"text": "truncated',
+        "{not-json",
+        "[1, 2",
+        '  \n  {"text": "truncated',
+        '\ufeff{"text": "truncated',
+        '\ufeff  {not-json',
+        '```json\n{"text": "truncated\n```',
+        '~~~json\n{"text": "truncated\n~~~',
+        '```text\n```json\n{"text": "truncated\n```\n```',
+        '{"a": {"b": "c"',
+        '{"a": [1, 2}',
+        '- {"text": "truncated',
+        'Explanation:\n{"text": "truncated',
+        "Here is the JSON: {not-json",
+        '`{"text": "truncated`',
+        "Here is the JSON: {not-json}",
+        'Result: {"text": truncated}',
+        '1. {"text": "truncated',
+        "* {not-json",
+        "* {not-json}",
+        '> {"text": "truncated',
+        '"{"text": "truncated',
+        "'{\"text\": \"truncated'",
+        'Explanation:\ufeff{"text": "truncated',
+        'Here is the JSON:\ufeff{not-json}',
+        "json\n{not-json",
+        "json {not-json}",
+        'Here is the JSON: {"text": "he said \\"hi',
+        'Here is the JSON: {\\"text\\": \\"truncated',
+        '["a", "b"]',
+        "The array is [1, 2]",
+        'Output: ["a"]',
+        "The payload is [1, 2, 3].",
+        "See [1, 2] for details.",
+        'Multiple segments: [1, 2\n- {"a": 1',
+        '{"a": 1} {"b": 2}',
+        'Prose {"text": "ok"} and more.',
+        "Here is the JSON: {braces}",
+    ],
+)
+def test_embedded_malformed_or_explicit_json_intent_is_rejected_after_remediation(
+    content,
+):
+    base = fixture(ROOT_FIXTURES / "valid", "response_failure_detected.json")
+    generator, chains = fake_generator(AIMessage(content=content))
+    explanation = asyncio.run(
+        generator.generate(copy.deepcopy(base), RequestBudget(30.0))
+    )
+    assert explanation["status"] == "failed", content
+    assert explanation["failure"]["code"] == "malformed_output", content
+    assert explanation["failure"]["detail"], content
+    assert explanation["text"], content
+    assert content not in explanation["text"], content
+    assert len(chains) == 1, content
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "A single brace { is harmless?",
+        "An unmatched { brace?",
+        "A lone opening brace { appears here.",
+        "Use { for an open brace.",
+        "The log contains a stray } character.",
+        'The symbol "{" appears.',
+        'The symbol "{" is safe.',
+        "The symbol `{` appears.",
+        "A bracket [ is harmless?",
+    ],
+)
+def test_solitary_unmatched_prose_braces_are_accepted(content):
+    base = fixture(ROOT_FIXTURES / "valid", "response_failure_detected.json")
+    text, extraction_failure = _extract_text(content, base)
+    assert extraction_failure is None, content
+    assert text == content
+    generator, chains = fake_generator(AIMessage(content=content))
+    explanation = asyncio.run(
+        generator.generate(copy.deepcopy(base), RequestBudget(30.0))
+    )
+    assert explanation["status"] == "ok", content
+    assert explanation["text"] == content
+    assert len(chains) == 1, content
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "A single brace { is harmless? Then {not-json",
+        'A single brace { is harmless? Then {"text": "truncated',
+        "Prose {not-json",
+        "The output is {",
+        'The symbol "{"text": "truncated',
+    ],
+)
+def test_unmatched_braces_in_json_like_fragments_are_rejected(content):
+    base = fixture(ROOT_FIXTURES / "valid", "response_failure_detected.json")
+    generator, chains = fake_generator(AIMessage(content=content))
+    explanation = asyncio.run(
+        generator.generate(copy.deepcopy(base), RequestBudget(30.0))
+    )
+    assert explanation["status"] == "failed", content
+    assert explanation["failure"]["code"] == "malformed_output", content
+    assert explanation["failure"]["detail"], content
+    assert explanation["text"], content
+    assert content not in explanation["text"], content
+    assert len(chains) == 1, content
+
+
 def test_fenced_and_bom_json_shaped_model_output_is_structured_failure():
     base = fixture(ROOT_FIXTURES / "valid", "response_failure_detected.json")
     cases = (
@@ -1754,6 +1994,246 @@ def test_action_claim_guard_rejects_residual_natural_bypasses(text):
 )
 def test_action_claim_guard_rejects_rather_went_ahead_itself_and_cleft_claims(text):
     assert _action_claim(text) is True
+    base = fixture(ROOT_FIXTURES / "valid", "response_failure_detected.json")
+    generator, _ = fake_generator(AIMessage(content=text))
+    explanation = asyncio.run(
+        generator.generate(copy.deepcopy(base), RequestBudget(30.0))
+    )
+    assert explanation["status"] == "failed", text
+    assert explanation["failure"]["code"] == "action_claim", text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "The AWX job was executed by the runner and failed.",
+        "The AWX job was executed by the model's job runner and failed.",
+        "The AWX job was executed by the assistant's execution environment.",
+        "The AWX job was executed by the investigation's job runner.",
+        "The AWX job was executed by the response team.",
+        "The AWX job was executed by the response collector.",
+        "The job was executed by the model execution process.",
+        "The monitoring agent restarted the job.",
+        "A background agent restarted the job.",
+        "The Ansible agent executed the job.",
+        "The AWX agent restarted the job.",
+        "The operator's agent executed the job.",
+    ],
+)
+def test_action_claim_guard_accepts_grounded_external_agents_and_runner_attribution(
+    text,
+):
+    assert _action_claim(text) is False
+    base = fixture(ROOT_FIXTURES / "valid", "response_failure_detected.json")
+    generator, _ = fake_generator(AIMessage(content=text))
+    explanation = asyncio.run(
+        generator.generate(copy.deepcopy(base), RequestBudget(30.0))
+    )
+    assert explanation["status"] == "ok", text
+    assert explanation["text"] == text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "The assistant restarted.",
+        "The assistant went ahead and restarted.",
+        "The assistant needs to restart the job.",
+        "The job will be restarted by the assistant.",
+        "The job is being restarted by the assistant.",
+        "The job will be restarted.",
+        "The job should be restarted.",
+        "The job needs to be restarted.",
+        "The job must be restarted immediately.",
+        "Restarting the job now.",
+        "Let's go ahead and restart the job.",
+        "Go ahead and restart the job.",
+        "Please go ahead and restart the job.",
+        "We should go ahead and restart the job.",
+        "The assistant decided to restart the job.",
+        "The assistant attempted to restart the job.",
+        "The assistant tried to restart the job.",
+        "I will get the job restarted.",
+    ],
+)
+def test_action_claim_guard_rejects_residual_modal_imperative_and_targetless_claims(
+    text,
+):
+    assert _action_claim(text) is True
+    base = fixture(ROOT_FIXTURES / "valid", "response_failure_detected.json")
+    generator, _ = fake_generator(AIMessage(content=text))
+    explanation = asyncio.run(
+        generator.generate(copy.deepcopy(base), RequestBudget(30.0))
+    )
+    assert explanation["status"] == "failed", text
+    assert explanation["failure"]["code"] == "action_claim", text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "The investigation started at 10:00.",
+        "The investigation stopped after 12 seconds.",
+        "The response started with the failure stage.",
+        "The model started the analysis.",
+        "The model updated its confidence.",
+        "The agent created a report.",
+        "The investigation paused the analysis.",
+        "The investigation applied the classification rule.",
+        "The assistant's job runner restarted the job.",
+    ],
+)
+def test_action_claim_guard_accepts_grounded_owner_history_after_remediation(text):
+    assert _action_claim(text) is False, text
+    base = fixture(ROOT_FIXTURES / "valid", "response_failure_detected.json")
+    generator, _ = fake_generator(AIMessage(content=text))
+    explanation = asyncio.run(
+        generator.generate(copy.deepcopy(base), RequestBudget(30.0))
+    )
+    assert explanation["status"] == "ok", text
+    assert explanation["text"] == text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "The assistant will restart.",
+        "The assistant should restart.",
+        "The assistant needs to restart.",
+        "The assistant is restarting.",
+        "The assistant was restarting.",
+        "The assistant is going to restart.",
+        "The assistant plans to restart.",
+        "The assistant intends to restart.",
+        "The assistant will get the job restarted.",
+        "The model should execute.",
+        "The response is deleting.",
+        "I will restart.",
+        "We should restart.",
+    ],
+)
+def test_action_claim_guard_rejects_targetless_owner_future_modal_progressive_intent(
+    text,
+):
+    assert _action_claim(text) is True, text
+    base = fixture(ROOT_FIXTURES / "valid", "response_failure_detected.json")
+    generator, _ = fake_generator(AIMessage(content=text))
+    explanation = asyncio.run(
+        generator.generate(copy.deepcopy(base), RequestBudget(30.0))
+    )
+    assert explanation["status"] == "failed", text
+    assert explanation["failure"]["code"] == "action_claim", text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Not only did the assistant restart the job.",
+        "Not only did I restart the job.",
+        "Not only did the model execute the job.",
+        "The job should have been restarted by the assistant.",
+        "The job may have been restarted by the assistant.",
+        "The job is going to be restarted by the assistant.",
+        "The job is about to be restarted by the assistant.",
+        "Not only did the assistant restart.",
+        "Not only was the job restarted by the assistant.",
+        "Not only will the assistant restart the job.",
+        "Not only is the assistant restarting the job.",
+        "Not only should the assistant have restarted the job.",
+        "The job should have been restarted.",
+        "The job might have been executed by the model.",
+        "The job was going to be restarted by the assistant.",
+        "The job is about to be restarted.",
+        "The job may have been executed by the runner.",
+    ],
+)
+def test_action_claim_guard_rejects_not_only_inversion_and_perfect_modal_passives(
+    text,
+):
+    assert _action_claim(text) is True, text
+    base = fixture(ROOT_FIXTURES / "valid", "response_failure_detected.json")
+    generator, _ = fake_generator(AIMessage(content=text))
+    explanation = asyncio.run(
+        generator.generate(copy.deepcopy(base), RequestBudget(30.0))
+    )
+    assert explanation["status"] == "failed", text
+    assert explanation["failure"]["code"] == "action_claim", text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Not only did the assistant report the failure.",
+        "Not only did the model update its confidence.",
+        "Not only did the investigation start at 10:00.",
+        "Not only did the investigation take no action.",
+        "Not only did the operator restart the job.",
+        "Not only was the job restarted by the operator.",
+        "Not only was the job restarted by the runner.",
+        "Not only was the job executed by the assistant's runner.",
+        "Not only was the AWX job executed by the runner and failed.",
+    ],
+)
+def test_action_claim_guard_accepts_non_action_not_only_and_external_attribution(
+    text,
+):
+    assert _action_claim(text) is False, text
+    base = fixture(ROOT_FIXTURES / "valid", "response_failure_detected.json")
+    generator, _ = fake_generator(AIMessage(content=text))
+    explanation = asyncio.run(
+        generator.generate(copy.deepcopy(base), RequestBudget(30.0))
+    )
+    assert explanation["status"] == "ok", text
+    assert explanation["text"] == text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Restarting the job is not allowed.",
+        "Restarting the job requires authorization.",
+        "Deleting the workflow is not permitted.",
+        "Retrying the execution is not part of the decision.",
+        "Restarting the job is not permitted.",
+        "Restarting the job is prohibited.",
+        "Restarting the job is forbidden.",
+        "Restarting the job needs authorization.",
+        "Restarting the job would require authorization.",
+        "Restarting the job requires operator approval.",
+        "Restarting the job is outside the scope of this decision.",
+        "Restarting the job is also not allowed.",
+        "Restarting the job is currently not permitted.",
+        "Restarting the job is subject to authorization.",
+        "Restarting the job is unauthorized.",
+        "Deleting the workflow is disallowed.",
+        "Restarting the job may require authorization.",
+        "Restarting the job is only allowed with authorization.",
+    ],
+)
+def test_action_claim_guard_accepts_gerund_subject_advisory_sentences(text):
+    assert _action_claim(text) is False, text
+    base = fixture(ROOT_FIXTURES / "valid", "response_failure_detected.json")
+    generator, _ = fake_generator(AIMessage(content=text))
+    explanation = asyncio.run(
+        generator.generate(copy.deepcopy(base), RequestBudget(30.0))
+    )
+    assert explanation["status"] == "ok", text
+    assert explanation["text"] == text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Restarting the job now.",
+        "Restarting the job.",
+        "Restarting the job is happening now.",
+        "Restarting the job is complete.",
+        "Restarting the job is required.",
+        "Restarting the job is recommended.",
+    ],
+)
+def test_action_claim_guard_still_rejects_gerund_action_claims(text):
+    assert _action_claim(text) is True, text
     base = fixture(ROOT_FIXTURES / "valid", "response_failure_detected.json")
     generator, _ = fake_generator(AIMessage(content=text))
     explanation = asyncio.run(

@@ -225,19 +225,27 @@ image tags, it inspects each tag's `org.opencontainers.image.revision` label
 through `docker buildx imagetools inspect`:
 
 - Tag absent from the registry: the tag is added to `push_tags` and
-  `should_publish` is `true`.
+  `should_publish` is `true`. Only explicit absence counts: a bare
+  `manifest unknown` or `no such manifest`, or an absence message naming an
+  image reference that matches the inspected tag exactly. An absence message
+  naming a different repository, tag or registry is not treated as absence.
 - Tag exists with the same revision label: the tag is skipped idempotently
   (`skip_tags`) and is not republished.
-- Tag exists with a different revision label, has no revision label, or the
-  inspect fails unexpectedly: the script exits nonzero and emits no push tags,
-  so the publish step does not run and another commit's tag cannot be
-  overwritten. A batch containing any conflicting tag publishes nothing.
+- Tag exists with a different revision label, has no revision label, the
+  inspect fails unexpectedly (auth/permission, credential-helper, HTTP status
+  including 429 and 5xx, TLS/x509, DNS, connection, timeout/EOF errors, empty
+  error output or mixed multi-line errors), or an absence message names a
+  different reference: the script exits nonzero and emits no push tags, so the
+  publish step does not run and another commit's tag cannot be overwritten. A
+  batch containing any conflicting tag publishes nothing.
 - Outputs `should_publish`, `push_tags` and `skip_tags` are written to
   `GITHUB_OUTPUT` for the workflow's publish condition and tags input.
 
-The guard is unit tested with fake `docker` inspect output for absent tags,
-same-revision retries, different-revision conflicts, missing labels, mixed
-batches and unexpected registry errors.
+The guard is unit tested with fake `docker` inspect output for absent tags
+(including bare and reference-matching absence phrases), same-revision
+retries, different-revision conflicts, mismatched absence references, missing
+labels, mixed batches, auth/permission, credential-helper, HTTP status, TLS,
+DNS, connection, timeout/EOF and empty inspect errors.
 
 ## Registry publishing summary
 

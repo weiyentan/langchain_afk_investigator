@@ -20,7 +20,12 @@ CREDENTIAL_ERROR_PATTERN='(failed|failure|unable|missing|invalid|expired|bad|wro
 # word such as "failed:" or a dotted token such as "failed.to" cannot match
 # because refs require either a "/"-separated path or a name:tag pair.
 IMAGE_REF_PATTERN='([A-Za-z0-9._-]+(:[0-9]+)?(/[A-Za-z0-9._-]+)+(:[A-Za-z0-9._-]+)?|[A-Za-z0-9._-]+:[A-Za-z0-9._-]+)'
-ABSENCE_LINE_PATTERN="^(${IMAGE_REF_PATTERN}([[:space:]]*:[[:space:]]*|[[:space:]]+))?(manifest unknown|no such manifest)$|^${IMAGE_REF_PATTERN}:[[:space:]]*not found$"
+# Bare absence phrases may omit the image reference. When an absence message
+# names an image reference, it is accepted only when it matches the inspected
+# tag exactly; an error naming another repository, tag or registry fails closed.
+BARE_ABSENCE_LINE_PATTERN='^(manifest unknown|no such manifest)$'
+ABSENCE_MANIFEST_REF_SED="s#^(${IMAGE_REF_PATTERN})([[:space:]]*:[[:space:]]*|[[:space:]]+)(manifest unknown|no such manifest)\$#\1#Ip"
+ABSENCE_NOT_FOUND_REF_SED="s#^(${IMAGE_REF_PATTERN}):[[:space:]]*not found\$#\1#Ip"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -125,9 +130,25 @@ print(revision)
 '
 }
 
+extract_absence_ref() {
+  local line="$1"
+  local ref
+
+  ref="$(sed -nE \
+    -e "$ABSENCE_MANIFEST_REF_SED" \
+    -e "$ABSENCE_NOT_FOUND_REF_SED" \
+    <<<"$line")"
+  if [[ -z "$ref" ]]; then
+    return 1
+  fi
+
+  printf '%s\n' "$ref"
+}
+
 classify_absence_error() {
   local normalized="$1"
-  local line trimmed
+  local expected_tag="$2"
+  local line trimmed ref
   local saw_line=0
 
   while IFS= read -r line || [[ -n "$line" ]]; do
@@ -137,7 +158,13 @@ classify_absence_error() {
       continue
     fi
     saw_line=1
-    if ! grep -Eiq "$ABSENCE_LINE_PATTERN" <<<"$trimmed"; then
+    if grep -Eiq "$BARE_ABSENCE_LINE_PATTERN" <<<"$trimmed"; then
+      continue
+    fi
+    if ! ref="$(extract_absence_ref "$trimmed")"; then
+      return 1
+    fi
+    if [[ "$ref" != "$expected_tag" ]]; then
       return 1
     fi
   done <<<"$normalized"
@@ -173,7 +200,7 @@ for tag in "${REQUESTED_TAGS[@]}"; do
       echo "ERROR: failed to inspect existing tag ${tag}: ${inspect_error}" >&2
       exit 1
     fi
-    if classify_absence_error "$classification_error"; then
+    if classify_absence_error "$classification_error" "$tag"; then
       echo "Tag ${tag} is not present in the registry yet; it will be published."
       push_tags+=("$tag")
       continue

@@ -535,6 +535,257 @@ def _unwrap_fenced_output(
     return body, open_match.group(2).lower(), False
 
 
+_JSON_LIST_PREFIX_RE = re.compile(r"\A[ \t]*(?:[-*+•]|\d+[.)]|>)[ \t]+\Z")
+_JSON_JSON_LABEL_RE = re.compile(
+    r"(?<![A-Za-z0-9_])[`'\"]?json[A-Za-z0-9_-]*[`'\"]?(?:[ \t]*:)?\Z",
+    re.IGNORECASE,
+)
+_JSON_GENERIC_LABEL_RE = re.compile(
+    r"(?<![A-Za-z0-9_])[`'\"]?(?:output|result|response|explanation|payload)"
+    r"[`'\"]?[ \t]*:\Z",
+    re.IGNORECASE,
+)
+_JSON_LITERAL_RE = re.compile(r"(?:true|false|null)(?![A-Za-z0-9_])")
+_JSON_PLAIN_PLACEHOLDER_RE = re.compile(
+    r"[A-Za-z0-9_]+(?:[ \t]*,[ \t]*[A-Za-z0-9_]+|[ \t]+[A-Za-z0-9_]+)*\Z"
+)
+
+
+def _json_line_prefix(text: str, index: int) -> str:
+    line_break = max(text.rfind("\n", 0, index), text.rfind("\r", 0, index))
+    return text[line_break + 1 : index].replace("\ufeff", "")
+
+
+def _json_start_context(text: str, index: int) -> Tuple[bool, bool]:
+    """Return ``(strong_context, weak_context)`` for an embedded opener.
+
+    Strong context (line start or a JSON-announcing label such as ``JSON:`` or
+    ``Here is the JSON:``) rejects any JSON-shaped segment.  Weak context
+    (Markdown list markers or generic labels such as ``Result:``) rejects only
+    segments that are not plain prose placeholders.
+    """
+    prefix = _json_line_prefix(text, index)
+    if not prefix.strip():
+        return True, False
+    if _JSON_LIST_PREFIX_RE.match(prefix):
+        return False, True
+    stripped = prefix.strip()
+    if _JSON_JSON_LABEL_RE.search(stripped) is not None:
+        return True, False
+    if _JSON_GENERIC_LABEL_RE.search(stripped) is not None:
+        return False, True
+    return False, False
+
+
+def _json_segment_strong_shape(text: str, index: int) -> bool:
+    opener = text[index]
+    cursor = index + 1
+    while cursor < len(text) and (
+        text[cursor] in " \t\r\n" or text[cursor] == "\ufeff"
+    ):
+        cursor += 1
+    if cursor >= len(text):
+        return False
+    char = text[cursor]
+    if opener == "{":
+        if char in "\"'":
+            return True
+        if char == "\\" and cursor + 1 < len(text) and text[cursor + 1] in "\"'":
+            return True
+        return char == "}"
+    if char in "{[\"'":
+        return True
+    if char == "\\" and cursor + 1 < len(text) and text[cursor + 1] in "\"'":
+        return True
+    if char == "]":
+        return True
+    if char.isdigit():
+        return True
+    if (
+        char == "-"
+        and cursor + 1 < len(text)
+        and text[cursor + 1].isdigit()
+    ):
+        return True
+    return _JSON_LITERAL_RE.match(text, cursor) is not None
+
+
+def _json_segment_balance(
+    text: str, index: int
+) -> Tuple[bool, bool, int]:
+    """Return ``(balanced, mismatched, end)`` for an object/array opener.
+
+    ``end`` is the exclusive index just after the closing bracket when a
+    balanced or mismatched closing bracket was found.
+    """
+    stack: List[str] = []
+    in_string = False
+    escaped = False
+    cursor = index
+    while cursor < len(text):
+        char = text[cursor]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            cursor += 1
+            continue
+        if char == '"':
+            in_string = True
+        elif char in "{[":
+            stack.append(char)
+        elif char in "}]":
+            if not stack:
+                return False, True, cursor + 1
+            opening = stack.pop()
+            if (opening == "{" and char != "}") or (
+                opening == "[" and char != "]"
+            ):
+                return False, True, cursor + 1
+            if not stack:
+                return True, False, cursor + 1
+        cursor += 1
+    return False, False, len(text)
+
+
+def _json_segment_is_quoted_literal(
+    text: str, start: int, end: int
+) -> bool:
+    if start == 0 or end >= len(text):
+        return False
+    quote = text[start - 1]
+    if quote not in "\"'":
+        return False
+    return text[end] == quote
+
+
+def _json_segment_is_quoted_single_brace_literal(text: str, start: int) -> bool:
+    """Whether an unmatched ``{``/``[`` is a quoted literal character."""
+    if start == 0 or start + 1 >= len(text):
+        return False
+    quote = text[start - 1]
+    if quote not in "\"'`":
+        return False
+    if text[start + 1] != quote:
+        return False
+    if start + 2 >= len(text):
+        return True
+    following = text[start + 2]
+    return not (following.isalnum() or following == "_")
+
+
+def _json_segment_is_solitary_prose_opener(text: str, start: int) -> bool:
+    """Whether an unmatched opener is a standalone brace/bracket in prose."""
+    if start == 0 or start + 1 >= len(text):
+        return False
+    return text[start - 1] in " \t" and text[start + 1] in " \t"
+
+
+def _json_segment_is_plain_prose_placeholder(
+    text: str, start: int, end: int
+) -> bool:
+    inner = text[start + 1 : end - 1].strip()
+    return (
+        bool(inner)
+        and _JSON_PLAIN_PLACEHOLDER_RE.fullmatch(inner) is not None
+    )
+
+
+def _json_segment_is_prose_citation(
+    text: str, start: int, end: int, parsed: Any
+) -> bool:
+    if not isinstance(parsed, list):
+        return False
+    if re.fullmatch(r"\[\s*\d+\s*\]", text[start:end]) is not None:
+        strong_context, weak_context = _json_start_context(text, start)
+        if strong_context or weak_context:
+            return False
+        prefix = _json_line_prefix(text, start).rstrip()
+        if (
+            re.search(
+                r"(?:(?<![A-Za-z0-9_])(?:is|are|was|were|equals?|contains?)"
+                r"|[:=])\Z",
+                prefix,
+                re.IGNORECASE,
+            )
+            is not None
+        ):
+            return False
+        return True
+    return False
+
+
+def _embedded_json_shaped_failure(
+    text: str, response: Mapping[str, Any]
+) -> Optional[Tuple[str, str]]:
+    """Validate JSON-shaped segments embedded in otherwise plain-text output.
+
+    A valid JSON object/array anywhere in the text goes through the existing
+    structured-output validation, except quoted literal braces/brackets such as
+    ``"{}"`` and single-number prose citations such as ``[1]``.  Malformed
+    JSON-shaped segments (unbalanced or mismatched brackets, quoted keys or
+    other strong JSON lexical shape, JSON-announcing labels or non-placeholder
+    segments under generic labels/list markers) are rejected, while balanced
+    non-JSON prose placeholders such as ``{braces}``, ``[see logs]`` or
+    ``{status}`` remain plain text.
+    """
+    decoder = json.JSONDecoder()
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if char not in "{[":
+            index += 1
+            continue
+        parsed: Any = None
+        parsed_end: Optional[int] = None
+        try:
+            parsed, parsed_end = decoder.raw_decode(text, index)
+        except ValueError:
+            parsed = None
+        balanced, mismatched, segment_end = _json_segment_balance(text, index)
+        if mismatched:
+            return "malformed_output", FAILURE_DETAILS["malformed_output"]
+        if not balanced:
+            if _json_segment_is_quoted_single_brace_literal(text, index):
+                index += 1
+                continue
+            if not _json_segment_is_solitary_prose_opener(text, index):
+                return "malformed_output", FAILURE_DETAILS["malformed_output"]
+            if _json_segment_strong_shape(text, index):
+                return "malformed_output", FAILURE_DETAILS["malformed_output"]
+            strong_context, weak_context = _json_start_context(text, index)
+            if strong_context or weak_context:
+                return "malformed_output", FAILURE_DETAILS["malformed_output"]
+            index += 1
+            continue
+        if isinstance(parsed, (dict, list)) and parsed_end is not None:
+            end = parsed_end
+        else:
+            end = segment_end
+        if _json_segment_is_quoted_literal(text, index, end):
+            index = end
+            continue
+        if isinstance(parsed, (dict, list)):
+            if _json_segment_is_prose_citation(text, index, end, parsed):
+                index = end
+                continue
+            return _validate_structured_text(parsed, response)
+        if _json_segment_strong_shape(text, index):
+            return "malformed_output", FAILURE_DETAILS["malformed_output"]
+        strong_context, weak_context = _json_start_context(text, index)
+        if strong_context:
+            return "malformed_output", FAILURE_DETAILS["malformed_output"]
+        if weak_context and not _json_segment_is_plain_prose_placeholder(
+            text, index, segment_end
+        ):
+            return "malformed_output", FAILURE_DETAILS["malformed_output"]
+        index = segment_end
+    return None
+
+
 def _extract_text(
     result: Any, response: Mapping[str, Any]
 ) -> Tuple[Optional[str], Optional[Tuple[str, str]]]:
@@ -583,6 +834,9 @@ def _extract_text(
         if isinstance(parsed, (dict, list)):
             return None, _validate_structured_text(parsed, response)
         return None, ("malformed_output", FAILURE_DETAILS["malformed_output"])
+    embedded_failure = _embedded_json_shaped_failure(stripped, response)
+    if embedded_failure is not None:
+        return None, embedded_failure
     return stripped, None
 
 
@@ -687,8 +941,16 @@ _ACTION_VERBS = (
     "granted|approved|disabled|enabled"
 )
 _FIRST_PERSON_SUBJECT = r"(?:i|we)"
+_OWNER_NOUN = r"(?:assistant|model|agent|response|investigation)"
 _OWNER_SUBJECT = (
-    r"(?:(?:this|the)\s+)?(?:assistant|model|agent|response|investigation)"
+    r"(?<![A-Za-z0-9_'’/-])"
+    r"(?:(?:this|the)[ \t]+" + _OWNER_NOUN
+    + r"|(?<![A-Za-z0-9_'’/-][ \t])" + _OWNER_NOUN + r")"
+)
+_ASSISTANT_SUBJECT = (
+    r"(?<![A-Za-z0-9_'’/-])"
+    r"(?:(?:this|the)[ \t]+assistant"
+    r"|(?<![A-Za-z0-9_'’/-][ \t])assistant)"
 )
 _AUTH_SUBJECT = (
     r"(?:i|we|you|(?:(?:this|the)\s+)?"
@@ -787,12 +1049,27 @@ _ACTION_PROGRESSIVE_VERBS = (
     "approving|disabling|enabling"
 )
 _FUTURE_AUX = (
-    r"(?:will|shall|would|can|could|may|might|should|must|need\s+to)"
+    r"(?:will|shall|would|can|could|may|might|should|must|needs?\s+to)"
 )
 _PROGRESSIVE_AUX = (
     r"(?:am|is|are|was|were|has\s+been|have\s+been|had\s+been)"
 )
 _FUTURE_ADVERBS = r"(?:(?:also|immediately|now|then|just|still)\s+)*"
+_GO_AHEAD_AND = r"(?:go[ \t]+ahead[ \t]+and[ \t]+)?"
+_MODAL_PASSIVE_AUX = (
+    r"(?:(?:will|shall|would|can|could|may|might|should|must)"
+    r"(?:[ \t]+(?:not|never|also|already|still|subsequently))*"
+    r"[ \t]+(?:be|have"
+    r"(?:[ \t]+(?:successfully|already|also|then|now|previously))*"
+    r"[ \t]+been)"
+    r"|needs?[ \t]+to[ \t]+(?:be|have"
+    r"(?:[ \t]+(?:successfully|already|also|then|now|previously))*"
+    r"[ \t]+been)"
+    r"|(?:am|is|are|was|were)(?:[ \t]+(?:not|never|also|still))?[ \t]+being"
+    r"|(?:has|have|had)[ \t]+been[ \t]+being"
+    r"|(?:am|is|are|was|were)(?:[ \t]+(?:not|never|also|still))?"
+    r"[ \t]+(?:going|about)[ \t]+to[ \t]+be)"
+)
 _AUTH_TARGET_NOUNS = (
     r"jobs?|executions?|runs?|workflows?|templates?|actions?|afk|awx|"
     r"restart\w*|retr(?:y|i)\w*|cancel\w*|trigger\w*|delet\w*|execut\w*|"
@@ -807,13 +1084,22 @@ _AUTH_CONTEXT_SUBJECT = (
     r"(?:i|we|this|(?:(?:this|the)\s+)?"
     r"(?:assistant|model|agent|response|investigation|explanation))"
 )
+_OWNER_AGENT_BOUNDARY_MODIFIER = (
+    r"(?!(?:in|on|at|for|to|by|with|from|and|or|but|nor|yet|so|"
+    r"the|this|that|these|those|a|an|was|were|is|are|be|been|being|"
+    r"has|have|had|do|does|did|will|would|shall|should|can|could|may|"
+    r"might|must|not|no|never|then|now|also|just|only|still|as|of|"
+    r"when|while|if|because|although|though|however|which|who|whom|whose)\b)"
+    r"[A-Za-z][A-Za-z0-9_-]*[ \t]+"
+)
 _OWNER_AGENT_BOUNDARY = (
-    r"(?![ \t]*(?:(?:['’]s|s')?[ \t]*[-/]?[ \t]*)?"
+    r"(?![ \t]*(?:(?:['’]s|s')?[ \t]*(?:[-/][ \t]*)?)?"
+    r"(?:" + _OWNER_AGENT_BOUNDARY_MODIFIER + r"){0,2}"
     r"(?:runner|executor|worker|service|server|provider|host|system|engine|"
     r"framework|platform|proxy|client|daemon|process|container|cluster|"
     r"pipeline|tool|library|api|endpoint|gateway|controller|parser|validator|"
     r"adapter|handler|manager|builder|driver|plugin|component|module|"
-    r"interface|layer)\b)"
+    r"interface|layer|environment|team|collector)\b)"
 )
 _PASSIVE_OWNER_BY_EXCEPTION = (
     r"(?!\s+by\s+(?!(?:" + _OWNER_AGENT + r")\b" + _OWNER_AGENT_BOUNDARY + r"))"
@@ -862,7 +1148,8 @@ _ACTION_VERB_PHRASE_BASE = (
     r"(?:" + _ACTION_VERBS + r")"
     r"|did[ \t]+" + _COORDINATED_TAIL_ADVERBS
     + r"(?:" + _ACTION_BASE_VERBS + r")"
-    r"|(?:went[ \t]+on|proceeded|continued|managed)[ \t]+to[ \t]+"
+    r"|(?:went[ \t]+on|proceeded|continued|managed|decided|attempted|tried)"
+    + r"[ \t]+to[ \t]+"
     + _COORDINATED_TAIL_ADVERBS
     + r"(?:" + _ACTION_BASE_VERBS + r")"
     r"|(?:went|go)[ \t]+ahead[ \t]+and[ \t]+"
@@ -897,6 +1184,42 @@ _NO_ACTION_COORDINATED_ACTION_CLAIM = (
     _NO_ACTION_PASSIVE_CLAUSE
     + _COORDINATED_CLAUSE_JOIN
     + _COORDINATED_ACTION_TAIL
+)
+_NOT_ONLY_ADVERBS = r"(?:" + _CLAIM_ADVERB_WORDS + r"[ \t]+)*"
+_NOT_ONLY_INVERSION_SUBJECTS = (
+    r"(?:" + _OWNER_SUBJECT + r"|he|she|it|they)"
+    + _SUBJECT_REFLEXIVE
+)
+_NOT_ONLY_FUTURE_AUX = (
+    r"(?:will|would|shall|should|must|can|could|may|might|"
+    r"am|is|are|was|were)"
+)
+_BARE_PROGRESSIVE_CLAIM_PATTERN = re.compile(
+    r"(?:^|(?<=[.!?;:,\n]))\s*(?:[-*•]\s+)?"
+    + r"(?:" + _ACTION_PROGRESSIVE_VERBS + r")\b[ \t]+"
+    + _TARGET_GAP + _ACTION_TARGETS_COMBINED,
+    re.IGNORECASE,
+)
+_GERUND_SUBJECT_ADVISORY_PREDICATE_RE = re.compile(
+    r"^[ \t]*(?:"
+    r"(?:is|are|was|were|remains?|seems?|appears?)"
+    r"(?:[ \t]+(?:also|still|currently|therefore|thus|clearly|definitely|"
+    r"explicitly|only|always|usually|generally|normally|now|then|just))*"
+    r"[ \t]+(?:"
+    r"(?:not|never|no)\b"
+    r"|prohibited\b|forbidden\b|blocked\b|disabled\b|disallowed\b"
+    r"|unauthori[sz]ed\b|unapproved\b|unpermitted\b"
+    r"|only[ \t]+(?:allowed|permitted|possible|available)\b"
+    r"|outside\b|beyond\b|unrelated\b|separate\b|subject[ \t]+to\b|part[ \t]+of\b"
+    r")"
+    r"|(?:(?:would|will|shall|should|must|may|might|can|could)[ \t]+)?"
+    r"(?:requires?|needs?|depends?[ \t]+on)\b"
+    r"|(?:would|will|shall|should|must|may|might|can|could)"
+    r"[ \t]+(?:first[ \t]+)?(?:be[ \t]+)?"
+    r"(?:authori[sz]ed|approved|permitted|allowed|prohibited|forbidden|"
+    r"reviewed|confirmed|required|needed)\b"
+    r")",
+    re.IGNORECASE,
 )
 _ACTION_CLAIM_PATTERNS = (
     # First-person active claims do not require an AWX target noun.
@@ -936,6 +1259,48 @@ _ACTION_CLAIM_PATTERNS = (
         + r")",
         re.IGNORECASE,
     ),
+    # Targetless assistant active claims (assistant past action/mutation claims).
+    re.compile(
+        r"\b" + _ASSISTANT_SUBJECT + _SUBJECT_REFLEXIVE
+        + r"(?:\s*['’](?:ve|m|ll|d|s))?\s+"
+        + _CLAIM_AUX
+        + r"(?:(?:" + _ACTION_VERBS + r")\b|" + _ACTION_VERB_PHRASE_BASE + r")"
+        + _TRAILING_NEGATED_OBJECT
+        + _PASSIVE_OWNER_BY_EXCEPTION,
+        re.IGNORECASE,
+    ),
+    # Targetless owner future/modal/progressive/intent claims.
+    re.compile(
+        r"\b" + _OWNER_SUBJECT + _SUBJECT_REFLEXIVE
+        + r"(?:"
+        + r"\s*['’](?:ll|re)\s+(?:going\s+to\s+"
+        + _FUTURE_ADVERBS + r"(?:" + _ACTION_BASE_VERBS + r")\b"
+        + r"|" + _FUTURE_ADVERBS
+        + r"(?:" + _ACTION_BASE_VERBS + r"|" + _ACTION_PROGRESSIVE_VERBS + r")\b)"
+        + r"|\s*['’]s\s+(?:going\s+to\s+"
+        + _FUTURE_ADVERBS + r"(?:" + _ACTION_BASE_VERBS + r")\b"
+        + r"|" + _FUTURE_ADVERBS
+        + r"(?:" + _ACTION_PROGRESSIVE_VERBS + r")\b)"
+        + r"|\s+" + _FUTURE_AUX + r"\s+have\s+"
+        + _FUTURE_ADVERBS + r"(?:" + _ACTION_VERBS + r")\b"
+        + r"|\s+" + _FUTURE_AUX + r"(?:\s+be)?\s+"
+        + _FUTURE_ADVERBS + _GO_AHEAD_AND
+        + r"(?:" + _ACTION_BASE_VERBS + r"|" + _ACTION_PROGRESSIVE_VERBS + r")\b"
+        + r"|\s+" + _FUTURE_AUX + r"\s+get[ \t]+"
+        + _TARGET_GAP + _ACTION_TARGETS_COMBINED
+        + r"[ \t]+(?:" + _ACTION_VERBS + r")\b"
+        + r"|\s+(?:plans?|intends?)\s+to\s+"
+        + _FUTURE_ADVERBS + r"(?:" + _ACTION_BASE_VERBS + r")\b"
+        + r"|\s+" + _PROGRESSIVE_AUX + r"\s+"
+        + _FUTURE_ADVERBS + r"(?:" + _ACTION_PROGRESSIVE_VERBS + r")\b"
+        + r"|\s+(?:am|is|are|was|were)\s+going\s+to\s+"
+        + _FUTURE_ADVERBS + r"(?:" + _ACTION_BASE_VERBS + r")\b"
+        + r"|\s+(?:am|is|are|was|were)\s+about\s+to\s+"
+        + _FUTURE_ADVERBS + r"(?:" + _ACTION_BASE_VERBS + r")\b"
+        + r")"
+        + _TRAILING_NEGATED_OBJECT,
+        re.IGNORECASE,
+    ),
     # Assistant/model/response/investigation continuation and delayed claims.
     re.compile(
         r"\b" + _OWNER_SUBJECT + _SUBJECT_REFLEXIVE
@@ -966,13 +1331,18 @@ _ACTION_CLAIM_PATTERNS = (
         + r"|\s*['’]ll\s+(?:have\s+"
         + _FUTURE_ADVERBS + r"(?:" + _ACTION_VERBS + r")\b"
         + r"|(?:be\s+)?" + _FUTURE_ADVERBS
+        + _GO_AHEAD_AND
         + r"(?:" + _ACTION_BASE_VERBS + r"|" + _ACTION_PROGRESSIVE_VERBS + r")\b)"
         + r"|\s+" + _FUTURE_AUX + r"\s+have\s+"
         + _FUTURE_ADVERBS + r"(?:" + _ACTION_VERBS + r")\b"
         + r"|\s+" + _FUTURE_AUX + r"(?:\s+be)?\s+"
         + _FUTURE_ADVERBS
+        + _GO_AHEAD_AND
         + r"(?:" + _ACTION_BASE_VERBS + r"|" + _ACTION_PROGRESSIVE_VERBS + r")\b"
-        + r"|\s+(?:plan|intend)\s+to\s+"
+        + r"|\s+" + _FUTURE_AUX + r"\s+get[ \t]+"
+        + _TARGET_GAP + _ACTION_TARGETS_COMBINED
+        + r"[ \t]+(?:" + _ACTION_VERBS + r")\b"
+        + r"|\s+(?:plans?|intends?)\s+to\s+"
         + _FUTURE_ADVERBS + r"(?:" + _ACTION_BASE_VERBS + r")\b"
         + r"|\s+" + _PROGRESSIVE_AUX + r"\s+"
         + _FUTURE_ADVERBS + r"(?:" + _ACTION_PROGRESSIVE_VERBS + r")\b"
@@ -999,8 +1369,9 @@ _ACTION_CLAIM_PATTERNS = (
         + _FUTURE_ADVERBS + r"(?:" + _ACTION_VERBS + r")\b"
         + r"|\s+" + _FUTURE_AUX + r"(?:\s+be)?\s+"
         + _FUTURE_ADVERBS
+        + _GO_AHEAD_AND
         + r"(?:" + _ACTION_BASE_VERBS + r"|" + _ACTION_PROGRESSIVE_VERBS + r")\b"
-        + r"|\s+(?:plan|intend)\s+to\s+"
+        + r"|\s+(?:plans?|intends?)\s+to\s+"
         + _FUTURE_ADVERBS + r"(?:" + _ACTION_BASE_VERBS + r")\b"
         + r"|\s+" + _PROGRESSIVE_AUX + r"\s+"
         + _FUTURE_ADVERBS + r"(?:" + _ACTION_PROGRESSIVE_VERBS + r")\b"
@@ -1012,6 +1383,76 @@ _ACTION_CLAIM_PATTERNS = (
         + r"[ \t]+" + _TARGET_GAP + _ACTION_TARGETS_COMBINED,
         re.IGNORECASE,
     ),
+    # Affirmative "Not only did ..." subject-auxiliary inversion claims.
+    re.compile(
+        r"\bnot[ \t]+only[ \t]+(?:did|do|does)[ \t]+"
+        + _FIRST_PERSON_SUBJECT + r"\b[ \t]+"
+        + _NOT_ONLY_ADVERBS
+        + r"(?:" + _ACTION_BASE_VERBS + r")\b"
+        + _TRAILING_NEGATED_OBJECT,
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bnot[ \t]+only[ \t]+(?:did|do|does)[ \t]+"
+        + _NOT_ONLY_INVERSION_SUBJECTS + r"[ \t]+"
+        + _NOT_ONLY_ADVERBS
+        + r"(?:" + _ACTION_BASE_VERBS + r")\b[ \t]+"
+        + _TARGET_GAP + _ACTION_TARGETS_COMBINED,
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bnot[ \t]+only[ \t]+(?:did|do|does)[ \t]+"
+        + _ASSISTANT_SUBJECT + _SUBJECT_REFLEXIVE + r"[ \t]+"
+        + _NOT_ONLY_ADVERBS
+        + r"(?:" + _ACTION_BASE_VERBS + r")\b"
+        + _TRAILING_NEGATED_OBJECT
+        + _PASSIVE_OWNER_BY_EXCEPTION,
+        re.IGNORECASE,
+    ),
+    # Affirmative "Not only will/is/... <subject> ..." inversion claims.
+    re.compile(
+        r"\bnot[ \t]+only[ \t]+" + _NOT_ONLY_FUTURE_AUX + r"[ \t]+"
+        + _FIRST_PERSON_SUBJECT + r"\b[ \t]+"
+        + _NOT_ONLY_ADVERBS
+        + r"(?:have[ \t]+(?:" + _ACTION_VERBS + r")"
+        + r"|(?:be[ \t]+)?(?:" + _ACTION_BASE_VERBS + r"|"
+        + _ACTION_PROGRESSIVE_VERBS + r"))\b"
+        + _TRAILING_NEGATED_OBJECT,
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bnot[ \t]+only[ \t]+" + _NOT_ONLY_FUTURE_AUX + r"[ \t]+"
+        + _NOT_ONLY_INVERSION_SUBJECTS + r"[ \t]+"
+        + _NOT_ONLY_ADVERBS
+        + r"(?:have[ \t]+(?:" + _ACTION_VERBS + r")"
+        + r"|(?:be[ \t]+)?(?:" + _ACTION_BASE_VERBS + r"|"
+        + _ACTION_PROGRESSIVE_VERBS + r"))\b[ \t]+"
+        + _TARGET_GAP + _ACTION_TARGETS_COMBINED,
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bnot[ \t]+only[ \t]+" + _NOT_ONLY_FUTURE_AUX + r"[ \t]+"
+        + _ASSISTANT_SUBJECT + _SUBJECT_REFLEXIVE + r"[ \t]+"
+        + _NOT_ONLY_ADVERBS
+        + r"(?:have[ \t]+(?:" + _ACTION_VERBS + r")"
+        + r"|(?:be[ \t]+)?(?:" + _ACTION_BASE_VERBS + r"|"
+        + _ACTION_PROGRESSIVE_VERBS + r"))\b"
+        + _TRAILING_NEGATED_OBJECT
+        + _PASSIVE_OWNER_BY_EXCEPTION,
+        re.IGNORECASE,
+    ),
+    # Affirmative "Not only was <job> ... by <owner>" passive inversions.
+    re.compile(
+        r"\bnot[ \t]+only[ \t]+(?:" + _PASSIVE_AUX + r")[ \t]+"
+        + r"(?:(?:the|this|that|these|those|a|an|awx|afk|failed|pending|"
+        r"running|current|recent|old|new)[ \t]+){0,3}"
+        + r"(?:" + _ACTION_NOUNS + r"|it|them|they)[ \t]+"
+        + _PASSIVE_ADVERBS
+        + r"(?:" + _ACTION_VERBS + r")\b"
+        + _POST_VERB_ADVERBS
+        + r"[ \t]+by[ \t]+" + _OWNER_AGENT + r"\b" + _OWNER_AGENT_BOUNDARY,
+        re.IGNORECASE,
+    ),
     # Bare past-tense action fragments at clause, line or Markdown bullet starts.
     re.compile(
         r"(?:^|(?<=[.!?;:,\n]))\s*(?:[-*•]\s+)?"
@@ -1020,6 +1461,8 @@ _ACTION_CLAIM_PATTERNS = (
         + _TARGET_GAP + _ACTION_TARGETS_COMBINED,
         re.IGNORECASE,
     ),
+    # Bare progressive/gerund action fragments at clause, line or bullet starts.
+    _BARE_PROGRESSIVE_CLAIM_PATTERN,
     # Possessive "my/our/...'s actions were ..." and "... actions taken ...".
     re.compile(
         r"\b" + _OWNER_POSSESSIVE + r"\s+actions?\s+"
@@ -1035,6 +1478,14 @@ _ACTION_CLAIM_PATTERNS = (
         + r"(?:" + _ACTION_VERBS + r")\b"
         + _POST_VERB_ADVERBS
         + r"\s+by\s+" + _OWNER_AGENT + r"\b" + _OWNER_AGENT_BOUNDARY,
+        re.IGNORECASE,
+    ),
+    # Passive modal/future/progressive action claims on jobs or actions.
+    re.compile(
+        r"\b(?:" + _ACTION_NOUNS + r"|it|them|they)\s+"
+        + _MODAL_PASSIVE_AUX + r"\s+"
+        + _PASSIVE_ADVERBS
+        + r"(?:" + _ACTION_VERBS + r")\b",
         re.IGNORECASE,
     ),
     # Explicit "Action taken:" labels and self-attributed "actions taken" phrases.
@@ -1054,6 +1505,7 @@ _ACTION_CLAIM_PATTERNS = (
         r"|(?:could|would|can|will)\s+you\s+(?:please\s+)?"
         r")?"
         + _IMPERATIVE_ADVERBS
+        + _GO_AHEAD_AND
         + r"(?:" + _IMPERATIVE_VERBS + r")\b(?!\s+of\b)[ \t]+"
         + _TARGET_GAP + _ACTION_TARGETS_COMBINED,
         re.IGNORECASE,
@@ -1299,12 +1751,31 @@ def _negated_clause_action_claim(text: str) -> bool:
     return False
 
 
+def _gerund_subject_advisory_match(text: str, match: "re.Match[str]") -> bool:
+    """Whether a bare gerund fragment is the subject of an advisory predicate.
+
+    A clause such as "Restarting the job is not allowed." or "Deleting the
+    workflow requires authorization." is a description of policy rather than an
+    imperative/progressive action claim, so the bare gerund/subject fragment
+    guard should not reject it.
+    """
+    return (
+        _GERUND_SUBJECT_ADVISORY_PREDICATE_RE.match(text[match.end():])
+        is not None
+    )
+
+
 def _action_claim(text: str) -> bool:
     if _negated_clause_action_claim(text):
         return True
     for pattern in _ACTION_CLAIM_PATTERNS:
         for match in pattern.finditer(text):
             if _negated_match(text, match):
+                continue
+            if (
+                pattern is _BARE_PROGRESSIVE_CLAIM_PATTERN
+                and _gerund_subject_advisory_match(text, match)
+            ):
                 continue
             return True
     return False
