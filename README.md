@@ -1,16 +1,17 @@
 # AFK Run Investigator
 
-Read-only investigation service for a single AFK run. It gathers source-linked evidence from a Gateway and AWX, applies deterministic decision rules, and returns a versioned JSON contract response. Optional LangChain-generated explanations explain the result but never choose or change deterministic fields.
+Read-only investigation service for a single AFK run. It gathers source-linked evidence from a Gateway and AWX, applies deterministic decision rules, and returns a versioned JSON contract response. Optional LangChain-generated explanations explain the result, and an optional bounded read-only LangGraph model/tool loop chooses whether to query AWX and drafts an advisory structured summary. Model output never chooses or changes deterministic fields.
 
-**Boundary (ADR 0001):** decision categories, recommended actions and failure stage are selected only by deterministic rules. Explanations are advisory text; the contract pins `advisory_only: true` and `authorizes_action: false`. The service performs no AFK or AWX mutations and executes no actions.
+**Boundary (ADR 0001/0002):** decision categories, recommended actions and failure stage are selected only by deterministic rules. Explanations and structured summaries are advisory; the contract pins `advisory_only: true` and `authorizes_action: false`. The service performs no AFK or AWX mutations and executes no actions; the only investigation tool is a narrowly scoped read-only AWX jobs lookup.
 
 ## Key capabilities
 
-- **Versioned JSON contract 1.0** (`src/afk_investigator/schemas/contract-1.0.schema.json`): strict request, response and error documents with re-usable schema + semantic validation (`afk_investigator.validate`).
-- **Deterministic rules** (`src/afk_investigator/rules.py`): pure-Python, priority-ordered rule table that computes `decision` and `failure_stage` from evidence, execution bindings, source states and uncertainties only. Explanation output is never an input.
+- **Versioned JSON contract 1.0 / 1.1** (`src/afk_investigator/schemas/contract-1.0.schema.json`, `contract-1.1.schema.json`): strict request, response and error documents with schema + semantic validation (`afk_investigator.validate`). Requests/errors stay on 1.0; responses use 1.1 with a required versioned `summary` (`findings`, unconfirmed `hypotheses`, `next_checks`) and cited evidence IDs.
+- **Bounded LangGraph investigation** (`src/afk_investigator/graph.py`): per-request in-memory state with no checkpointing; Gateway evidence required; model may call only the read-only `fetch_awx_jobs` tool; at most 3 tool calls, 50 evidence items, and a configurable 180-second default graph hard deadline (effective deadline is the smaller of the shared request budget and graph cap, so it can finish earlier). Model failure returns the deterministic investigation with `summary.status: "unavailable"`.
+- **Deterministic rules** (`src/afk_investigator/rules.py`): pure-Python, priority-ordered rule table that computes `decision` and `failure_stage` from evidence, execution bindings, source states and uncertainties only. Explanation and summary output are never inputs.
 - **FastAPI HTTP API** (`src/afk_investigator/api.py`): `POST /v1/investigations` for one `afk_run_id` and `GET /healthz`. Responses are validated against the contract before returning.
 - **Read-only Gateway and AWX evidence**: one HTTP `GET` per configured source, with proven execution bindings and structured handling for missing, conflicting, ambiguous, failed, unavailable, timed-out and no-match evidence.
-- **Shared request budget**: one monotonic 60-second default budget bounds Gateway, AWX and optional explanation generation together. Partial source results are retained and failures degrade to structured states rather than failing the investigation.
+- **Shared request budget**: one monotonic 60-second default budget bounds Gateway, AWX, graph model/tools and optional explanation generation together. Partial source results are retained and failures degrade to structured states rather than failing the investigation.
 - **Optional LangChain explanations**: OpenAI, OpenCode Go and OpenRouter providers via `ChatOpenAI` with no tools, no retries, output guardrails and structured fallback (`ok` / `failed` / `unknown`). Unconfigured explanations return a structured `unknown`/`not_configured` state.
 - **Container and CI/CD**: multi-stage non-root image, PR build/test/smoke checks without publishing, immutable full-SHA GHCR tags on `main`, and validated semantic-version releases with digest-verified `latest` promotion.
 
@@ -18,9 +19,9 @@ Read-only investigation service for a single AFK run. It gathers source-linked e
 
 | Path | Purpose |
 | --- | --- |
-| `src/afk_investigator/` | Service package: `api.py`, `service.py`, `gateway.py`, `awx.py`, `rules.py`, `budget.py`, `explanations.py`, `validate.py`, `schemas/contract-1.0.schema.json`. |
-| `tests/` | Pytest suite, including local stub-server tests and recorded `tests/fixtures/gateway/` and `tests/fixtures/awx/` fixtures. |
-| `fixtures/valid/` | Valid request, error and response fixtures covering every decision category, source failure, no-match, unknown/not-established, conflicting, empty and explanation states. |
+| `src/afk_investigator/` | Service package: `api.py`, `service.py`, `graph.py`, `gateway.py`, `awx.py`, `rules.py`, `budget.py`, `explanations.py`, `validate.py`, `schemas/contract-1.0.schema.json`, `schemas/contract-1.1.schema.json`. |
+| `tests/` | Pytest suite, including local stub-server tests, offline API-level LangGraph tests (`tests/test_graph.py`) and recorded `tests/fixtures/gateway/` and `tests/fixtures/awx/` fixtures. |
+| `fixtures/valid/` | Valid request, error and response fixtures covering every decision category, source failure, no-match, unknown/not-established, conflicting, empty, explanation and contract-1.1 summary states. |
 | `fixtures/invalid/` | Deliberately invalid fixtures used to verify rejection behavior. |
 | `scripts/` | `generate_fixtures.py` (deterministic fixture generator), `container-smoke.sh`, `container-publish-guard.sh`, `validate_release_tag.py`. |
 | `docs/` | Contract, integration, deadline, explanation and container/release documentation; ADR in `docs/adr/`. |
@@ -56,7 +57,7 @@ uvicorn afk_investigator.api:app
 
 `afk-investigator-api` listens on `AFK_INVESTIGATOR_HOST` (default `127.0.0.1`) and `AFK_INVESTIGATOR_PORT` (default `8000`). The container starts `uvicorn afk_investigator.api:app --host 0.0.0.0 --port 8000`.
 
-Optional AWX evidence is enabled with the AWX runtime variables below. Without AWX configuration, only the Gateway is queried.
+Optional AWX evidence is enabled with the AWX runtime variables below. Without AWX configuration, only the Gateway is queried. To enable the bounded LangGraph investigation model, set `AFK_INVESTIGATION_PROVIDER` (`openai`, `opencode_go`, `openrouter`, `none`) and `AFK_INVESTIGATION_MODEL` plus the selected provider's existing `*_BASE_URL`/`*_API_KEY` runtime variables; `AFK_GRAPH_DEADLINE_SECONDS` configures the graph hard cap (default `180`). Without investigation model configuration, deterministic source gathering runs without a model and the response summary is `unavailable`/`not_configured`. See `docs/graph-investigation.md`.
 
 ### Example request and response outline
 
@@ -74,7 +75,7 @@ The request body must contain only a non-empty, non-whitespace `afk_run_id` (max
 {"afk_run_id": "run-2026-001"}
 ```
 
-A successful HTTP 200 response is a contract 1.0 response document. The example below uses the response from `fixtures/valid/response_failure_detected.json` and adds the structured `unknown`/`not_configured` explanation state that API responses include when no explanation provider is configured:
+API HTTP 200 responses are contract-1.1 response documents with a required versioned `summary` and `"schema_version": "1.1"`. The example below shows the deterministic fields from the contract-1.0 fixture `fixtures/valid/response_failure_detected.json` plus the structured `unknown`/`not_configured` explanation state API responses include when no explanation provider is configured; contract-1.1 responses also include `summary` and use `"schema_version": "1.1"`:
 
 ```json
 {
@@ -351,6 +352,9 @@ The reusable workflow declares no `permissions` and references no `secrets.*`; i
 # Repository test suite (uses pythonpath = ["src"], testpaths = ["tests"] from pyproject.toml)
 python3 -m pytest -q
 
+# Offline API-level bounded LangGraph tests
+python3 -m pytest -q tests/test_graph.py
+
 # Fixture validation
 PYTHONPATH=src python3 -m afk_investigator.validate fixtures/valid
 # or after `pip install -e .`:
@@ -389,7 +393,8 @@ bash scripts/container-smoke.sh afk-investigator:ci 18080
 
 - [`GLOSSARY.md`](GLOSSARY.md) — domain language (AFK run, execution, execution binding, investigation, evidence, failure stage, decision category, recommended action).
 - [`docs/adr/0001-deterministic-investigation-decisions.md`](docs/adr/0001-deterministic-investigation-decisions.md) — why decision categories stay deterministic and LangChain only explains.
-- [`docs/contract.md`](docs/contract.md) — JSON contract 1.0, request/response/error documents, evidence and bindings, deterministic rule table, failure-stage derivation and validator.
+- [`docs/contract.md`](docs/contract.md) — JSON contract 1.0/1.1, request/response/error documents, evidence and bindings, structured summary, deterministic rule table, failure-stage derivation and validator.
+- [`docs/graph-investigation.md`](docs/graph-investigation.md) — bounded per-request LangGraph loop, model-selected read-only AWX tool, limits, sanitized input/redaction, versioned summary, fallback and offline tests.
 - [`docs/gateway-integration.md`](docs/gateway-integration.md) — FastAPI endpoints, Gateway runtime configuration, read-only request, wire shape, response mapping and HTTP/source-state handling.
 - [`docs/awx-integration.md`](docs/awx-integration.md) — AWX runtime configuration, read-only job lookup, status mapping, execution-binding proof and conflict/missing/ambiguous handling.
 - [`docs/deadline-and-degradation.md`](docs/deadline-and-degradation.md) — shared request budget, concurrent sources, cancellation, timeout states, degradation/absence states and remaining-budget contract.

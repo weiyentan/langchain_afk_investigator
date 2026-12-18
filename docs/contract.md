@@ -1,4 +1,4 @@
-# AFK Investigation JSON Contract 1.0
+# AFK Investigation JSON Contract 1.0 / 1.1
 
 This document defines the machine-validated JSON contract and the
 deterministic AWX-facing decision rules for a read-only investigation of one
@@ -8,17 +8,23 @@ and execution evidence with proven execution bindings
 (`docs/awx-integration.md`); issue #5 adds optional LangChain-generated
 explanations with structured fallback states (`docs/explanations.md`);
 issue #6 adds PR-only container builds and smoke checks
-(`docs/container-builds.md`). Image publishing and state-changing actions
+(`docs/container-builds.md`). Issue #13 adds the bounded LangGraph
+investigation loop and the versioned structured summary response contract
+(`docs/graph-investigation.md`). Image publishing and state-changing actions
 remain out of scope.
 
-The contract is versioned with `"schema_version": "1.0"`. The authoritative
-JSON Schema (Draft 2020-12) is:
+The request and error documents stay on `"schema_version": "1.0"`. Responses
+use `"schema_version": "1.1"` and carry the required versioned `summary`
+field; contract-1.0 response documents remain valid for backward
+compatibility. The authoritative JSON Schemas (Draft 2020-12) are:
 
 - `src/afk_investigator/schemas/contract-1.0.schema.json`
+- `src/afk_investigator/schemas/contract-1.1.schema.json` (response 1.1)
 
-It defines three document kinds under `$defs`: `request`, `response`, and
+Both define three document kinds under `$defs`: `request`, `response`, and
 `error` (the error/rejection document). Every object is strict
-(`additionalProperties: false`).
+(`additionalProperties: false`). The validator dispatches responses by
+`schema_version` and always validates requests and errors against 1.0.
 
 ## Request
 
@@ -38,15 +44,38 @@ Required top-level fields:
 
 | Field | Meaning |
 | --- | --- |
-| `schema_version` | Constant `"1.0"`. |
+| `schema_version` | Constant `"1.1"` for API responses (contract-1.0 responses remain valid). |
 | `afk_run_id` | The investigated AFK run; must match every evidence identity and execution binding. |
-| `evidence` | Source-linked facts about the run or an execution. |
+| `evidence` | Source-linked facts about the run or an execution (at most 50 items). |
 | `execution_bindings` | Recorded association between the run, an execution, and a job or session. |
 | `failure_stage` | `{"status": "established"|"unknown", "value": "gateway"|"awx"|"afk_run"|"execution"|"none"|null, "evidence_ids": [...]}`. Unknown has `value: null`. |
 | `decision` | Deterministic advisory classification: `category`, `recommended_action`, `advisory_only: true`, `authorizes_action: false`, `rule_id`, sorted `basis_evidence_ids`. |
 | `source_states` | One state per queried source (`gateway`, `awx`). |
 | `uncertainties` | Explicit facts that are not established, missing, conflicting or ambiguous. |
+| `summary` | Required on contract-1.1 responses: versioned advisory structured summary with separate `findings`, `hypotheses` and `next_checks`. See below. |
 | `explanation` | Optional slot in the schema; may be absent, `null`, or an explanation object with required `text` and optional `provider`, `model`, `status` (`ok`/`failed`/`unknown`) and structured `failure` (`code`, `detail`). API responses always include a structured explanation state (for example `unknown`/`not_configured` when no provider is configured). Never read by the rules; see `docs/explanations.md`. |
+
+### Structured summary (contract 1.1)
+
+`summary` is a strict object with `version: "1"`, `status: "ok"|"unavailable"`,
+and arrays `findings`, `hypotheses`, `next_checks` (each at most 20 items):
+
+- `findings[]`: `{"text": "...", "evidence_ids": ["ev-..."]}`. Every finding
+  must cite at least one evidence ID, and every cited ID must be present in the
+  response's capped `evidence` list (enforced semantically by the validator).
+- `hypotheses[]`: `{"text": "...", "confirmed": false}`. Hypotheses are always
+  explicitly unconfirmed; `confirmed: true` is rejected by the schema.
+- `next_checks[]`: `{"text": "..."}`. Advisory read-only checks only.
+- `failure`: required when `status` is `"unavailable"`, forbidden when `"ok"`.
+  Unavailable summaries carry empty arrays and a fixed-code, fixed-detail
+  failure (`not_configured`, `timed_out`, `deadline_exceeded`,
+  `malformed_output`, `ungrounded_output`, `tool_call_rejected`,
+  `unexpected_error`, ...). Details never contain credentials, raw source
+  bodies or exception text.
+
+The deterministic decision and failure-stage fields are computed from the
+capped evidence and remain authoritative; the summary is advisory and never
+authorizes an action.
 
 ### Evidence
 
@@ -206,23 +235,30 @@ After `pip install -e .`, `python -m afk_investigator.validate` and the
 
 Validation runs JSON Schema validation (including formats) and, for responses,
 semantic checks: run identity consistency, unique evidence/binding IDs, valid
-evidence references, one state per source, and deterministic equality of
-`decision` and `failure_stage`.
+evidence references, one state per source, deterministic equality of
+`decision` and `failure_stage`, and for contract 1.1 that every
+`summary.findings[].evidence_ids` cites an evidence ID present in the response
+and every hypothesis is unconfirmed. Responses are dispatched to the 1.0 or
+1.1 schema by `schema_version`; unsupported versions are rejected.
 
 ## Fixtures and tests
 
 - `fixtures/valid/` — request, error and one response fixture for every
   supported decision category/action, plus source-failure, no-match,
-  not-established, conflicting, empty, explanation-present and structured
-  explanation-failure responses.
+  not-established, conflicting, empty, explanation-present, structured
+  explanation-failure and contract-1.1 summary responses.
 - `fixtures/invalid/` — extra-property, non-advisory decision, unknown source
-  state, mismatched run identity, missing error code, and a conflicting
-  evidence response falsely claiming `no_failure_detected`.
+  state, mismatched run identity, missing error code, a conflicting evidence
+  response falsely claiming `no_failure_detected`, and contract-1.1 summaries
+  with unknown citations or a confirmed hypothesis.
 - `scripts/generate_fixtures.py` — deterministic fixture generator.
 - `tests/test_contract.py` — covers every category/action, unknown and
   insufficient paths, conflicts/ambiguity/unsupported input, source-failure
   distinctions, failure-stage derivation, order-independent repeatability,
   explanation isolation, invalid fixture rejection and CLI exit behavior.
+- `tests/test_graph.py` — offline API-level LangGraph tests with a scripted
+  model and fake Gateway/AWX tools covering routing, tool-call/time/evidence
+  limits, citations, redaction and model failure.
 
 Run tests from the repository worktree root:
 

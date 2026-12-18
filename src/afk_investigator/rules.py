@@ -10,6 +10,9 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 SCHEMA_VERSION = "1.0"
+# Response documents gained the versioned structured summary in contract 1.1;
+# requests and error documents remain on contract 1.0.
+RESPONSE_SCHEMA_VERSION = "1.1"
 
 DECISION_CATEGORIES: Tuple[str, ...] = (
     "no_failure_detected",

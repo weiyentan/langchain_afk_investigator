@@ -12,12 +12,20 @@ from typing import Any, Callable, Dict, Iterable, List, Optional
 from . import rules
 from .awx import AwxClient, AwxFetchResult
 from .budget import (
+    DEFAULT_GRAPH_DEADLINE_SECONDS,
     RequestBudget,
     deadline_seconds_from_env,
+    graph_deadline_seconds_from_env,
     normalize_deadline_seconds,
 )
 from .explanations import ExplanationGenerator, fallback_explanation
 from .gateway import GatewayClient, GatewayFetchResult
+from .graph import (
+    GraphInvestigator,
+    bound_evidence,
+    investigation_model_from_env,
+    unavailable_summary,
+)
 from .validate import ContractValidationError, validate_document, validation_errors
 
 logger = logging.getLogger(__name__)
@@ -313,6 +321,8 @@ class InvestigationService:
         monotonic_clock: Optional[Callable[[], float]] = None,
         budget_factory: Optional[Callable[[], RequestBudget]] = None,
         explanation_generator: Optional[ExplanationGenerator] = None,
+        investigation_model: Optional[Any] = None,
+        graph_deadline_seconds: Optional[float] = None,
     ) -> None:
         self._gateway_client = gateway_client
         self._awx_client = awx_client
@@ -324,6 +334,18 @@ class InvestigationService:
         self._monotonic_clock = monotonic_clock
         self._budget_factory = budget_factory
         self._explanation_generator = explanation_generator
+        self._investigation_model = (
+            investigation_model
+            if investigation_model is not None
+            else investigation_model_from_env()
+        )
+        self._graph_deadline_seconds = (
+            normalize_deadline_seconds(
+                graph_deadline_seconds, default=DEFAULT_GRAPH_DEADLINE_SECONDS
+            )
+            if graph_deadline_seconds is not None
+            else graph_deadline_seconds_from_env()
+        )
 
     def create_budget(
         self,
@@ -480,24 +502,57 @@ class InvestigationService:
         self, afk_run_id: str, *, budget: Optional[RequestBudget] = None
     ) -> InvestigationContext:
         active_budget = budget if budget is not None else self.create_budget()
-        fetch_results = await self._gather(afk_run_id, active_budget)
-
         evidence: List[Dict[str, Any]] = []
         bindings: List[Dict[str, Any]] = []
         source_states: List[Dict[str, Any]] = []
         uncertainties: List[Dict[str, Any]] = []
         failed_sources: List[tuple] = []
-        for result in fetch_results:
-            evidence.extend(dict(item) for item in result.evidence)
-            bindings.extend(dict(item) for item in result.execution_bindings)
-            state = dict(result.source_state)
-            source_states.append(state)
-            uncertainties.extend(dict(item) for item in result.uncertainties)
-            source = state.get("source")
-            status = state.get("status")
-            if source in rules.KNOWN_SOURCES and status in FAILED_SOURCE_STATUSES:
-                failed_sources.append((source, status))
-                uncertainties.append(_evidence_uncertainty(source, status))
+        if self._investigation_model is not None:
+            graph = GraphInvestigator(
+                self._gateway_client,
+                self._awx_client,
+                self._investigation_model,
+                graph_deadline_seconds=self._graph_deadline_seconds,
+            )
+            graph_result = await graph.investigate(afk_run_id, active_budget)
+            evidence.extend(copy.deepcopy(item) for item in graph_result.evidence)
+            bindings.extend(
+                copy.deepcopy(item) for item in graph_result.execution_bindings
+            )
+            source_states.extend(
+                copy.deepcopy(item) for item in graph_result.source_states
+            )
+            uncertainties.extend(
+                copy.deepcopy(item) for item in graph_result.uncertainties
+            )
+            summary = copy.deepcopy(graph_result.summary)
+            for state in source_states:
+                source = state.get("source")
+                status = state.get("status")
+                if (
+                    source in rules.KNOWN_SOURCES
+                    and status in FAILED_SOURCE_STATUSES
+                ):
+                    failed_sources.append((source, status))
+                    uncertainties.append(_evidence_uncertainty(source, status))
+        else:
+            fetch_results = await self._gather(afk_run_id, active_budget)
+            for result in fetch_results:
+                evidence.extend(dict(item) for item in result.evidence)
+                bindings.extend(dict(item) for item in result.execution_bindings)
+                state = dict(result.source_state)
+                source_states.append(state)
+                uncertainties.extend(dict(item) for item in result.uncertainties)
+                source = state.get("source")
+                status = state.get("status")
+                if source in rules.KNOWN_SOURCES and status in FAILED_SOURCE_STATUSES:
+                    failed_sources.append((source, status))
+                    uncertainties.append(_evidence_uncertainty(source, status))
+            summary = unavailable_summary("not_configured")
+
+        evidence, bindings, uncertainties = bound_evidence(
+            evidence, bindings, uncertainties
+        )
 
         if failed_sources:
             preliminary_stage = rules.derive_failure_stage(
@@ -523,7 +578,7 @@ class InvestigationService:
                     uncertainties.append(_decision_category_uncertainty(source, status))
 
         response: Dict[str, Any] = {
-            "schema_version": rules.SCHEMA_VERSION,
+            "schema_version": rules.RESPONSE_SCHEMA_VERSION,
             "afk_run_id": afk_run_id,
             "evidence": evidence,
             "execution_bindings": bindings,
@@ -541,6 +596,7 @@ class InvestigationService:
             ),
             "source_states": source_states,
             "uncertainties": uncertainties,
+            "summary": summary,
         }
         try:
             validate_document(response, kind="response")

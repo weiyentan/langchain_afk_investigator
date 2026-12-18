@@ -12,8 +12,10 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .awx import AwxClient, AwxConfig
 from .budget import (
+    DEFAULT_GRAPH_DEADLINE_SECONDS,
     RequestBudget,
     deadline_seconds_from_env,
+    graph_deadline_seconds_from_env,
     normalize_deadline_seconds,
 )
 from .explanations import (
@@ -183,6 +185,8 @@ def create_app(
     budget_factory: Optional[Callable[[], RequestBudget]] = None,
     explanation_config: Optional[ExplanationConfig] = None,
     explanation_generator: Optional[Any] = None,
+    investigation_model: Optional[Any] = None,
+    graph_deadline_seconds: Optional[float] = None,
 ) -> FastAPI:
     """Create the service application with runtime Gateway and AWX configuration."""
     if client is None:
@@ -219,6 +223,13 @@ def create_app(
         if deadline_seconds is not None
         else deadline_seconds_from_env()
     )
+    resolved_graph_deadline_seconds = (
+        normalize_deadline_seconds(
+            graph_deadline_seconds, default=DEFAULT_GRAPH_DEADLINE_SECONDS
+        )
+        if graph_deadline_seconds is not None
+        else graph_deadline_seconds_from_env()
+    )
     service = InvestigationService(
         gateway_client,
         awx_client=resolved_awx_client,
@@ -226,6 +237,8 @@ def create_app(
         monotonic_clock=monotonic_clock,
         budget_factory=budget_factory,
         explanation_generator=resolved_explanation_generator,
+        investigation_model=investigation_model,
+        graph_deadline_seconds=resolved_graph_deadline_seconds,
     )
     app = FastAPI(
         title="AFK Investigator",
@@ -237,6 +250,7 @@ def create_app(
     )
     app.state.investigation_service = service
     app.state.deadline_seconds = resolved_deadline_seconds
+    app.state.graph_deadline_seconds = resolved_graph_deadline_seconds
 
     @app.exception_handler(StarletteHTTPException)
     async def http_error_handler(

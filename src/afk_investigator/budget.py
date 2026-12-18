@@ -13,6 +13,8 @@ from typing import Callable, Mapping, Optional
 
 DEFAULT_DEADLINE_SECONDS = 60.0
 DEADLINE_ENV_VAR = "AFK_INVESTIGATION_DEADLINE_SECONDS"
+DEFAULT_GRAPH_DEADLINE_SECONDS = 180.0
+GRAPH_DEADLINE_ENV_VAR = "AFK_GRAPH_DEADLINE_SECONDS"
 
 
 def normalize_deadline_seconds(
@@ -35,6 +37,18 @@ def deadline_seconds_from_env(
     """Read ``AFK_INVESTIGATION_DEADLINE_SECONDS`` with safe fallback."""
     env = os.environ if environ is None else environ
     raw = env.get(DEADLINE_ENV_VAR)
+    if raw is None:
+        return normalize_deadline_seconds(default, default=default)
+    return normalize_deadline_seconds(raw, default=default)
+
+
+def graph_deadline_seconds_from_env(
+    environ: Optional[Mapping[str, str]] = None,
+    default: float = DEFAULT_GRAPH_DEADLINE_SECONDS,
+) -> float:
+    """Read the graph hard-deadline setting with a 180-second safe default."""
+    env = os.environ if environ is None else environ
+    raw = env.get(GRAPH_DEADLINE_ENV_VAR)
     if raw is None:
         return normalize_deadline_seconds(default, default=default)
     return normalize_deadline_seconds(raw, default=default)
@@ -95,6 +109,10 @@ class RequestBudget:
     def elapsed_seconds(self) -> float:
         elapsed = float(self._clock()) - self._started_at
         return elapsed if elapsed > 0.0 else 0.0
+
+    def now(self) -> float:
+        """Return the current monotonic time from the shared budget clock."""
+        return float(self._clock())
 
     def remaining_seconds(self) -> float:
         remaining = self._deadline_at - float(self._clock())

@@ -10,11 +10,14 @@ investigation. A source never receives a fresh deadline of its own.
 | Setting | Meaning |
 | --- | --- |
 | `AFK_INVESTIGATION_DEADLINE_SECONDS` | Positive finite whole-request budget in seconds. Defaults to `60`. Invalid, non-finite, zero or negative values fall back to the default. |
+| `AFK_GRAPH_DEADLINE_SECONDS` | Positive finite hard cap for the bounded LangGraph investigation/model loop in seconds. Defaults to `180`. The effective graph deadline is always `min(remaining shared request budget, remaining graph hard cap)`, so a request can finish earlier. Invalid, non-finite, zero or negative values fall back to `180`. |
 
-`create_app(...)` accepts `deadline_seconds=`, `monotonic_clock=` and
-`budget_factory=` for deterministic tests. `GatewayConfig`/`AwxConfig` keep
-their per-source timeout settings; the effective request timeout is always
-`min(configured_source_timeout, remaining_shared_budget)`.
+`create_app(...)` accepts `deadline_seconds=`, `graph_deadline_seconds=`,
+`monotonic_clock=`, `budget_factory=` and `investigation_model=` for
+deterministic tests. `GatewayConfig`/`AwxConfig` keep their per-source timeout
+settings; the effective request timeout is always
+`min(configured_source_timeout, remaining_shared_budget)`. The graph hard
+deadline uses the same monotonic budget clock and never resets it.
 
 ## One budget from acceptance to response
 
@@ -103,6 +106,29 @@ status `unknown` and failure code `not_configured`. If no budget remains, the
 model is not called and the response carries a structured
 `unknown`/`deadline_exceeded` explanation state; slow Gateway/AWX plus a slow
 model cannot extend the total. See `docs/explanations.md`.
+
+## Bounded LangGraph investigation limits
+
+When an investigation model is configured or injected, issue #13 runs a
+per-request in-memory LangGraph loop within the same shared budget and the
+configurable 180-second default graph hard cap:
+
+- Gateway evidence is gathered first and is required; the model may then choose
+  whether to call the narrowly scoped read-only AWX jobs tool.
+- At most 3 model tool calls are executed; requests beyond the limit are
+  rejected and the summary is marked unavailable (`tool_call_rejected`).
+- The response `evidence` list is capped at 50 items; bindings and uncertainty
+  references to dropped evidence IDs are filtered so validation stays honest.
+- Model and tool calls are bounded by the smaller of the remaining shared
+  budget and the graph hard cap; slow sync calls run in daemon threads and are
+  abandoned at the deadline. The graph can finish earlier whenever the model
+  returns a summary (or a model/tool failure is known).
+- A model timeout, provider/config error, malformed/ungrounded summary or
+  deadline exhaustion falls back to the deterministic investigation and marks
+  `summary.status: "unavailable"` with a fixed sanitized failure; deterministic
+  decisions and failure stages are still computed only by `rules.py`.
+- No checkpointer, persistence or cross-request graph state is used. See
+  `docs/graph-investigation.md`.
 
 ## Tests
 
