@@ -3,7 +3,9 @@
 Issue #4 makes a one-run investigation honest and bounded when a source is
 slow, broken or empty. The service creates **one** shared monotonic deadline
 when the request is accepted and uses it for the complete Gateway + AWX
-investigation. A source never receives a fresh deadline of its own.
+investigation, including the optional bounded LangGraph model/tool loop when an
+investigation model is configured. A source or model/tool step never receives
+a fresh deadline of its own.
 
 ## Deadline configuration
 
@@ -25,13 +27,15 @@ deadline uses the same monotonic budget clock and never resets it.
 injectable monotonic clock and exposes:
 
 - `remaining_seconds()` — remaining time, clamped at `0.0`;
+- `now()` — current reading from the shared monotonic clock;
 - `expired()` — whether the deadline has passed;
 - `timeout_for(cap_seconds)` / `resolve_timeout(...)` — remaining budget
   optionally capped by a per-source timeout;
 - `deadline_seconds`, `started_at`, `deadline`, `elapsed_seconds()`.
 
 `POST /v1/investigations` creates the budget at request entry. The same budget
-object is passed to the service, then to both clients. `InvestigationService`
+object is passed to the service, then to the source clients (and to the bounded
+graph/model/tool loop when configured). `InvestigationService`
 accepts an optional `budget=` in `investigate()`, `investigate_async()`,
 `investigate_with_context()`, `investigate_run()` and
 `investigate_run_async()`; when omitted it creates one with the configured
@@ -39,22 +43,27 @@ deadline. Reusing or passing a budget never resets the deadline.
 
 ## Concurrent sources, cancellation and timeout states
 
-Gateway and AWX run concurrently as `asyncio` tasks while the service waits
-with `asyncio.wait(..., timeout=budget.remaining_seconds())`. Each client
-derives its `httpx` timeout and `asyncio.wait_for` bound from the same
-remaining budget. When the shared deadline expires:
+On the deterministic path (no investigation model configured), Gateway and AWX
+run concurrently as `asyncio` tasks while the service waits with
+`asyncio.wait(..., timeout=budget.remaining_seconds())`. Each client derives
+its `httpx` timeout and `asyncio.wait_for` bound from the same remaining
+budget. When an investigation model is configured, the bounded LangGraph loop
+gathers Gateway first and then each model/tool call is bounded by
+`asyncio.wait_for(..., timeout=remaining)` using the smaller of the shared
+budget and the graph hard cap. When the shared deadline expires:
 
 - pending tasks are cancelled and awaited cleanly;
-- any source that did not finish becomes a structured `timed_out` source
-  state (`detail` is a fixed generic message, never exception text or a
-  secret);
-- the service still constructs, validates and returns a contract-1.0 response.
+- any source or model/tool step that did not finish becomes a structured
+  `timed_out` source state or unavailable summary (`detail` is a fixed generic
+  message, never exception text or a secret);
+- the service still constructs, validates and returns a contract-1.1 response.
 
-Synchronous injected clients are run in daemon threads so a hanging test
-client can be abandoned at the deadline without blocking response delivery or
-process shutdown. No retries are issued, so retries cannot extend the budget.
-An already-expired budget skips new source requests and reports those sources
-as `timed_out`.
+Synchronous injected clients and models are run in daemon threads so a hanging
+test client or model can be abandoned at the deadline without blocking response
+delivery or process shutdown. No retries are issued, so retries cannot extend
+the budget. An already-expired budget skips new source requests and reports
+those sources as `timed_out` (and the graph marks its summary unavailable with
+`deadline_exceeded`).
 
 ## Degradation and absence states
 
@@ -95,7 +104,8 @@ explanation slice) use `investigate_with_context()` /
 A later step must be bounded by `ctx.remaining_seconds()` (or
 `ctx.budget.timeout_for(...)`) and must not create a new budget or add its own
 timer past the original deadline. Deterministic evidence and decision fields
-are already complete before any optional step runs.
+are already complete before any later optional step such as explanation
+generation runs.
 
 Issue #5's LangChain explanation step uses this contract: it runs only after
 the deterministic response has been computed and validated, receives the same
@@ -113,8 +123,10 @@ When an investigation model is configured or injected, issue #13 runs a
 per-request in-memory LangGraph loop within the same shared budget and the
 configurable 180-second default graph hard cap:
 
-- Gateway evidence is gathered first and is required; the model may then choose
-  whether to call the narrowly scoped read-only AWX jobs tool.
+- Gateway gathering always runs first and is required before model selection;
+  Gateway failures/timeouts degrade to structured source states as on the
+  deterministic path. The model may then choose whether to call the narrowly
+  scoped read-only AWX jobs tool.
 - At most 3 model tool calls are executed; requests beyond the limit are
   rejected and the summary is marked unavailable (`tool_call_rejected`).
 - The response `evidence` list is capped at 50 items; bindings and uncertainty
@@ -123,10 +135,11 @@ configurable 180-second default graph hard cap:
   budget and the graph hard cap; slow sync calls run in daemon threads and are
   abandoned at the deadline. The graph can finish earlier whenever the model
   returns a summary (or a model/tool failure is known).
-- A model timeout, provider/config error, malformed/ungrounded summary or
-  deadline exhaustion falls back to the deterministic investigation and marks
-  `summary.status: "unavailable"` with a fixed sanitized failure; deterministic
-  decisions and failure stages are still computed only by `rules.py`.
+- A model timeout, provider/config error, malformed/ungrounded summary,
+  tool-limit rejection or deadline exhaustion falls back to the deterministic
+  investigation and marks `summary.status: "unavailable"` with a fixed
+  sanitized failure; deterministic decisions and failure stages are still
+  computed only by `rules.py`.
 - No checkpointer, persistence or cross-request graph state is used. See
   `docs/graph-investigation.md`.
 
@@ -138,4 +151,7 @@ clock, Gateway failure with AWX success, AWX failure with Gateway success,
 Gateway/AWX delay past the deadline, both sources slow sharing one deadline,
 both failing, credential rejection and empty responses, contract validation,
 uncertainty states, secret/stack-trace redaction and remaining-budget exposure.
-Existing issue #1-#3 tests remain green.
+`tests/test_graph.py` covers the bounded graph hard deadline (including
+configurable caps and early completion), tool/evidence limits, sanitized
+redaction and deterministic fallback without live calls. Existing issue #1-#3
+tests remain green.

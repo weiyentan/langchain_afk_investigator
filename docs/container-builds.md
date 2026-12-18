@@ -18,8 +18,8 @@ digest (`python:3.11-slim@sha256:7032841967d07aa3353905945dc186901c89b6b319c6142
 
 - The builder stage copies only `pyproject.toml` and `src/`, creates a virtual
   environment and installs the project and its exact-pinned dependencies
-  (including LangChain) from `pyproject.toml` using the pinned base image's
-  bundled `pip` without upgrading it.
+  (including LangChain/LangGraph) from `pyproject.toml` using the pinned base
+  image's bundled `pip` without upgrading it.
 - The runtime stage copies only that virtual environment, runs as the
   non-root user `10001:10001`, exposes port `8000` and starts
   `uvicorn afk_investigator.api:app --host 0.0.0.0 --port 8000`. Pulling and
@@ -33,11 +33,12 @@ digest (`python:3.11-slim@sha256:7032841967d07aa3353905945dc186901c89b6b319c6142
 
 The image contains no credentials, API keys, model secrets or repository
 metadata. The Dockerfile has no secret `ARG` or `ENV` values and never copies
-the build context wholesale. Runtime Gateway, AWX and explanation provider
-settings (`AFK_GATEWAY_*`, `AFK_AWX_*`, `AFK_EXPLANATION_*`, provider base
-URLs and API keys) are supplied only when a container is run; see
-`docs/gateway-integration.md`, `docs/awx-integration.md` and
-`docs/explanations.md`.
+the build context wholesale. Runtime Gateway, AWX, explanation and bounded
+graph investigation settings (`AFK_GATEWAY_*`, `AFK_AWX_*`,
+`AFK_EXPLANATION_*`, `AFK_INVESTIGATION_*`, `AFK_GRAPH_DEADLINE_SECONDS`,
+provider base URLs and API keys) are supplied only when a container is run;
+see `docs/gateway-integration.md`, `docs/awx-integration.md`,
+`docs/explanations.md` and `docs/graph-investigation.md`.
 
 `.dockerignore` keeps repository credentials and unrelated files out of the
 build context. It excludes `.git`, `.status`, `.worktrees`, `.opencode`,
@@ -60,9 +61,9 @@ fixtures, docs, workflows, scripts and Markdown files.
 - Direct runtime dependencies and test tooling are exact-pinned to the tested
   environment: `pyproject.toml` uses `==` pins for `jsonschema==4.25.1`,
   `fastapi==0.115.2`, `httpx==0.28.1`, `uvicorn==0.39.0`,
-  `langchain-core==0.3.86` and `langchain-openai==0.3.35`, plus the
-  build-system pin `setuptools==82.0.1`. CI installs the project with
-  `pytest==8.4.2` and does not float `pip` upgrades.
+  `langchain-core==0.3.86`, `langchain-openai==0.3.35` and
+  `langgraph==0.6.11`, plus the build-system pin `setuptools==82.0.1`. CI
+  installs the project with `pytest==8.4.2` and does not float `pip` upgrades.
 
 ## Shared reusable workflow
 

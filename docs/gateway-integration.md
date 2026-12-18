@@ -3,13 +3,17 @@
 This slice exposes the investigator as a running HTTP service for one AFK run.
 It authenticates a read-only Gateway lookup with runtime configuration, maps
 the Gateway response into source-linked evidence, applies the deterministic
-rules from contract 1.0, and returns a contract-valid investigation result.
-Issue #3 additionally gathers optional read-only AWX job/execution evidence and
-proven execution bindings (`docs/awx-integration.md`) before the same rules
-produce the combined decision. Issue #5 attaches a LangChain explanation after
-the deterministic response is validated (`docs/explanations.md`); when no
-explanation runtime configuration is supplied, the response includes a
-structured `unknown`/`not_configured` explanation state. PR container builds and
+rules from the versioned contract, and returns a contract-valid investigation
+result. Issue #3 additionally gathers optional read-only AWX job/execution
+evidence and proven execution bindings (`docs/awx-integration.md`) before the
+same rules produce the combined decision; when an investigation model is
+configured, issue #13 instead exposes AWX only as the model-selected read-only
+`fetch_awx_jobs` tool inside the bounded LangGraph loop
+(`docs/graph-investigation.md`). Issue #5 attaches a LangChain explanation
+after the deterministic response is validated (`docs/explanations.md`); when
+no explanation runtime configuration is supplied, the response includes a
+structured `unknown`/`not_configured` explanation state. Contract-1.1
+responses include the required advisory `summary`. PR container builds and
 smoke checks are documented in `docs/container-builds.md`; image publishing
 remains out of scope.
 
@@ -46,10 +50,12 @@ contract, validated with `validation_errors(payload, kind="request")`):
 {"afk_run_id": "run-2026-001"}
 ```
 
-Success returns HTTP 200 with a contract 1.0 response document; the service
+Success returns HTTP 200 with a contract-1.1 response document
+(`"schema_version": "1.1"`, including the required `summary`); the service
 validates it through `afk_investigator.validate.validate_document` before
-returning. `decision` and `failure_stage` are computed only by
-`afk_investigator.rules` over returned evidence.
+returning. Contract-1.0 response documents remain accepted by the validator
+for backward compatibility. `decision` and `failure_stage` are computed only
+by `afk_investigator.rules` over returned evidence.
 
 Rejections are contract-valid error documents, never stack traces:
 
@@ -164,10 +170,13 @@ Mapped evidence and bindings:
 
 When AWX runtime configuration is absent (for example gateway-only tests),
 only the `gateway` source is queried, so `source_states` contains one Gateway
-state and evidence/bindings never claim AWX data. When AWX is configured, the
-service also queries AWX and merges its source state, evidence, bindings and
-uncertainties before applying the deterministic rules; see
-`docs/awx-integration.md`.
+state and evidence/bindings never claim AWX data. When AWX is configured and
+no investigation model is configured, the service also queries AWX eagerly
+and merges its source state, evidence, bindings and uncertainties before
+applying the deterministic rules. When an investigation model is configured,
+the bounded LangGraph loop gathers Gateway first and exposes AWX only as the
+read-only `fetch_awx_jobs` tool (with deterministic AWX fallback on model
+failure); see `docs/awx-integration.md` and `docs/graph-investigation.md`.
 
 ### HTTP and source-state handling
 
@@ -213,4 +222,6 @@ secret redaction in responses/logs. `tests/test_gateway.py` covers base URL
 normalization, configuration guards, transport failures, malformed responses,
 GET-only/auth-header behavior, path encoding, and identity-preserving mapping.
 Combined Gateway + AWX behavior is covered in `docs/awx-integration.md` and
-`tests/test_awx_service.py`. Issue #1 tests remain unchanged and green.
+`tests/test_awx_service.py`. Bounded graph API behavior is covered in
+`docs/graph-investigation.md` and `tests/test_graph.py`. Issue #1 tests remain
+unchanged and green.

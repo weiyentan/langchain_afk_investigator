@@ -46,7 +46,7 @@ Required top-level fields:
 | --- | --- |
 | `schema_version` | Constant `"1.1"` for API responses (contract-1.0 responses remain valid). |
 | `afk_run_id` | The investigated AFK run; must match every evidence identity and execution binding. |
-| `evidence` | Source-linked facts about the run or an execution (at most 50 items). |
+| `evidence` | Source-linked facts about the run or an execution (the service caps the response list at 50 items and filters bindings/uncertainties that reference dropped IDs). |
 | `execution_bindings` | Recorded association between the run, an execution, and a job or session. |
 | `failure_stage` | `{"status": "established"|"unknown", "value": "gateway"|"awx"|"afk_run"|"execution"|"none"|null, "evidence_ids": [...]}`. Unknown has `value: null`. |
 | `decision` | Deterministic advisory classification: `category`, `recommended_action`, `advisory_only: true`, `authorizes_action: false`, `rule_id`, sorted `basis_evidence_ids`. |
@@ -58,7 +58,8 @@ Required top-level fields:
 ### Structured summary (contract 1.1)
 
 `summary` is a strict object with `version: "1"`, `status: "ok"|"unavailable"`,
-and arrays `findings`, `hypotheses`, `next_checks` (each at most 20 items):
+and arrays `findings`, `hypotheses`, `next_checks` (each at most 20 items; each
+`text` is non-empty and at most 2000 characters):
 
 - `findings[]`: `{"text": "...", "evidence_ids": ["ev-..."]}`. Every finding
   must cite at least one evidence ID, and every cited ID must be present in the
@@ -68,10 +69,13 @@ and arrays `findings`, `hypotheses`, `next_checks` (each at most 20 items):
 - `next_checks[]`: `{"text": "..."}`. Advisory read-only checks only.
 - `failure`: required when `status` is `"unavailable"`, forbidden when `"ok"`.
   Unavailable summaries carry empty arrays and a fixed-code, fixed-detail
-  failure (`not_configured`, `timed_out`, `deadline_exceeded`,
-  `malformed_output`, `ungrounded_output`, `tool_call_rejected`,
-  `unexpected_error`, ...). Details never contain credentials, raw source
-  bodies or exception text.
+  failure from the same sanitized code set as explanation failures
+  (`not_configured`, `invalid_configuration`, `credential_rejected`,
+  `rate_limited`, `provider_error`, `unavailable`, `timed_out`,
+  `deadline_exceeded`, `empty_output`, `malformed_output`, `policy_violation`,
+  `decision_mismatch`, `action_claim`, `tool_call_rejected`,
+  `ungrounded_output`, `unexpected_error`). Details never contain credentials,
+  raw source bodies or exception text.
 
 The deterministic decision and failure-stage fields are computed from the
 capped evidence and remain authoritative; the summary is advisory and never
@@ -167,7 +171,8 @@ traces are rejected.
 
 Rules live in `src/afk_investigator/rules.py` and are pure Python: no network,
 model, filesystem, clock, random or write access. They inspect evidence,
-bindings, source states and uncertainties only; explanation is never an input.
+bindings, source states and uncertainties only; `summary` and `explanation`
+are never inputs.
 Tables are evaluated in priority order and the first matching rule wins:
 
 | Priority | `rule_id` | Condition | `category` | `recommended_action` |
@@ -196,21 +201,26 @@ always yields the same decision and failure stage.
 - All-status-succeeded clean investigation → `none`.
 - Otherwise (e.g. running/in-progress or insufficient evidence) → `unknown`.
 
-## ADR 0001 boundary
+## ADR 0001 / 0002 boundary
 
-Per `docs/adr/0001-deterministic-investigation-decisions.md`, deterministic
-rules — not LangChain or model output — select `decision.category`,
-`decision.recommended_action` and `failure_stage`. The `explanation` slot is
-optional in the schema (may be absent, null, or a success/failure/unknown
-explanation object; service responses always include a structured state) and is
-ignored by rule evaluation and semantic decision validation. An explanation
-can neither change deterministic fields nor authorize an AFK/AWX state change;
-the schema pins `advisory_only: true` and `authorizes_action: false`, and
-validation recomputes the deterministic fields from evidence regardless of any
-supplied explanation. Structured explanation failures (`status` `failed`/
-`unknown` with `failure.code`/`failure.detail`, no raw secrets or upstream
-bodies) are validated by the schema; `docs/explanations.md` documents the
-provider configuration and fallback states.
+Per `docs/adr/0001-deterministic-investigation-decisions.md` and
+`docs/adr/0002-bounded-read-only-langgraph-evidence.md`, deterministic rules —
+not LangChain, LangGraph or any other model output — select
+`decision.category`, `decision.recommended_action` and `failure_stage`. The
+bounded graph may only select the read-only `fetch_awx_jobs` tool and draft
+the advisory `summary`; the `explanation` slot is optional in the schema (may
+be absent, null, or a success/failure/unknown explanation object; service
+responses always include a structured state). Neither `summary` nor
+`explanation` is an input to rule evaluation or semantic decision validation.
+Model output can neither change deterministic fields nor authorize an
+AFK/AWX/Kubernetes state change; the schema pins `advisory_only: true` and
+`authorizes_action: false`, and validation recomputes the deterministic fields
+from evidence regardless of any supplied summary or explanation. Structured
+summary/explanation failures (`status` `failed`/`unknown` or unavailable with
+`failure.code`/`failure.detail`, no raw secrets or upstream bodies) are
+validated by the schema; `docs/graph-investigation.md` and
+`docs/explanations.md` document the component-specific configuration and
+fallback states.
 
 ## Validation entry point
 

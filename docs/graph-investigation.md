@@ -34,6 +34,7 @@ structured `not_configured` unavailable summary.
 | --- | --- |
 | Model tool calls | At most 3 per investigation (`MAX_TOOL_CALLS`). Further tool calls are rejected and produce an unavailable summary (`tool_call_rejected`). |
 | Response evidence list | At most 50 items (`MAX_EVIDENCE_ITEMS`); bindings/uncertainties referencing dropped IDs are filtered. |
+| Structured summary | At most 20 findings, 20 hypotheses and 20 next checks; each `text` is non-empty and at most 2000 characters. |
 | Hard deadline | Configurable graph cap, default 180 seconds (`AFK_GRAPH_DEADLINE_SECONDS`, `graph_deadline_seconds=`); the effective deadline is the smaller of the remaining shared request budget and the graph cap, and the loop can finish earlier. |
 
 The only model tool is `fetch_awx_jobs`: a read-only AWX jobs lookup for the
@@ -50,7 +51,7 @@ states, uncertainties, tool usage and available tool metadata. It never
 receives credentials, bearer headers, raw upstream bodies or exception text.
 Source-state details are the existing fixed sanitized strings. Logs contain
 only fixed failure codes/messages; provider transport logs are suppressed.
-Summary output containing configured credentials, `Traceback`/
+Summary output containing configured Gateway/AWX tokens, `Traceback`/
 `Authorization: Bearer`, action claims, malformed structures or citations to
 unknown evidence IDs is rejected and the summary is marked unavailable.
 
@@ -84,8 +85,9 @@ Contract-1.1 responses include a required `summary` validated against
   returned unchanged with:
   `{"version": "1", "status": "unavailable", "findings": [], "hypotheses": [], "next_checks": [], "failure": {"code": "...", "detail": "..."}}`.
   When AWX is configured but was not already fetched, the fallback gathers AWX
-  deterministically within the remaining budget so the deterministic decision
-  and failure stage match the normal deterministic investigation.
+  deterministically within the remaining budget (or records a structured
+  `timed_out` AWX state if no budget remains) so the deterministic decision and
+  failure stage match the normal deterministic investigation.
 
 ## Configuration and injection
 
@@ -93,13 +95,20 @@ Contract-1.1 responses include a required `summary` validated against
   (any object with async/sync `ainvoke(payload)`, `invoke(payload)` or callable),
   and `create_app(..., graph_deadline_seconds=...)` overrides the graph cap.
   Existing `client=`/`awx_client=` seams inject fake tools for offline API tests.
-- Runtime provider configuration uses `AFK_INVESTIGATION_PROVIDER` and
-  `AFK_INVESTIGATION_MODEL`, reusing the existing `OPENAI_*`,
+- Runtime provider configuration uses `AFK_INVESTIGATION_PROVIDER` (`openai`,
+  `opencode_go`, `openrouter`, `none`, normalized like the explanation
+  provider) and `AFK_INVESTIGATION_MODEL`, reusing the existing `OPENAI_*`,
   `OPENCODE_GO_*` and `OPENROUTER_*` base URL/API key variables and provider
   normalization/fallback mapping from `explanations.py`. Provider URLs/keys are
-  never returned or logged. If no investigation provider/model is configured,
-  no investigation model is built and the response summary is `unavailable`
-  with `not_configured`.
+  never returned or logged.
+- If neither `AFK_INVESTIGATION_PROVIDER` nor `AFK_INVESTIGATION_MODEL` is
+  present (and no model is injected), no investigation model is built and the
+  response summary is `unavailable` with `not_configured`. If either variable
+  is present, the graph loop runs with fail-closed summary fallback: an explicit
+  `none` (or an unset provider with `AFK_INVESTIGATION_MODEL` set) yields
+  `not_configured`, while an unrecognized provider or missing/invalid model,
+  base URL or API key yields `invalid_configuration`. Deterministic evidence
+  and decision/failure-stage fields are still returned in every case.
 - Existing explanation configuration (`AFK_EXPLANATION_*`) remains independent
   so optional explanation generation guardrails are unchanged.
 
@@ -110,5 +119,6 @@ fake Gateway/AWX tools. It covers required Gateway routing, model-selected AWX
 tool use, the 3-tool-call limit, the 50-evidence cap, configurable graph
 deadline/early completion, citation and unconfirmed-hypothesis validation,
 credential/raw-body/exception redaction, and deterministic fallback on model
-failure. `fixtures/valid/response_summary_*_1_1.json` and
+failure. `fixtures/valid/response_summary_1_1.json`,
+`fixtures/valid/response_summary_unavailable_1_1.json` and
 `fixtures/invalid/response_summary_*.json` cover contract validation.
