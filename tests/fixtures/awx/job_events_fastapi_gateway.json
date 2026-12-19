@@ -43,7 +43,8 @@
           "metrics": {
             "http_requests_total": 1420,
             "http_request_duration_seconds": 0.1234,
-            "process_resident_memory_bytes": 104857600
+            "process_resident_memory_bytes": 104857600,
+            "secret_debug_metric": 99
           },
           "metrics_text": "raw prometheus exposition must-not-escape",
           "raw_secret": "must-not-escape"

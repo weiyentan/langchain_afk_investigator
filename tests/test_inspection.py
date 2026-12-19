@@ -23,6 +23,7 @@ from afk_investigator.awx import (
 from afk_investigator.budget import RequestBudget
 from afk_investigator.gateway import GatewayConfig, GatewayFetchResult
 from afk_investigator.graph import GraphInvestigator, ok_summary
+from afk_investigator.inspection import AwxInspectionAdapter
 from afk_investigator.validate import validate_document, validation_errors
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "awx"
@@ -638,6 +639,9 @@ def test_fifty_record_cap_preserves_critical_baseline_and_reconciles_envelopes()
     body = response.json()
     assert validate_document(body) == "response"
     assert len(body["evidence"]) == 50
+    assert all(
+        item.get("fact_kind") != "inspection_result" for item in body["evidence"]
+    )
     kept_ids = {item["evidence_id"] for item in body["evidence"]}
     assert "ev-gw-execution-exec-failed" in kept_ids
     assert body["decision"]["category"] == "failure_detected"
@@ -646,10 +650,19 @@ def test_fifty_record_cap_preserves_critical_baseline_and_reconciles_envelopes()
     envelope = model.inputs[1]["tool_results"][0]
     assert envelope["status"] == "partial"
     assert any("cap" in warning for warning in envelope["warnings"])
-    assert len(envelope["evidence"]) < 50
-    assert envelope["evidence"]
-    for item in envelope["evidence"]:
-        assert item["evidence_id"] in kept_ids
+    assert (
+        "Some supplemental inspection evidence was omitted by the response "
+        "evidence cap."
+    ) in envelope["warnings"]
+    assert envelope["evidence"] == []
+
+    baseline_body = post_investigation_timed_inner(
+        gateway,
+        FakeAwx(baseline_result=awx_success_result()),
+        ScriptedModel([summary_message()]),
+    ).json()
+    assert validate_document(baseline_body) == "response"
+    assert baseline_fields(body) == baseline_fields(baseline_body)
 
 
 def test_supplemental_outcomes_and_model_failures_do_not_change_deterministic_fields():
@@ -787,18 +800,29 @@ def test_awx_client_inspection_methods_are_restricted_to_approved_read_only_endp
         )
         status = await client.fetch_job_status("42")
         events = await client.fetch_job_events("42")
-        rejected_before_request = False
-        try:
-            await client.launch_approved_inspection_job(
+        rejected = []
+        bad_calls = [
+            (
                 219,
                 {"query": "cluster_overview", "cluster_context": CLUSTER_CONTEXT},
-            )
-        except AwxInspectionError as exc:
-            rejected_before_request = exc.code == "unapproved_template"
-        return launch, status, events, rejected_before_request
+            ),
+            (
+                500,
+                {"query": "cluster_overview", "cluster_context": "other-cluster"},
+            ),
+            (500, {"query": "cluster_overview"}),
+        ]
+        for template_id, extra_vars in bad_calls:
+            try:
+                await client.launch_approved_inspection_job(
+                    template_id, extra_vars
+                )
+            except AwxInspectionError as exc:
+                rejected.append(exc.code)
+        return launch, status, events, rejected
 
     launch, status, events, rejected = asyncio.run(exercise())
-    assert rejected is True
+    assert rejected == ["unapproved_template"] * 3
     assert launch["id"] == 42
     assert status["status"] == "successful"
     assert events["count"] == 2
@@ -839,3 +863,73 @@ def test_create_app_accepts_explicit_trusted_cluster_context_override():
         }
     ]
     assert model.inputs[0]["available_tools"][0]["name"] == "cluster_overview"
+
+
+def test_http_response_exposes_sanitized_reconciled_inspections():
+    gateway = FakeGateway()
+    awx = FakeAwx()
+    model = ScriptedModel([tool_call(), summary_message()])
+    response = post_investigation_timed_inner(gateway, awx, model)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert validate_document(body) == "response"
+    assert isinstance(body["inspections"], list)
+    assert len(body["inspections"]) == 1
+    envelope = body["inspections"][0]
+    assert set(envelope) == {
+        "status",
+        "target",
+        "observed_at",
+        "evidence",
+        "warnings",
+    }
+    assert envelope["status"] == "ok"
+    assert envelope["target"] == CLUSTER_CONTEXT
+    assert envelope["warnings"] == []
+    assert envelope["evidence"]
+    response_ids = {item["evidence_id"] for item in body["evidence"]}
+    for item in envelope["evidence"]:
+        assert item["evidence_id"] in response_ids
+        assert item["source"] == "awx"
+        assert item["fact_kind"] == "inspection_result"
+    serialized = json.dumps(body["inspections"])
+    for forbidden in (
+        RAW_EVENT_SECRET,
+        RAW_STDOUT_SECRET,
+        "event_data",
+        "stdout",
+        "raw_secret",
+    ):
+        assert forbidden not in serialized
+
+
+def test_inspection_dispatch_exception_is_sanitized(monkeypatch):
+    secret_exception_text = "secret dispatch exception text must not escape"
+
+    async def fail_dispatch(self, *args, **kwargs):
+        raise RuntimeError(secret_exception_text)
+
+    monkeypatch.setattr(
+        AwxInspectionAdapter, "inspect_cluster_overview", fail_dispatch
+    )
+    gateway = FakeGateway()
+    awx = FakeAwx()
+    model = ScriptedModel([tool_call(), summary_message()])
+    response = post_investigation_timed_inner(gateway, awx, model)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert validate_document(body) == "response"
+    assert awx.launch_calls == []
+    assert len(model.inputs) == 2
+    envelope = model.inputs[1]["tool_results"][0]
+    assert envelope["status"] == "error"
+    assert envelope["target"] == "unproven"
+    assert envelope["evidence"] == []
+    assert envelope["warnings"] == [
+        "Supplemental inspection failed unexpectedly."
+    ]
+    assert body["inspections"] == [envelope]
+    serialized = json.dumps(model.inputs) + response.text
+    assert secret_exception_text not in serialized

@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Optional
 
 import httpx
 import pytest
+import yaml
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage
 
@@ -133,6 +134,8 @@ class FakeAwx:
         fastapi_gateway_url: str = TARGET_URL,
         fastapi_gateway_namespace: str = TARGET_NAMESPACE,
         fastapi_gateway_pod: str = TARGET_POD,
+        fastapi_gateway_template_id: int = 501,
+        opencode_database_path: str = "",
         cluster_context: str = "",
     ) -> None:
         self.config_kwargs: Dict[str, Any] = {
@@ -140,6 +143,8 @@ class FakeAwx:
             "token": AWX_TOKEN,
             "cluster_context": cluster_context,
         }
+        if hasattr(AwxConfig, "opencode_database_path"):
+            self.config_kwargs["opencode_database_path"] = opencode_database_path
         if hasattr(AwxConfig, "fastapi_gateway_url"):
             self.config_kwargs.update(
                 {
@@ -148,10 +153,16 @@ class FakeAwx:
                     "fastapi_gateway_pod": fastapi_gateway_pod,
                 }
             )
+        if hasattr(AwxConfig, "fastapi_gateway_template_id"):
+            self.config_kwargs["fastapi_gateway_template_id"] = (
+                fastapi_gateway_template_id
+            )
         self.config = AwxConfig(**self.config_kwargs)
+        self._opencode_database_path = opencode_database_path
         self._fastapi_gateway_url = fastapi_gateway_url
         self._fastapi_gateway_namespace = fastapi_gateway_namespace
         self._fastapi_gateway_pod = fastapi_gateway_pod
+        self._fastapi_gateway_template_id = fastapi_gateway_template_id
         self.baseline_result = baseline_result or awx_success_result()
         self.launch_error = launch_error
         self.status_error = status_error
@@ -251,9 +262,17 @@ def make_app(
     gateway: FakeGateway, awx: Optional[FakeAwx], model: Any = None, **kwargs: Any
 ):
     if awx is not None:
+        if hasattr(awx, "_opencode_database_path"):
+            kwargs.setdefault(
+                "opencode_database_path", awx._opencode_database_path
+            )
         kwargs.setdefault("fastapi_gateway_url", awx._fastapi_gateway_url)
         kwargs.setdefault("fastapi_gateway_namespace", awx._fastapi_gateway_namespace)
         kwargs.setdefault("fastapi_gateway_pod", awx._fastapi_gateway_pod)
+        if hasattr(awx, "_fastapi_gateway_template_id"):
+            kwargs.setdefault(
+                "fastapi_gateway_template_id", awx._fastapi_gateway_template_id
+            )
     return create_app(
         client=gateway,
         awx_client=awx,
@@ -347,10 +366,13 @@ def test_fastapi_gateway_uses_template_501_probes_metrics_logs_and_redacts(caplo
     ]
     assert second_payload["tool_calls_used"] == 1
     envelope = second_payload["tool_results"][0]
-    assert envelope["status"] == "ok"
+    assert envelope["status"] == "partial"
     assert envelope["target"] == TARGET_URL
     assert envelope["observed_at"] == "2026-12-18T03:39:02Z"
-    assert envelope["warnings"] == []
+    assert any(
+        "non-allowlisted FastAPI Gateway metric" in warning
+        for warning in envelope["warnings"]
+    )
     assert envelope["evidence"]
     fact_values = " ".join(item["fact_value"] for item in envelope["evidence"])
     assert "fastapi_gateway[{}]".format(TARGET_URL) in fact_values
@@ -397,6 +419,33 @@ def test_fastapi_gateway_uses_template_501_probes_metrics_logs_and_redacts(caplo
         assert set(finding["evidence_ids"]).issubset(
             {item["evidence_id"] for item in body["evidence"]}
         )
+    assert isinstance(body["inspections"], list)
+    assert body["inspections"]
+    response_evidence_ids = {
+        item["evidence_id"] for item in body["evidence"]
+    }
+    for inspection in body["inspections"]:
+        assert set(inspection) == {
+            "status",
+            "target",
+            "observed_at",
+            "evidence",
+            "warnings",
+        }
+        for item in inspection["evidence"]:
+            assert item["evidence_id"] in response_evidence_ids
+        inspection_text = json.dumps(inspection)
+        for forbidden in (
+            "event_data",
+            "stdout",
+            "raw_secret",
+            "metrics_text",
+            RAW_LOG_SECRET,
+            RAW_STDOUT_SECRET,
+            RAW_METRICS_SECRET,
+            RAW_EVENT_SECRET,
+        ):
+            assert forbidden not in inspection_text
     serialized = json.dumps(model.inputs) + response.text + caplog.text
     for forbidden in (
         AWX_TOKEN,
@@ -848,7 +897,10 @@ def test_missing_required_baseline_is_never_turned_clean_by_fastapi_gateway():
 
 def test_shared_three_call_limit_across_all_four_inspection_families():
     gateway = FakeGateway()
-    awx = FakeAwx(cluster_context="public-prod")
+    awx = FakeAwx(
+        cluster_context="public-prod",
+        opencode_database_path="/var/lib/opencode/opencode.db",
+    )
     model = ScriptedModel(
         [
             tool_call("fastapi_gateway"),
@@ -866,6 +918,7 @@ def test_shared_three_call_limit_across_all_four_inspection_families():
     assert len(model.inputs) == 4
     assert [item["name"] for item in model.inputs[0]["available_tools"]] == [
         "cluster_overview",
+        "opencode_activity",
         "opencode_runner",
         "fastapi_gateway",
     ]
@@ -928,6 +981,59 @@ def test_fastapi_gateway_playbook_is_present_and_read_only():
     ):
         assert forbidden not in playbook
 
+    allowed_actions = {
+        "ansible.builtin.assert",
+        "ansible.builtin.uri",
+        "ansible.builtin.set_fact",
+        "ansible.builtin.debug",
+        "kubernetes.core.k8s_log",
+    }
+    forbidden_actions = {
+        "ansible.builtin.shell",
+        "ansible.builtin.command",
+        "ansible.builtin.raw",
+        "ansible.builtin.script",
+        "ansible.builtin.copy",
+        "ansible.builtin.template",
+        "ansible.builtin.file",
+        "ansible.builtin.lineinfile",
+        "ansible.builtin.replace",
+        "ansible.builtin.service",
+        "ansible.builtin.systemd",
+        "ansible.builtin.cron",
+        "ansible.builtin.user",
+        "kubernetes.core.k8s",
+        "kubernetes.core.k8s_exec",
+        "kubernetes.core.k8s_delete",
+        "kubernetes.core.k8s_scale",
+    }
+    parsed = yaml.safe_load(playbook)
+    assert isinstance(parsed, list) and parsed
+    saw_uri = False
+    saw_k8s_log = False
+    for play in parsed:
+        assert isinstance(play, dict)
+        tasks = play.get("tasks")
+        assert isinstance(tasks, list) and tasks
+        for task in tasks:
+            assert isinstance(task, dict)
+            action_keys = [key for key in task if "." in key]
+            assert action_keys, task.get("name")
+            assert len(action_keys) == 1, action_keys
+            action = action_keys[0]
+            assert action in allowed_actions, action
+            assert action not in forbidden_actions, action
+            module_args = task[action]
+            assert isinstance(module_args, dict), action
+            if action == "ansible.builtin.uri":
+                saw_uri = True
+                assert module_args.get("method") == "GET", task.get("name")
+            if action == "kubernetes.core.k8s_log":
+                saw_k8s_log = True
+                assert module_args.get("tail_lines") == 50, task.get("name")
+    assert saw_uri
+    assert saw_k8s_log
+
 
 def test_awx_client_template_501_is_restricted_to_approved_read_only_endpoint():
     seen: List[httpx.Request] = []
@@ -941,7 +1047,14 @@ def test_awx_client_template_501_is_restricted_to_approved_read_only_endpoint():
         return httpx.Response(200, json={"id": 61, "status": "successful"})
 
     client = AwxClient(
-        AwxConfig(base_url=AWX_BASE, token=AWX_TOKEN),
+        AwxConfig(
+            base_url=AWX_BASE,
+            token=AWX_TOKEN,
+            fastapi_gateway_url=TARGET_URL,
+            fastapi_gateway_namespace=TARGET_NAMESPACE,
+            fastapi_gateway_pod=TARGET_POD,
+            fastapi_gateway_template_id=501,
+        ),
         transport=httpx.MockTransport(handler),
         now=lambda: FIXED_NOW,
     )
@@ -951,6 +1064,25 @@ def test_awx_client_template_501_is_restricted_to_approved_read_only_endpoint():
         "namespace": TARGET_NAMESPACE,
         "pod": TARGET_POD,
     }
+
+    invalid_seen: List[httpx.Request] = []
+
+    def invalid_handler(request: httpx.Request) -> httpx.Response:
+        invalid_seen.append(request)
+        return httpx.Response(202, json={"id": 62, "status": "successful"})
+
+    invalid_client = AwxClient(
+        AwxConfig(
+            base_url=AWX_BASE,
+            token=AWX_TOKEN,
+            fastapi_gateway_url=TARGET_URL,
+            fastapi_gateway_namespace=TARGET_NAMESPACE,
+            fastapi_gateway_pod=TARGET_POD,
+            fastapi_gateway_template_id=0,
+        ),
+        transport=httpx.MockTransport(invalid_handler),
+        now=lambda: FIXED_NOW,
+    )
 
     async def exercise():
         launch = await client.launch_approved_inspection_job(501, valid)
@@ -963,8 +1095,14 @@ def test_awx_client_template_501_is_restricted_to_approved_read_only_endpoint():
             (501, {**valid, "target": "other"}),
             (501, {**valid, "gateway_url": "https://user:pass@evil.invalid"}),
             (501, {**valid, "gateway_url": "file:///etc/passwd"}),
+            (
+                501,
+                {**valid, "gateway_url": "https://other-gateway.example.invalid"},
+            ),
             (501, {**valid, "namespace": "../escape"}),
+            (501, {**valid, "namespace": "other-ns"}),
             (501, {**valid, "pod": "../escape"}),
+            (501, {**valid, "pod": "other-pod-0"}),
             (303, valid),
             (500, valid),
             (999, valid),
@@ -976,13 +1114,20 @@ def test_awx_client_template_501_is_restricted_to_approved_read_only_endpoint():
                 )
             except AwxInspectionError as exc:
                 rejected.append(exc.code)
-        return launch, status, events, rejected
+        invalid_rejected = None
+        try:
+            await invalid_client.launch_approved_inspection_job(501, valid)
+        except AwxInspectionError as exc:
+            invalid_rejected = exc.code
+        return launch, status, events, rejected, invalid_rejected
 
-    launch, status, events, rejected = asyncio.run(exercise())
+    launch, status, events, rejected, invalid_rejected = asyncio.run(exercise())
     assert launch["id"] == 61
     assert status["status"] == "successful"
     assert events["count"] == 2
-    assert rejected == ["unapproved_template"] * 10
+    assert rejected == ["unapproved_template"] * 13
+    assert invalid_rejected == "unapproved_template"
+    assert invalid_seen == []
     assert len(seen) == 3
     assert seen[0].method == "POST"
     assert seen[0].url.path == "/api/v2/job_templates/501/launch/"
@@ -996,6 +1141,47 @@ def test_awx_client_template_501_is_restricted_to_approved_read_only_endpoint():
         request.headers["authorization"] == "Bearer {}".format(AWX_TOKEN)
         for request in seen
     )
+
+
+def test_fastapi_gateway_template_id_comes_from_trusted_runtime_configuration():
+    assert AwxConfig.from_env({}).fastapi_gateway_template_id == 501
+    assert (
+        AwxConfig.from_env(
+            {"AFK_AWX_FASTAPI_GATEWAY_TEMPLATE_ID": "501"}
+        ).fastapi_gateway_template_id
+        == 501
+    )
+    for invalid in ("500", "abc", "0", "-1", ""):
+        assert (
+            AwxConfig.from_env(
+                {"AFK_AWX_FASTAPI_GATEWAY_TEMPLATE_ID": invalid}
+            ).fastapi_gateway_template_id
+            == 0
+        ), invalid
+
+    gateway = FakeGateway()
+    awx = FakeAwx(fastapi_gateway_template_id=0)
+    model = ScriptedModel([tool_call(), summary_message()])
+    response = post_investigation(gateway, awx, model)
+    assert response.status_code == 200
+    body = response.json()
+    assert validate_document(body) == "response"
+    assert [item["name"] for item in model.inputs[0]["available_tools"]] == [
+        "opencode_runner"
+    ]
+    assert body["summary"]["failure"]["code"] == "tool_call_rejected"
+    assert awx.launch_calls == []
+
+    valid_awx = FakeAwx(fastapi_gateway_template_id=501)
+    valid_model = ScriptedModel([tool_call(), summary_message()])
+    valid_response = post_investigation(FakeGateway(), valid_awx, valid_model)
+    assert valid_response.status_code == 200
+    assert validate_document(valid_response.json()) == "response"
+    assert [item["name"] for item in valid_model.inputs[0]["available_tools"]] == [
+        "opencode_runner",
+        "fastapi_gateway",
+    ]
+    assert [call["template_id"] for call in valid_awx.launch_calls] == [501]
 
 
 def _playbook_shaped_events(stringify_numeric: bool = False) -> Dict[str, Any]:
@@ -1041,6 +1227,7 @@ def _playbook_shaped_events(stringify_numeric: bool = False) -> Dict[str, Any]:
                         "metrics": {
                             "http_requests_total": _number(1420),
                             "http_request_duration_seconds": _number(0.1234),
+                            "secret_debug_metric": _number(99),
                         },
                     },
                 },
@@ -1064,8 +1251,11 @@ def test_fastapi_gateway_accepts_playbook_shaped_probe_and_metric_values(
     body = response.json()
     assert validate_document(body) == "response"
     envelope = model.inputs[1]["tool_results"][0]
-    assert envelope["status"] == "ok"
-    assert envelope["warnings"] == []
+    assert envelope["status"] == "partial"
+    assert any(
+        "non-allowlisted FastAPI Gateway metric" in warning
+        for warning in envelope["warnings"]
+    )
     fact_values = " ".join(item["fact_value"] for item in envelope["evidence"])
     assert "endpoint=/health" in fact_values
     assert "status_code=200" in fact_values
@@ -1077,6 +1267,7 @@ def test_fastapi_gateway_accepts_playbook_shaped_probe_and_metric_values(
     assert "latency_ms=2.5" in fact_values
     assert "http_requests_total=1420" in fact_values
     assert "http_request_duration_seconds=0.1234" in fact_values
+    assert "secret_debug_metric" not in fact_values
     assert body["decision"]["category"] == "no_failure_detected"
     assert body["failure_stage"]["value"] == "none"
 

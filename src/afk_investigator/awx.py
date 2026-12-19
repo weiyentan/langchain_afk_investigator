@@ -63,23 +63,45 @@ def build_job_url(base_url: str, job_id: str) -> str:
     return "{}/api/v2/jobs/{}/".format(base_url, _encode_segment(job_id))
 
 
-APPROVED_INSPECTION_TEMPLATE_IDS = frozenset((219, 303, 500, 501))
+KUBERNETES_TEMPLATE_ID = 500
+OPENCODE_ACTIVITY_TEMPLATE_ID = 219
+OPENCODE_RUNNER_TEMPLATE_ID = 303
+FASTAPI_GATEWAY_TEMPLATE_ID = 501
+KUBERNETES_CLUSTER_OVERVIEW_QUERY = "cluster_overview"
+OPENCODE_ACTIVITY_QUERY = "opencode_activity"
+OPENCODE_RUNNER_QUERY = "opencode_runner"
+FASTAPI_GATEWAY_QUERY = "fastapi_gateway"
+FASTAPI_GATEWAY_APPROVED_TEMPLATE_IDS = frozenset((FASTAPI_GATEWAY_TEMPLATE_ID,))
+APPROVED_INSPECTION_TEMPLATE_IDS = frozenset(
+    (
+        OPENCODE_ACTIVITY_TEMPLATE_ID,
+        OPENCODE_RUNNER_TEMPLATE_ID,
+        KUBERNETES_TEMPLATE_ID,
+        FASTAPI_GATEWAY_TEMPLATE_ID,
+    )
+)
 APPROVED_INSPECTION_QUERIES = {
-    219: frozenset(("opencode_activity",)),
-    303: frozenset(("opencode_runner",)),
-    500: frozenset(("cluster_overview",)),
-    501: frozenset(("fastapi_gateway",)),
+    OPENCODE_ACTIVITY_TEMPLATE_ID: frozenset((OPENCODE_ACTIVITY_QUERY,)),
+    OPENCODE_RUNNER_TEMPLATE_ID: frozenset((OPENCODE_RUNNER_QUERY,)),
+    KUBERNETES_TEMPLATE_ID: frozenset((KUBERNETES_CLUSTER_OVERVIEW_QUERY,)),
+    FASTAPI_GATEWAY_TEMPLATE_ID: frozenset((FASTAPI_GATEWAY_QUERY,)),
 }
 APPROVED_INSPECTION_EXTRA_VARS = {
-    219: frozenset(("query", "database_path", "session_id")),
-    303: frozenset(("query", "session_id")),
-    500: frozenset(("query", "cluster_context")),
-    501: frozenset(("query", "gateway_url", "namespace", "pod")),
+    OPENCODE_ACTIVITY_TEMPLATE_ID: frozenset(
+        ("query", "database_path", "session_id")
+    ),
+    OPENCODE_RUNNER_TEMPLATE_ID: frozenset(("query", "session_id")),
+    KUBERNETES_TEMPLATE_ID: frozenset(("query", "cluster_context")),
+    FASTAPI_GATEWAY_TEMPLATE_ID: frozenset(
+        ("query", "gateway_url", "namespace", "pod")
+    ),
 }
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 _DATABASE_PATH_RE = re.compile(r"^/[A-Za-z0-9][A-Za-z0-9_.:/-]{0,255}$")
 _NAMESPACE_RE = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
 _POD_NAME_RE = re.compile(r"^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$")
+_CLUSTER_CONTEXT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]*$")
+MAX_CLUSTER_CONTEXT_CHARS = 128
 
 
 def validate_fastapi_gateway_url(value: Any) -> Optional[str]:
@@ -120,6 +142,37 @@ def validate_inspection_database_path(value: Any) -> Optional[str]:
     if not isinstance(value, str) or not value or len(value) > 256:
         return None
     if not _DATABASE_PATH_RE.match(value) or ".." in value:
+        return None
+    return value
+
+
+def validate_fastapi_gateway_template_id(value: Any) -> Optional[int]:
+    """Validate the trusted FastAPI Gateway AWX job template identifier."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        template_id = value
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text or not text.isascii() or not text.isdigit():
+            return None
+        template_id = int(text)
+    else:
+        return None
+    if template_id not in FASTAPI_GATEWAY_APPROVED_TEMPLATE_IDS:
+        return None
+    return template_id
+
+
+def validate_cluster_context(value: Any) -> Optional[str]:
+    """Return a safe configured cluster context or None."""
+    if not isinstance(value, str):
+        return None
+    if not value or len(value) > MAX_CLUSTER_CONTEXT_CHARS:
+        return None
+    if not _CLUSTER_CONTEXT_RE.match(value):
+        return None
+    if ".." in value or value.startswith("-"):
         return None
     return value
 
@@ -173,6 +226,7 @@ class AwxConfig:
     fastapi_gateway_url: str = ""
     fastapi_gateway_namespace: str = ""
     fastapi_gateway_pod: str = ""
+    fastapi_gateway_template_id: int = FASTAPI_GATEWAY_TEMPLATE_ID
 
     @classmethod
     def from_env(cls, environ: Optional[Mapping[str, str]] = None) -> "AwxConfig":
@@ -186,6 +240,18 @@ class AwxConfig:
                 parsed = 0.0
             if parsed > 0:
                 timeout_seconds = parsed
+        raw_fastapi_gateway_template_id = env.get(
+            "AFK_AWX_FASTAPI_GATEWAY_TEMPLATE_ID"
+        )
+        if raw_fastapi_gateway_template_id is None:
+            fastapi_gateway_template_id = FASTAPI_GATEWAY_TEMPLATE_ID
+        else:
+            validated_template_id = validate_fastapi_gateway_template_id(
+                raw_fastapi_gateway_template_id
+            )
+            fastapi_gateway_template_id = (
+                validated_template_id if validated_template_id is not None else 0
+            )
         return cls(
             base_url=env.get("AFK_AWX_BASE_URL", ""),
             token=env.get("AFK_AWX_TOKEN"),
@@ -199,6 +265,7 @@ class AwxConfig:
                 "AFK_AWX_FASTAPI_GATEWAY_NAMESPACE", ""
             ),
             fastapi_gateway_pod=env.get("AFK_AWX_FASTAPI_GATEWAY_POD", ""),
+            fastapi_gateway_template_id=fastapi_gateway_template_id,
         )
 
     @property
@@ -634,15 +701,21 @@ class AwxClient:
         query = extra_vars.get("query")
         if query not in allowed_queries:
             raise AwxInspectionError("unapproved_template")
-        if template_id == 500:
+        if template_id == KUBERNETES_TEMPLATE_ID:
             cluster_context = extra_vars.get("cluster_context")
+            trusted_context = validate_cluster_context(self.config.cluster_context)
             if (
                 not isinstance(cluster_context, str)
                 or not cluster_context
                 or any(ch.isspace() for ch in cluster_context)
+                or trusted_context is None
+                or cluster_context != trusted_context
             ):
                 raise AwxInspectionError("unapproved_template")
-        elif template_id == 219:
+        elif template_id == OPENCODE_ACTIVITY_TEMPLATE_ID:
+            trusted_database_path = validate_inspection_database_path(
+                self.config.opencode_database_path
+            )
             if (
                 validate_inspection_database_path(
                     extra_vars.get("database_path")
@@ -652,15 +725,29 @@ class AwxClient:
                     extra_vars.get("session_id")
                 )
                 is None
+                or trusted_database_path is None
+                or extra_vars.get("database_path") != trusted_database_path
             ):
                 raise AwxInspectionError("unapproved_template")
-        elif template_id == 303:
+        elif template_id == OPENCODE_RUNNER_TEMPLATE_ID:
             if (
                 validate_inspection_session_id(extra_vars.get("session_id"))
                 is None
             ):
                 raise AwxInspectionError("unapproved_template")
-        elif template_id == 501:
+        elif template_id == FASTAPI_GATEWAY_TEMPLATE_ID:
+            trusted_gateway_url = validate_fastapi_gateway_url(
+                self.config.fastapi_gateway_url
+            )
+            trusted_namespace = validate_fastapi_gateway_namespace(
+                self.config.fastapi_gateway_namespace
+            )
+            trusted_pod = validate_fastapi_gateway_pod(
+                self.config.fastapi_gateway_pod
+            )
+            trusted_template_id = validate_fastapi_gateway_template_id(
+                self.config.fastapi_gateway_template_id
+            )
             if (
                 validate_fastapi_gateway_url(extra_vars.get("gateway_url"))
                 is None
@@ -669,6 +756,14 @@ class AwxClient:
                 )
                 is None
                 or validate_fastapi_gateway_pod(extra_vars.get("pod")) is None
+                or trusted_gateway_url is None
+                or trusted_namespace is None
+                or trusted_pod is None
+                or trusted_template_id is None
+                or trusted_template_id != template_id
+                or extra_vars.get("gateway_url") != trusted_gateway_url
+                or extra_vars.get("namespace") != trusted_namespace
+                or extra_vars.get("pod") != trusted_pod
             ):
                 raise AwxInspectionError("unapproved_template")
         base_url = normalize_base_url(self.config.base_url)

@@ -17,7 +17,12 @@ from afk_investigator.api import create_app
 from afk_investigator.awx import AwxConfig, AwxFetchResult
 from afk_investigator.budget import RequestBudget
 from afk_investigator.gateway import GatewayConfig, GatewayFetchResult
-from afk_investigator.graph import GraphInvestigator, MAX_TOOL_CALLS, ok_summary
+from afk_investigator.graph import (
+    GraphInvestigator,
+    MAX_TOOL_CALLS,
+    bound_evidence,
+    ok_summary,
+)
 from afk_investigator.validate import validate_document, validation_errors
 
 RUN_ID = "run-2026-001"
@@ -1325,6 +1330,116 @@ def test_issue19_cap_preserves_decision_critical_evidence_and_fails_closed_on_ov
         and item["state"] == "conflicting"
         and "fails closed" in item.get("detail", "")
         for item in overflow_body["uncertainties"]
+    )
+
+
+def test_bound_evidence_prioritizes_noncritical_baseline_over_supplemental_results():
+    critical = [
+        make_evidence(
+            "crit-{}".format(index),
+            "gateway",
+            "failure_stage",
+            "critical-{}".format(index),
+            execution_id="exec-crit-{}".format(index),
+        )
+        for index in range(45)
+    ]
+    baseline = [
+        make_evidence(
+            "base-{}".format(index),
+            "awx",
+            "execution_status",
+            "succeeded",
+            execution_id="exec-base-{}".format(index),
+        )
+        for index in range(3)
+    ]
+    supplemental = [
+        make_evidence(
+            "supp-{}".format(index),
+            "awx",
+            "inspection_result",
+            "supplemental-{}".format(index),
+        )
+        for index in range(10)
+    ]
+    kept, bindings, uncertainties = bound_evidence(
+        critical + baseline + supplemental, [], []
+    )
+
+    kept_ids = {item["evidence_id"] for item in kept}
+    assert len(kept) == 50
+    assert len(kept_ids) == 50
+    assert {item["evidence_id"] for item in critical} <= kept_ids
+    assert {item["evidence_id"] for item in baseline} <= kept_ids
+    kept_supplemental = [
+        item for item in kept if item.get("fact_kind") == "inspection_result"
+    ]
+    assert len(kept_supplemental) == 2
+    assert bindings == []
+    assert uncertainties == []
+
+
+def test_bound_evidence_handles_missing_and_non_string_binding_ids_without_collapse():
+    evidence = [
+        make_evidence(
+            "ev-awx-job-101",
+            "awx",
+            "execution_status",
+            "succeeded",
+            execution_id="exec-1",
+        )
+    ]
+    missing_one = {
+        "afk_run_id": RUN_ID,
+        "execution_id": "exec-1",
+        "status": "established",
+        "evidence_ids": ["ev-awx-job-101"],
+    }
+    missing_two = copy.deepcopy(missing_one)
+    non_string = dict(missing_one, binding_id=123)
+    null_id = dict(missing_one, binding_id=None)
+    identical_binding = dict(missing_one, binding_id="binding-1")
+    duplicate_identical = copy.deepcopy(identical_binding)
+
+    kept, filtered_bindings, uncertainties = bound_evidence(
+        evidence,
+        [
+            missing_one,
+            missing_two,
+            non_string,
+            null_id,
+            identical_binding,
+            duplicate_identical,
+        ],
+        [],
+    )
+
+    assert len(kept) == 1
+    assert uncertainties == []
+    assert len(filtered_bindings) == 5
+    assert sum(1 for item in filtered_bindings if "binding_id" not in item) == 2
+    assert (
+        sum(1 for item in filtered_bindings if item.get("binding_id") == 123) == 1
+    )
+    assert (
+        sum(
+            1
+            for item in filtered_bindings
+            if "binding_id" in item and item["binding_id"] is None
+        )
+        == 1
+    )
+    assert (
+        sum(
+            1
+            for item in filtered_bindings
+            if item.get("binding_id") == "binding-1"
+        )
+        == 1
+    )
+    assert all(
+        item["evidence_ids"] == ["ev-awx-job-101"] for item in filtered_bindings
     )
 
 

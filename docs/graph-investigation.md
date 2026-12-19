@@ -4,8 +4,9 @@
 > foundation. Issue #20 implements the first approved supplemental inspection
 > slice: the fixed Kubernetes `cluster_overview` tool through read-only AWX
 > template #500 with an explicitly configured public-cluster context
-> (`AFK_AWX_CLUSTER_CONTEXT`), the shared result envelope, the 3-call /
-> 180-second / 50-record limits, and deterministic normalization to
+> (`AFK_AWX_CLUSTER_CONTEXT`), the shared result envelope, the limits of 3
+> supplemental inspection tool launches, 180 seconds and 50 evidence records,
+> and deterministic normalization to
 > informational `inspection_result` evidence. Issue #21 adds the OpenCode
 > activity family (`opencode_activity`) through read-only AWX template #219 and
 > its `session_activity.yml` playbook, pinned to `AFK_AWX_OPENCODE_DATABASE_PATH`
@@ -18,7 +19,13 @@
 > (`fastapi_gateway`) through the new read-only AWX template #501 and its
 > `fastapi_gateway_inspection.yml` playbook, pinned to configured trusted URL,
 > namespace and pod target values and normalized into health, readiness,
-> redacted pod-log and allowlisted numeric metric facts. The existing
+> redacted pod-log and allowlisted numeric metric facts. Its template identifier
+> comes from trusted runtime configuration
+> `AFK_AWX_FASTAPI_GATEWAY_TEMPLATE_ID` (default approved `501`, validated to
+> the approved FastAPI Gateway allowlist; invalid values leave the tool
+> unexposed) and is never supplied by the model. All four allowlisted inspection
+> families are implemented. Responses include an optional, backward-compatible
+> `inspections` array of sanitized supplemental result envelopes. The existing
 > `POST /v1/investigations` endpoint and `{"afk_run_id": "..."}` request shape
 > remain unchanged.
 
@@ -82,11 +89,16 @@ Every supplemental inspection uses a shared result envelope containing:
 The AWX adapter launches only the approved read-only template, waits within the
 remaining shared request budget and the 180-second hard deadline, reads
 structured AWX job-event JSON, and deterministically normalizes expected task
-results into the existing evidence contracts. Missing templates, malformed or
-unavailable event data, timeouts and tool failures become informational or
-partial tool statuses with sanitized warnings. Raw AWX payloads, credentials,
-sensitive command arguments, Secret data, raw sensitive logs and exception text
-are never exposed or included in model input.
+results into the existing evidence contracts. `AwxClient.launch_approved_inspection_job`
+also pins supplied extra-var values to trusted `AwxConfig` values
+(`cluster_context`, `database_path`, and the FastAPI Gateway `gateway_url`,
+`namespace`, `pod` and template identifier) in addition to format and allowlist
+checks. Missing templates, malformed or unavailable event data, timeouts and
+tool failures become informational or partial tool statuses with sanitized
+warnings. Sanitized envelopes are exposed to the model as `tool_results` and
+returned in the optional, backward-compatible response `inspections` array.
+Raw AWX payloads, credentials, sensitive command arguments, Secret data, raw
+sensitive logs and exception text are never exposed or included in model input.
 
 ## Allowlisted inspection families
 
@@ -101,15 +113,16 @@ The template numbers and read-only playbooks above are the approved allowlist.
 Adding or changing an inspection requires an explicit documentation update.
 The model cannot invent template IDs, add targets or pass arbitrary commands.
 
-## Smallest prototype
+## Implemented inspection scope
 
-The first end-to-end slice is one fixed Kubernetes `cluster_overview` query
-using the existing read-only template #500 against the configured public
-cluster. The prototype proves required baseline collection, one allowlisted
-supplemental inspection, AWX job-event normalization, partial and error
-handling, the shared limits and verdict invariance. The other three inspection
-families follow the same envelope and allowlist. Arbitrary Kubernetes
-queries or additional templates are not part of the prototype.
+All four allowlisted inspection families are implemented on the shared result
+envelope, allowlist and limits: the Kubernetes `cluster_overview` query using
+read-only template #500 against the configured public cluster was the first
+implemented slice, and OpenCode activity (`opencode_activity`), OpenCode runner
+(`opencode_runner`) and FastAPI Gateway (`fastapi_gateway`) follow the same
+envelope, allowlist, normalization, partial and error handling, shared limits
+and verdict invariance. The model cannot request arbitrary Kubernetes queries,
+additional templates or any unlisted target or argument.
 
 ## Evidence normalization, identity, freshness and conflicts
 
@@ -142,10 +155,10 @@ slots.
 
 | Limit | Value |
 | --- | --- |
-| Supplemental AWX calls | At most 3 per investigation across the approved inspection families. |
+| Supplemental inspection tool launches | At most 3 per investigation across the approved inspection families. Each launch counts once and is one allowlisted launch `POST`, bounded status `GET` polls up to `MAX_JOB_POLLS` (`600`) and one bounded events `GET`. |
 | Evidence records | At most 50 evidence records in the response. Inspection outputs are also independently capped (for example 50 activity records or redacted pod-log lines); decision-critical baseline evidence is preserved or explicit uncertainty is reported. |
-| Deadline | The shared request budget (60-second default) is created once at request acceptance and never reset. Supplemental inspection is bounded by the 180-second graph hard deadline, so the effective deadline is the smaller of the remaining shared request budget and 180 seconds; the investigation can finish earlier. |
-| Per-request state | In-memory only: run ID, baseline and supplemental evidence, call/deadline/record budgets, tool status and warnings, deterministic decision fields and the final summary. There is no checkpointer, persistent store or cross-request state. |
+| Deadline | The shared request budget (60-second default) is created once at request acceptance and never reset. Each supplemental inspection tool launch is bounded by the 180-second graph hard deadline, so the effective deadline is the smaller of the remaining shared request budget and 180 seconds; the investigation can finish earlier. |
+| Per-request state | In-memory only: run ID, baseline and supplemental evidence, launch/deadline/record budgets, tool status, sanitized inspection envelopes and warnings, deterministic decision fields and the final summary. There is no checkpointer, persistent store or cross-request state. |
 | Structured summary | Contract version `"1"` keeps at most 20 findings, 20 hypotheses and 20 next checks; each `text` is non-empty and at most 2000 characters. |
 
 ## Failure handling and no-mutation boundary
@@ -183,22 +196,30 @@ and unavailable summaries with fixed sanitized failure details.
 `POST /v1/investigations` and the `{"afk_run_id": "..."}` request remain the
 only entry point and input. The contract-1.1 response continues to carry the
 deterministic decision fields, evidence, bindings, source states, uncertainties,
-versioned `summary` and optional `explanation`. Supplemental inspection results
-are normalized into the existing evidence contracts rather than exposed as raw
-AWX payloads. The response contract or schema version changes only if the
-implementation requires a backward-compatible addition; existing callers must
-stay compatible or an explicit migration must be documented.
+versioned `summary` and optional `explanation`, and may include an optional,
+backward-compatible `inspections` array of sanitized supplemental result
+envelopes (`status`, `target`, `observed_at`, `evidence`, `warnings`).
+Supplemental inspection results are normalized into the existing evidence
+contracts rather than exposed as raw AWX payloads. The `inspections` array is
+informational and never changes deterministic decision or failure-stage
+evaluation or existing contract 1.0/1.1 compatibility; responses omitting it
+remain valid. The schema version changes only if the implementation requires a
+backward-compatible addition; existing callers must stay compatible or an
+explicit migration must be documented.
 
 ## Configuration and test seams
 
 Existing Gateway and AWX runtime configuration, model provider configuration
 and `create_app(...)` test seams remain the basis for the implementation.
-Allowlisted templates, targets, cluster contexts and database paths come from
-trusted runtime configuration or proven bindings, never from model input.
+Allowlisted templates, targets, cluster contexts, database paths and the
+FastAPI Gateway template identifier (`AFK_AWX_FASTAPI_GATEWAY_TEMPLATE_ID`,
+default approved `501`) come from trusted runtime configuration or proven
+bindings, never from model input. `create_app(...)` accepts
+`fastapi_gateway_template_id=` with the matching `AwxConfig` field.
 Offline tests use scripted models and fake Gateway/AWX clients and fixture AWX
 job-event JSON; live AWX launches are not part of normal CI.
 
-## Kubernetes prototype implementation notes
+## Kubernetes implementation notes
 
 - The Kubernetes family exposes only the model-selectable tool
   `cluster_overview`, available when AWX and a valid configured public-cluster
@@ -215,8 +236,9 @@ job-event JSON; live AWX launches are not part of normal CI.
 - Normalized task facts become source-linked `awx` `inspection_result`
   evidence records (a backward-compatible contract 1.1 addition). Rules ignore
   this informational kind for deterministic decisions and failure stages.
-  Envelopes are exposed to the model as `tool_results` and on
-  `GraphInvestigationResult.inspections`; raw AWX payloads, stdout,
+  Envelopes are exposed to the model as `tool_results`, kept on
+  `GraphInvestigationResult.inspections` and returned in the optional,
+  backward-compatible response `inspections` array; raw AWX payloads, stdout,
   credentials and exception text are never exposed.
 
 ## OpenCode activity implementation notes
@@ -232,9 +254,10 @@ job-event JSON; live AWX launches are not part of normal CI.
   ambiguous or foreign bindings are rejected with a sanitized envelope warning
   and no AWX launch.
 - Only template #219 with the fixed `query`, configured `database_path` and
-  proven `session_id` extra vars is launched, within the shared 3-call limit,
-  180-second graph hard deadline and 50-record response cap. Forced task results
-  are matched on query, database path and session.
+  proven `session_id` extra vars is launched, within the shared limit of 3
+  supplemental inspection tool launches, 180-second graph hard deadline and
+  50-record response cap. Forced task results are matched on query, database
+  path and session.
 - Activity records are normalized using an allowlist of bounded scalar fields
   (kind, role, tool, status, model and numeric token/duration/cost metrics);
   sensitive command arguments, raw logs/content, stdout and credentials are
@@ -256,9 +279,9 @@ job-event JSON; live AWX launches are not part of normal CI.
   ambiguous or foreign bindings are rejected with a sanitized envelope warning
   and no AWX launch.
 - Only template #303 with the fixed `query` and proven `session_id` extra vars
-  is launched, within the shared 3-call limit, 180-second graph hard deadline
-  and 50-record response cap. Forced task results are matched on query and
-  session.
+  is launched, within the shared limit of 3 supplemental inspection tool
+  launches, 180-second graph hard deadline and 50-record response cap. Forced
+  task results are matched on query and session.
 - Session and process records are normalized using allowlists of bounded scalar
   fields (session name/status/state/attached/window/panel/client counts; process
   name/status/state/PID/CPU/memory/RSS/threads/parent/elapsed metrics).
@@ -275,14 +298,25 @@ job-event JSON; live AWX launches are not part of normal CI.
 - The allowlisted tool `fastapi_gateway` is exposed only when AWX supplemental
   inspection is configured with valid trusted
   `AFK_AWX_FASTAPI_GATEWAY_URL`, `AFK_AWX_FASTAPI_GATEWAY_NAMESPACE` and
-  `AFK_AWX_FASTAPI_GATEWAY_POD` target values. The model may pass `{}` or
+  `AFK_AWX_FASTAPI_GATEWAY_POD` target values and a valid trusted template
+  identifier from `AFK_AWX_FASTAPI_GATEWAY_TEMPLATE_ID` (default approved
+  `501`; an explicitly set value must be a positive integer in the FastAPI
+  Gateway approved allowlist, currently `501`, otherwise the tool is left
+  unexposed/fail-closed). The template identifier and target values come only
+  from trusted runtime configuration; the adapter and AWX launch use only
+  those trusted configured values, and they are never supplied by the model.
+  The model may pass `{}` or
   `{"query": "fastapi_gateway"}`; any template, playbook, host, URL, namespace,
   pod, command, metric name, target or write argument is rejected before any
   AWX launch.
-- Only template #501 with the fixed `query`, `gateway_url`, `namespace` and
-  `pod` extra vars is launched, within the shared 3-call limit, 180-second
-  graph hard deadline and 50-record response cap. Forced task results must
-  match the configured target scope, `query` and `pod`.
+- Only the configured approved template (currently #501) with the fixed
+  `query`, trusted `gateway_url`, `namespace` and `pod` extra vars is launched,
+  within the shared limit of 3 supplemental inspection tool launches,
+  180-second graph hard deadline and 50-record response cap.
+  `AwxClient.launch_approved_inspection_job` pins supplied extra-var values to
+  the trusted `AwxConfig` values in addition to format and allowlist checks.
+  Forced task results must match the configured target scope, `query` and
+  `pod`.
 - Health and readiness facts come only from the configured `/health` and
   `/ready` probe results. Pod logs are bounded to 50 redacted lines (sensitive
   lines replaced with `[REDACTED]`, control characters stripped and line length
@@ -312,7 +346,9 @@ The implementation must add or update offline API-level graph tests covering:
 - changed status across repeated observations, duplicate or contradictory
   observations, failed-then-recovered executions, missing or ambiguous bindings
   and cap handling that preserves decision-critical evidence or fails closed;
-- the 3 supplemental-call limit, 180-second hard deadline, shared request
-  budget and 50-record cap, plus tool failures and partial/informational status;
+- the limit of 3 supplemental inspection tool launches (each launch is one
+  launch `POST`, bounded status polls up to `MAX_JOB_POLLS` and one bounded
+  events `GET`), 180-second hard deadline, shared request budget and
+  50-record cap, plus tool failures and partial/informational status;
 - the unchanged request entry point, read-only allowlist and absence of any
   remediation or mutation path.

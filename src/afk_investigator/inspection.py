@@ -26,15 +26,27 @@ import logging
 import math
 import re
 import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from .awx import (
     AwxInspectionError,
+    FASTAPI_GATEWAY_APPROVED_TEMPLATE_IDS,
+    FASTAPI_GATEWAY_QUERY,
+    FASTAPI_GATEWAY_TEMPLATE_ID,
+    KUBERNETES_CLUSTER_OVERVIEW_QUERY,
+    KUBERNETES_TEMPLATE_ID,
+    MAX_CLUSTER_CONTEXT_CHARS,
+    OPENCODE_ACTIVITY_QUERY,
+    OPENCODE_ACTIVITY_TEMPLATE_ID,
+    OPENCODE_RUNNER_QUERY,
+    OPENCODE_RUNNER_TEMPLATE_ID,
     build_job_url,
+    validate_cluster_context,
     validate_fastapi_gateway_namespace,
     validate_fastapi_gateway_pod,
+    validate_fastapi_gateway_template_id,
     validate_fastapi_gateway_url,
     validate_inspection_database_path,
     validate_inspection_session_id,
@@ -44,17 +56,10 @@ from .gateway import _is_valid_timestamp, normalize_base_url, utc_now_iso
 
 logger = logging.getLogger(__name__)
 
-KUBERNETES_TEMPLATE_ID = 500
-KUBERNETES_CLUSTER_OVERVIEW_QUERY = "cluster_overview"
 CLUSTER_OVERVIEW_TOOL_NAME = "cluster_overview"
-OPENCODE_TEMPLATE_ID = 219
-OPENCODE_ACTIVITY_QUERY = "opencode_activity"
+OPENCODE_TEMPLATE_ID = OPENCODE_ACTIVITY_TEMPLATE_ID
 OPENCODE_ACTIVITY_TOOL_NAME = "opencode_activity"
-OPENCODE_RUNNER_TEMPLATE_ID = 303
-OPENCODE_RUNNER_QUERY = "opencode_runner"
 OPENCODE_RUNNER_TOOL_NAME = "opencode_runner"
-FASTAPI_GATEWAY_TEMPLATE_ID = 501
-FASTAPI_GATEWAY_QUERY = "fastapi_gateway"
 FASTAPI_GATEWAY_TOOL_NAME = "fastapi_gateway"
 FASTAPI_GATEWAY_METRIC_ALLOWLIST = frozenset(
     (
@@ -81,7 +86,6 @@ MAX_FACT_VALUE_CHARS = 512
 MAX_CLUSTER_CONTEXT_CHARS = 128
 INSPECTION_STATUSES = ("ok", "partial", "unavailable", "error")
 
-_CLUSTER_CONTEXT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]*$")
 _FACT_VALUE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:+-]{0,63}$")
 _JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$")
 _ACTIVITY_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:+-]{0,63}$")
@@ -294,19 +298,6 @@ def validate_tool_arguments(tool_name: Any, arguments: Any) -> bool:
     if set(arguments.keys()) != {"query"}:
         return False
     return arguments.get("query") == entry.query
-
-
-def validate_cluster_context(value: Any) -> Optional[str]:
-    """Return a safe configured cluster context or None."""
-    if not isinstance(value, str):
-        return None
-    if not value or len(value) > MAX_CLUSTER_CONTEXT_CHARS:
-        return None
-    if not _CLUSTER_CONTEXT_RE.match(value):
-        return None
-    if ".." in value or value.startswith("-"):
-        return None
-    return value
 
 
 @dataclass
@@ -568,6 +559,8 @@ def normalize_opencode_activity_events(
     base_url: str,
     payload: Any,
     now: Callable[[], str],
+    *,
+    playbook: Optional[str] = None,
 ) -> Tuple[List[Dict[str, Any]], str, List[str], bool, bool]:
     """Normalize bounded AWX job-event JSON for template #219 activity.
 
@@ -614,6 +607,10 @@ def normalize_opencode_activity_events(
             continue
         if event_data.get("task") != OPENCODE_ACTIVITY_QUERY:
             continue
+        if playbook is not None and event_data.get("playbook") != playbook:
+            malformed = True
+            warnings.append("Ignored AWX event for a different inspection scope.")
+            continue
         result = event_data.get("res")
         if not isinstance(result, Mapping):
             malformed = True
@@ -643,7 +640,16 @@ def normalize_opencode_activity_events(
             raw_activity = []
         else:
             total_activity_records += len(raw_activity)
+            if len(raw_activity) > MAX_EVENT_ROWS:
+                malformed = True
+                raw_activity = raw_activity[:MAX_EVENT_ROWS]
         for offset, record in enumerate(raw_activity):
+            if len(activity_records) >= MAX_ACTIVITY_RECORDS:
+                total_activity_records = max(
+                    total_activity_records, MAX_ACTIVITY_RECORDS + 1
+                )
+                malformed = True
+                break
             if not isinstance(record, Mapping):
                 malformed = True
                 warnings.append("AWX job-event data was malformed.")
@@ -811,7 +817,6 @@ def normalize_opencode_activity_events(
     return evidence, assumed_now, _finalize_warnings(warnings), malformed, matched
 
 
-
 def _coerce_runner_bool(value: Any) -> Optional[str]:
     if isinstance(value, bool):
         return "true" if value else "false"
@@ -821,6 +826,7 @@ def _coerce_runner_bool(value: Any) -> Optional[str]:
 def _runner_record_id(
     record: Mapping[str, Any], keys: Tuple[str, ...], fallback: str
 ) -> str:
+    """Return a deterministic record identifier for one runner observation."""
     for key in keys:
         candidate = record.get(key)
         if isinstance(candidate, bool):
@@ -842,6 +848,8 @@ def normalize_opencode_runner_events(
     base_url: str,
     payload: Any,
     now: Callable[[], str],
+    *,
+    playbook: Optional[str] = None,
 ) -> Tuple[List[Dict[str, Any]], str, List[str], bool, bool]:
     """Normalize bounded AWX job-event JSON for template #303 tmux/process facts.
 
@@ -885,6 +893,10 @@ def normalize_opencode_runner_events(
             warnings.append("AWX job-event data was malformed.")
             continue
         if event_data.get("task") != OPENCODE_RUNNER_QUERY:
+            continue
+        if playbook is not None and event_data.get("playbook") != playbook:
+            malformed = True
+            warnings.append("Ignored AWX event for a different inspection scope.")
             continue
         result = event_data.get("res")
         if not isinstance(result, Mapping):
@@ -1466,6 +1478,7 @@ class AwxInspectionAdapter:
         fastapi_gateway_url: Optional[str] = None,
         fastapi_gateway_namespace: Optional[str] = None,
         fastapi_gateway_pod: Optional[str] = None,
+        fastapi_gateway_template_id: Optional[int] = None,
         now: Optional[Callable[[], str]] = None,
         poll_interval_seconds: float = DEFAULT_POLL_INTERVAL_SECONDS,
         sleep: Optional[Callable[[float], Any]] = None,
@@ -1508,6 +1521,18 @@ class AwxInspectionAdapter:
         self._fastapi_gateway_pod = validate_fastapi_gateway_pod(
             raw_gateway_pod
         )
+        raw_gateway_template_id = (
+            fastapi_gateway_template_id
+            if fastapi_gateway_template_id is not None
+            else getattr(
+                config,
+                "fastapi_gateway_template_id",
+                FASTAPI_GATEWAY_TEMPLATE_ID,
+            )
+        )
+        self._fastapi_gateway_template_id = validate_fastapi_gateway_template_id(
+            raw_gateway_template_id
+        )
         base_url = getattr(config, "base_url", "") if config is not None else ""
         self._base_url = normalize_base_url(base_url)
         self._now = now if now is not None else utc_now_iso
@@ -1547,6 +1572,7 @@ class AwxInspectionAdapter:
             and self._fastapi_gateway_url is not None
             and self._fastapi_gateway_namespace is not None
             and self._fastapi_gateway_pod is not None
+            and self._fastapi_gateway_template_id is not None
         )
 
     @property
@@ -1842,26 +1868,27 @@ class AwxInspectionAdapter:
             if binding.get("status") != "established":
                 continue
             matching.append(binding)
+        if foreign:
+            return (
+                None,
+                None,
+                "{} session binding referenced a different AFK run.".format(label),
+            )
         if not matching:
-            if foreign:
-                warning = (
-                    "{} session binding referenced a different AFK run.".format(
-                        label
-                    )
-                )
-            else:
-                warning = (
-                    "{} session binding was not established for "
-                    "the requested AFK run.".format(label)
-                )
-            return None, None, warning
+            return (
+                None,
+                None,
+                "{} session binding was not established for "
+                "the requested AFK run.".format(label),
+            )
+        if not isinstance(evidence, list):
+            return None, None, "{} session binding was not proven.".format(label)
         evidence_by_id: Dict[str, Mapping[str, Any]] = {}
-        if isinstance(evidence, list):
-            for item in evidence:
-                if isinstance(item, Mapping) and isinstance(
-                    item.get("evidence_id"), str
-                ):
-                    evidence_by_id[item["evidence_id"]] = item
+        for item in evidence:
+            if isinstance(item, Mapping) and isinstance(
+                item.get("evidence_id"), str
+            ):
+                evidence_by_id[item["evidence_id"]] = item
         targets = set()
         for binding in matching:
             execution_id = binding.get("execution_id")
@@ -1880,35 +1907,34 @@ class AwxInspectionAdapter:
                     None,
                     "{} session binding was not proven.".format(label),
                 )
-            if isinstance(evidence, list):
-                evidence_ids = binding.get("evidence_ids")
-                if not isinstance(evidence_ids, list) or not evidence_ids:
-                    return (
-                        None,
-                        None,
-                        "{} session binding was not proven.".format(label),
-                    )
-                linked = False
-                for evidence_id in evidence_ids:
-                    item = evidence_by_id.get(evidence_id)
-                    if not isinstance(item, Mapping):
-                        continue
-                    if item.get("source") != "awx":
-                        continue
-                    identity = item.get("identity")
-                    if (
-                        isinstance(identity, Mapping)
-                        and identity.get("afk_run_id") == afk_run_id
-                        and identity.get("execution_id") == execution_id
-                    ):
-                        linked = True
-                        break
-                if not linked:
-                    return (
-                        None,
-                        None,
-                        "{} session binding was not proven.".format(label),
-                    )
+            evidence_ids = binding.get("evidence_ids")
+            if not isinstance(evidence_ids, list) or not evidence_ids:
+                return (
+                    None,
+                    None,
+                    "{} session binding was not proven.".format(label),
+                )
+            linked = False
+            for evidence_id in evidence_ids:
+                item = evidence_by_id.get(evidence_id)
+                if not isinstance(item, Mapping):
+                    continue
+                if item.get("source") != "awx":
+                    continue
+                identity = item.get("identity")
+                if (
+                    isinstance(identity, Mapping)
+                    and identity.get("afk_run_id") == afk_run_id
+                    and identity.get("execution_id") == execution_id
+                ):
+                    linked = True
+                    break
+            if not linked:
+                return (
+                    None,
+                    None,
+                    "{} session binding was not proven.".format(label),
+                )
             targets.add((execution_id, session_id))
         if len(targets) != 1:
             return (
@@ -1979,6 +2005,7 @@ class AwxInspectionAdapter:
                 base_url=self._base_url,
                 payload=events_payload,
                 now=lambda: _safe_now(self._now),
+                playbook=entry.playbook,
             )
         )
         if evidence_items:
@@ -2058,6 +2085,7 @@ class AwxInspectionAdapter:
                 base_url=self._base_url,
                 payload=events_payload,
                 now=lambda: _safe_now(self._now),
+                playbook=entry.playbook,
             )
         )
         if evidence_items:
@@ -2092,7 +2120,9 @@ class AwxInspectionAdapter:
                 evidence=[],
                 warnings=["FastAPI Gateway inspection is not configured."],
             )
-        entry = INSPECTION_ALLOWLIST[FASTAPI_GATEWAY_TOOL_NAME]
+        template_id = self._fastapi_gateway_template_id
+        assert template_id is not None
+        entry = replace(FASTAPI_GATEWAY_ENTRY, template_id=template_id)
         target = self._fastapi_gateway_url
         extra_vars = {
             "query": entry.query,

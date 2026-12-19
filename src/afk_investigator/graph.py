@@ -1,9 +1,11 @@
 """Bounded, read-only LangGraph evidence-gathering loop.
 
 Each investigation creates its own in-memory graph state; no checkpointer or
-persistent store is used.  Gateway evidence is always gathered first.  The
-model may then choose whether to call the narrowly scoped read-only AWX jobs
-tool, or finalize a versioned structured summary.  Deterministic rules remain
+persistent store is used.  A deterministic required baseline collection runs
+first (Gateway and, when configured, AWX evidence).  The model may then call
+only the allowlisted read-only supplemental AWX inspection tools (OpenCode
+activity, OpenCode runner, Kubernetes cluster overview and FastAPI Gateway) or
+finalize a versioned structured summary.  Deterministic rules remain
 authoritative for decisions and failure stages.
 """
 from __future__ import annotations
@@ -41,10 +43,11 @@ from .explanations import (
     _suppress_provider_transport_logs,
     normalize_provider,
 )
-from .gateway import GatewayFetchResult
+from .gateway import GatewayFetchResult, utc_now_iso
 from .inspection import (
     CLUSTER_OVERVIEW_TOOL_NAME,
     FASTAPI_GATEWAY_TOOL_NAME,
+    MAX_ENVELOPE_WARNINGS,
     MAX_SUPPLEMENTAL_CALLS,
     OPENCODE_ACTIVITY_TOOL_NAME,
     OPENCODE_RUNNER_TOOL_NAME,
@@ -60,7 +63,6 @@ MAX_EVIDENCE_ITEMS = 50
 MAX_SUMMARY_ITEMS = 20
 MAX_SUMMARY_TEXT_CHARS = 2000
 SUMMARY_VERSION = "1"
-TOOL_FETCH_AWX_JOBS = "fetch_awx_jobs"
 # Required baseline collection runs before model-directed work; the only
 # model-selectable tools are the fixed, allowlisted inspection families.
 ALLOWED_TOOL_NAMES: frozenset = frozenset(
@@ -97,16 +99,19 @@ SUMMARY_FAILURE_DETAILS: Dict[str, str] = {
 INVESTIGATION_SYSTEM_PROMPT = (
     "You are a read-only AFK investigation assistant running inside a bounded "
     "LangGraph loop. Deterministic Python rules remain authoritative for the "
-    "decision category, recommended action and failure stage. You may call only "
-    "the explicitly available read-only evidence tool(s); never claim to have "
-    "performed, authorized or scheduled any AFK, AWX or Kubernetes mutation, "
-    "launch, restart, recovery or deployment. Use only the supplied sanitized "
-    "evidence, source links and source states; never expect or invent "
-    "credentials, raw source bodies or exception text. When you are done, "
-    "return a JSON object with separate 'findings' (each with 'text' and "
-    "'evidence_ids' citing evidence IDs present in the supplied evidence), "
-    "'hypotheses' (each with 'text' and \"confirmed\": false), and "
-    "'next_checks' (each with 'text', read-only inspection only)."
+    "decision category, recommended action and failure stage. Required baseline "
+    "evidence is collected deterministically before you act. You may call only "
+    "the explicitly available allowlisted read-only supplemental AWX inspection "
+    "tools (OpenCode activity, OpenCode runner, Kubernetes cluster overview and "
+    "FastAPI Gateway); never claim to have performed, authorized or scheduled "
+    "any AFK, AWX or Kubernetes mutation, launch, restart, recovery or "
+    "deployment. Use only the supplied sanitized evidence, source links and "
+    "source states; never expect or invent credentials, raw source bodies or "
+    "exception text. When you are done, return a JSON object with separate "
+    "'findings' (each with 'text' and 'evidence_ids' citing evidence IDs "
+    "present in the supplied evidence), 'hypotheses' (each with 'text' and "
+    "\"confirmed\": false), and 'next_checks' (each with 'text', read-only "
+    "inspection only)."
 )
 
 SYSTEM_PROMPT = INVESTIGATION_SYSTEM_PROMPT
@@ -452,7 +457,7 @@ def _reconcile_inspections(
                 warnings.append(warning)
             if envelope.get("status") in ("ok", "partial"):
                 envelope["status"] = "partial"
-        envelope["warnings"] = warnings[:20]
+        envelope["warnings"] = warnings[:MAX_ENVELOPE_WARNINGS]
         reconciled.append(envelope)
     return reconciled
 
@@ -550,7 +555,9 @@ def bound_evidence(
     deterministic disambiguated ID and reported as an explicit conflict.
     Decision-critical evidence is selected first when over the cap; if more
     than 50 critical records exist the result fails closed with an explicit
-    uncertainty. Remaining slots are distributed round-robin across sources.
+    uncertainty. Remaining slots prioritize non-critical baseline evidence
+    ahead of supplemental inspection results, distributed round-robin across
+    sources within each group.
     """
     normalized_uncertainties: List[Dict[str, Any]] = [
         copy.deepcopy(item) for item in uncertainties if isinstance(item, dict)
@@ -582,6 +589,16 @@ def bound_evidence(
         noncritical_indices = [
             index for index in range(len(unique)) if index not in critical_set
         ]
+        noncritical_baseline_indices = [
+            index
+            for index in noncritical_indices
+            if unique[index].get("fact_kind") != "inspection_result"
+        ]
+        noncritical_supplemental_indices = [
+            index
+            for index in noncritical_indices
+            if unique[index].get("fact_kind") == "inspection_result"
+        ]
         if len(critical_indices) > MAX_EVIDENCE_ITEMS:
             selected = _round_robin_select(
                 unique, critical_indices, MAX_EVIDENCE_ITEMS
@@ -601,23 +618,31 @@ def bound_evidence(
             )
         else:
             selected = list(critical_indices)
-            selected.extend(
-                _round_robin_select(
-                    unique,
-                    noncritical_indices,
-                    MAX_EVIDENCE_ITEMS - len(selected),
-                )
+            remaining_slots = MAX_EVIDENCE_ITEMS - len(selected)
+            baseline_selected = _round_robin_select(
+                unique, noncritical_baseline_indices, remaining_slots
             )
+            selected.extend(baseline_selected)
+            remaining_slots -= len(baseline_selected)
+            if remaining_slots > 0:
+                selected.extend(
+                    _round_robin_select(
+                        unique,
+                        noncritical_supplemental_indices,
+                        remaining_slots,
+                    )
+                )
         kept = [unique[index] for index in sorted(selected)]
     kept_ids = {item.get("evidence_id") for item in kept}
 
     filtered_bindings: List[Dict[str, Any]] = []
-    seen_bindings: Set[Any] = set()
+    seen_bindings: Set[str] = set()
     for item in normalized_bindings:
         binding_id = item.get("binding_id")
-        if binding_id in seen_bindings:
-            continue
-        seen_bindings.add(binding_id)
+        if isinstance(binding_id, str) and binding_id:
+            if binding_id in seen_bindings:
+                continue
+            seen_bindings.add(binding_id)
         binding = copy.deepcopy(item)
         refs = [
             ref
@@ -639,22 +664,6 @@ def bound_evidence(
         ]
         filtered_uncertainties.append(uncertainty)
     return kept, filtered_bindings, filtered_uncertainties
-
-
-def _merge_source_state(
-    source_states: List[Dict[str, Any]], new_state: Dict[str, Any]
-) -> List[Dict[str, Any]]:
-    merged: List[Dict[str, Any]] = []
-    replaced = False
-    for state in source_states:
-        if state.get("source") == new_state.get("source"):
-            merged.append(copy.deepcopy(new_state))
-            replaced = True
-        else:
-            merged.append(copy.deepcopy(state))
-    if not replaced:
-        merged.append(copy.deepcopy(new_state))
-    return merged
 
 
 def _source_label(source: str) -> str:
@@ -948,6 +957,7 @@ class GraphInvestigator:
         fastapi_gateway_url: Optional[str] = None,
         fastapi_gateway_namespace: Optional[str] = None,
         fastapi_gateway_pod: Optional[str] = None,
+        fastapi_gateway_template_id: Optional[int] = None,
     ) -> None:
         self._gateway_client = gateway_client
         self._awx_client = awx_client
@@ -966,6 +976,7 @@ class GraphInvestigator:
             fastapi_gateway_url=fastapi_gateway_url,
             fastapi_gateway_namespace=fastapi_gateway_namespace,
             fastapi_gateway_pod=fastapi_gateway_pod,
+            fastapi_gateway_template_id=fastapi_gateway_template_id,
         )
         self._secrets = self._configured_secrets()
 
@@ -1389,45 +1400,71 @@ class GraphInvestigator:
         for _call in pending:
             tool_calls += 1
             tool_name = _call.get("name") if isinstance(_call, Mapping) else None
-            if tool_name == OPENCODE_ACTIVITY_TOOL_NAME:
-                envelope = (
-                    await self._inspection_adapter.inspect_opencode_activity(
-                        state["afk_run_id"],
-                        execution_bindings=bindings,
-                        evidence=evidence,
-                        budget=state["budget"],
-                        deadline_at=float(state.get("graph_deadline_at", 0.0)),
+            try:
+                if tool_name == OPENCODE_ACTIVITY_TOOL_NAME:
+                    envelope = (
+                        await self._inspection_adapter.inspect_opencode_activity(
+                            state["afk_run_id"],
+                            execution_bindings=bindings,
+                            evidence=evidence,
+                            budget=state["budget"],
+                            deadline_at=float(
+                                state.get("graph_deadline_at", 0.0)
+                            ),
+                        )
                     )
-                )
-            elif tool_name == OPENCODE_RUNNER_TOOL_NAME:
-                envelope = (
-                    await self._inspection_adapter.inspect_opencode_runner(
-                        state["afk_run_id"],
-                        execution_bindings=bindings,
-                        evidence=evidence,
-                        budget=state["budget"],
-                        deadline_at=float(state.get("graph_deadline_at", 0.0)),
+                elif tool_name == OPENCODE_RUNNER_TOOL_NAME:
+                    envelope = (
+                        await self._inspection_adapter.inspect_opencode_runner(
+                            state["afk_run_id"],
+                            execution_bindings=bindings,
+                            evidence=evidence,
+                            budget=state["budget"],
+                            deadline_at=float(
+                                state.get("graph_deadline_at", 0.0)
+                            ),
+                        )
                     )
+                elif tool_name == FASTAPI_GATEWAY_TOOL_NAME:
+                    envelope = (
+                        await self._inspection_adapter.inspect_fastapi_gateway(
+                            state["afk_run_id"],
+                            budget=state["budget"],
+                            deadline_at=float(
+                                state.get("graph_deadline_at", 0.0)
+                            ),
+                        )
+                    )
+                elif tool_name == CLUSTER_OVERVIEW_TOOL_NAME:
+                    envelope = (
+                        await self._inspection_adapter.inspect_cluster_overview(
+                            state["afk_run_id"],
+                            budget=state["budget"],
+                            deadline_at=float(
+                                state.get("graph_deadline_at", 0.0)
+                            ),
+                        )
+                    )
+                else:
+                    envelope = InspectionEnvelope(
+                        status="error",
+                        target="unproven",
+                        observed_at="1970-01-01T00:00:00Z",
+                        evidence=[],
+                        warnings=["Rejected unapproved inspection tool call."],
+                    )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.warning(
+                    "Supplemental inspection dispatch failed unexpectedly"
                 )
-            elif tool_name == FASTAPI_GATEWAY_TOOL_NAME:
-                envelope = await self._inspection_adapter.inspect_fastapi_gateway(
-                    state["afk_run_id"],
-                    budget=state["budget"],
-                    deadline_at=float(state.get("graph_deadline_at", 0.0)),
-                )
-            elif tool_name == CLUSTER_OVERVIEW_TOOL_NAME:
-                envelope = await self._inspection_adapter.inspect_cluster_overview(
-                    state["afk_run_id"],
-                    budget=state["budget"],
-                    deadline_at=float(state.get("graph_deadline_at", 0.0)),
-                )
-            else:
                 envelope = InspectionEnvelope(
                     status="error",
                     target="unproven",
-                    observed_at="1970-01-01T00:00:00Z",
+                    observed_at=utc_now_iso(),
                     evidence=[],
-                    warnings=["Rejected unapproved inspection tool call."],
+                    warnings=["Supplemental inspection failed unexpectedly."],
                 )
             envelope_dict = (
                 envelope.to_dict()

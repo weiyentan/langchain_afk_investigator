@@ -579,6 +579,102 @@ def test_opencode_activity_rejects_binding_with_mismatched_evidence_identity():
     assert any("not proven" in warning for warning in envelope["warnings"])
 
 
+@pytest.mark.parametrize(
+    "evidence_kwargs",
+    [
+        {},
+        {"evidence": None},
+        {"evidence": "not-a-list"},
+        {"evidence": {"not": "a-list"}},
+    ],
+)
+def test_opencode_activity_rejects_unproven_evidence_list_fail_closed(
+    evidence_kwargs,
+):
+    awx = FakeAwx()
+    adapter = AwxInspectionAdapter(awx, opencode_database_path=OPENCODE_DB)
+    baseline = opencode_awx_result()
+    envelope = asyncio.run(
+        adapter.inspect_opencode_activity(
+            RUN_ID,
+            execution_bindings=baseline.execution_bindings,
+            budget=RequestBudget(5.0),
+            **evidence_kwargs,
+        )
+    )
+
+    assert envelope.status == "unavailable"
+    assert envelope.target == "unproven"
+    assert envelope.evidence == []
+    assert envelope.warnings
+    assert any("not proven" in warning for warning in envelope.warnings)
+    assert awx.launch_calls == []
+
+
+def test_opencode_activity_rejects_matching_binding_when_foreign_binding_present():
+    awx = FakeAwx()
+    adapter = AwxInspectionAdapter(awx, opencode_database_path=OPENCODE_DB)
+    baseline = opencode_awx_result()
+    foreign_binding = dict(
+        baseline.execution_bindings[0],
+        binding_id="awx-binding-999",
+        afk_run_id="run-other",
+    )
+    envelope = asyncio.run(
+        adapter.inspect_opencode_activity(
+            RUN_ID,
+            execution_bindings=baseline.execution_bindings + [foreign_binding],
+            evidence=baseline.evidence,
+            budget=RequestBudget(5.0),
+        )
+    )
+
+    assert envelope.status == "unavailable"
+    assert envelope.target == "unproven"
+    assert envelope.evidence == []
+    assert any("different AFK run" in warning for warning in envelope.warnings)
+    assert awx.launch_calls == []
+
+
+def test_opencode_activity_ignores_events_from_a_different_playbook():
+    events = copy.deepcopy(load_opencode_events())
+    assert events["results"][0]["event_data"]["playbook"] == "session_activity.yml"
+    events["results"][0]["event_data"]["playbook"] = "runner_inspection.yml"
+    gateway = FakeGateway()
+    awx = FakeAwx(events_payload=events)
+    model = ScriptedModel([tool_call(), summary_message()])
+    response = post_investigation(gateway, awx, model)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert validate_document(body) == "response"
+    envelope = model.inputs[1]["tool_results"][0]
+    assert envelope["status"] == "error"
+    assert envelope["target"] == SESSION_ID
+    assert envelope["evidence"] == []
+    assert not any(
+        item.get("fact_kind") == "inspection_result"
+        for item in body["evidence"]
+    )
+    assert any(
+        "different inspection scope" in warning
+        for warning in envelope["warnings"]
+    )
+    assert body["decision"]["category"] == "no_failure_detected"
+    serialized = json.dumps(model.inputs) + response.text
+    for forbidden in (
+        AWX_TOKEN,
+        GATEWAY_TOKEN,
+        RAW_EVENT_SECRET,
+        RAW_STDOUT_SECRET,
+        RAW_ARGS_SECRET,
+        "event_data",
+        "stdout",
+        "raw_secret",
+    ):
+        assert forbidden not in serialized
+
+
 def _overflow_activity_events() -> Dict[str, Any]:
     return {
         "count": 1,

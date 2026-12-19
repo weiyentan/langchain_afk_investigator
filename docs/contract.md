@@ -10,11 +10,10 @@ explanations with structured fallback states (`docs/explanations.md`);
 issue #6 adds PR-only container builds and smoke checks
 (`docs/container-builds.md`). Issue #13 adds the bounded LangGraph
 investigation loop and the versioned structured summary response contract
-(`docs/graph-investigation.md`); issue #17 records the approved
-documentation-first architecture for deterministic required baseline evidence
-and allowlisted supplemental read-only AWX inspections, keeping the existing
-request entry point unchanged. Image publishing, remediation and state-changing
-actions remain out of scope.
+(`docs/graph-investigation.md`); issues #19-#23 implement deterministic
+required baseline evidence and the four allowlisted supplemental read-only AWX
+inspection families, keeping the existing request entry point unchanged. Image
+publishing, remediation and state-changing actions remain out of scope.
 
 The request and error documents stay on `"schema_version": "1.0"`. Responses
 use `"schema_version": "1.1"` and carry the required versioned `summary`
@@ -57,6 +56,7 @@ Required top-level fields:
 | `uncertainties` | Explicit facts that are not established, missing, conflicting or ambiguous. |
 | `summary` | Required on contract-1.1 responses: versioned advisory structured summary with separate `findings`, `hypotheses` and `next_checks`. See below. |
 | `explanation` | Optional slot in the schema; may be absent, `null`, or an explanation object with required `text` and optional `provider`, `model`, `status` (`ok`/`failed`/`unknown`) and structured `failure` (`code`, `detail`). API responses always include a structured explanation state (for example `unknown`/`not_configured` when no provider is configured). Never read by the rules; see `docs/explanations.md`. |
+| `inspections` | Optional on contract-1.1 responses: array of sanitized supplemental inspection result envelopes, each with `status` (`ok`/`partial`/`unavailable`/`error`), `target`, `observed_at`, bounded source-linked `evidence` and `warnings`. Informational and backward-compatible; schema-optional and never an input to deterministic `decision` or `failure_stage` evaluation. |
 
 ### Structured summary (contract 1.1)
 
@@ -106,6 +106,14 @@ run-level facts), `observed_at` (RFC 3339 date-time), `fact_kind`,
   compatibly to contract 1.1. Its established `fact_value` is a bounded
   non-empty string (at most 512 characters); well-formed records are ignored by
   the deterministic rules for `decision` and `failure_stage`.
+- Sanitized supplemental inspection result envelopes may be returned in the
+  optional, backward-compatible contract-1.1 response `inspections` array.
+  Each envelope has `status` (`ok`, `partial`, `unavailable` or `error`),
+  `target`, `observed_at`, bounded source-linked `evidence` and `warnings`. The
+  array is informational and schema-optional: responses omitting it remain
+  valid, existing contract 1.0/1.1 compatibility is unchanged, and it does not
+  change deterministic `decision` or `failure_stage` evaluation. Raw AWX
+  payloads, credentials and exception text are never exposed.
 - `execution_status` evidence requires a non-null `execution_id`; `run_status`
   requires `execution_id: null`.
 
@@ -219,8 +227,10 @@ Required baseline Gateway and configured AWX evidence is collected
 deterministically before model-directed work, so model availability, failure,
 timeout or tool choice cannot change those fields. The bounded graph may only
 request allowlisted, narrowly scoped, read-only supplemental AWX job templates
-within three calls, a 180-second hard deadline and 50 evidence records, and
-draft the advisory `summary`; AWX job-event JSON is normalized into existing
+within at most 3 supplemental inspection tool launches (each launch is one
+allowlisted launch `POST`, bounded status `GET` polls up to `MAX_JOB_POLLS` and
+one bounded events `GET`), a 180-second hard deadline and 50 evidence records,
+and draft the advisory `summary`; AWX job-event JSON is normalized into existing
 evidence contracts, and failures are informational or partial. The `explanation`
 slot is optional in the schema (may be absent, null, or a
 success/failure/unknown explanation object; service responses always include a
@@ -282,10 +292,11 @@ and every hypothesis is unconfirmed. Responses are dispatched to the 1.0 or
   distinctions, failure-stage derivation, order-independent repeatability,
   explanation isolation, invalid fixture rejection and CLI exit behavior.
 - `tests/test_graph.py` — offline API-level LangGraph tests with a scripted
-  model and fake Gateway/AWX tools. The issue #17 implementation updates them
-  to cover deterministic required baseline evidence, verdict invariance,
-  allowlisted supplemental AWX normalization, 3-call/180-second/50-record
-  limits, citations, partial/error statuses, redaction and model failure.
+  model and fake Gateway/AWX tools covering deterministic required baseline
+  evidence, verdict invariance, allowlisted supplemental AWX normalization, the
+  limits of 3 supplemental inspection tool launches, 180 seconds and 50
+  evidence records, citations, partial/error statuses, redaction and model
+  failure.
 
 Run tests from the repository worktree root:
 

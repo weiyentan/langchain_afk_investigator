@@ -3,14 +3,13 @@ from __future__ import annotations
 
 import asyncio
 import copy
-import inspect
 import logging
 import threading
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
 from . import rules
-from .awx import AwxClient, AwxFetchResult
+from .awx import AwxClient
 from .budget import (
     DEFAULT_GRAPH_DEADLINE_SECONDS,
     RequestBudget,
@@ -19,7 +18,7 @@ from .budget import (
     normalize_deadline_seconds,
 )
 from .explanations import ExplanationGenerator, fallback_explanation
-from .gateway import GatewayClient, GatewayFetchResult
+from .gateway import GatewayClient
 from .graph import (
     GraphInvestigator,
     bound_evidence,
@@ -175,27 +174,6 @@ def _source_label(source: str) -> str:
     return "Gateway" if source == "gateway" else "AWX"
 
 
-def _failure_result(source: str, status: str, detail: str) -> Any:
-    source_state = {"source": source, "status": status, "detail": detail}
-    if source == "gateway":
-        return GatewayFetchResult(source_state=source_state)
-    return AwxFetchResult(source_state=source_state)
-
-
-def _timeout_result(source: str) -> Any:
-    return _failure_result(
-        source, "timed_out", "{} request timed out.".format(_source_label(source))
-    )
-
-
-def _unexpected_failure_result(source: str) -> Any:
-    return _failure_result(
-        source,
-        "failed",
-        "{} lookup failed unexpectedly.".format(_source_label(source)),
-    )
-
-
 def _failure_reason(status: str) -> str:
     if status == "timed_out":
         return "timed out"
@@ -236,53 +214,6 @@ def _decision_category_uncertainty(source: str, status: str) -> Dict[str, Any]:
             "because the {} source {}."
         ).format(source, _failure_reason(status)),
     }
-
-
-def _accepts_keyword(func: Any, name: str) -> bool:
-    try:
-        signature = inspect.signature(func)
-    except (TypeError, ValueError):
-        return False
-    parameters = signature.parameters
-    if name in parameters:
-        return True
-    return any(
-        parameter.kind is inspect.Parameter.VAR_KEYWORD
-        for parameter in parameters.values()
-    )
-
-
-async def _run_sync_call_in_daemon_thread(func: Callable[[], Any]) -> Any:
-    """Run a blocking injected client call so it can be abandoned at the deadline."""
-    loop = asyncio.get_running_loop()
-    future = loop.create_future()
-
-    def _set_result(value: Any) -> None:
-        if not future.done():
-            future.set_result(value)
-
-    def _set_exception(exc: BaseException) -> None:
-        if not future.done():
-            future.set_exception(exc)
-
-    def _runner() -> None:
-        try:
-            result = func()
-        except BaseException as exc:  # propagate to the awaiting task
-            try:
-                loop.call_soon_threadsafe(_set_exception, exc)
-            except RuntimeError:
-                return
-        else:
-            try:
-                loop.call_soon_threadsafe(_set_result, result)
-            except RuntimeError:
-                return
-
-    threading.Thread(
-        target=_runner, name="afk-investigator-sync-client", daemon=True
-    ).start()
-    return await future
 
 
 def _run_coroutine_sync(coro_factory: Callable[[], Any]) -> Any:
@@ -328,6 +259,7 @@ class InvestigationService:
         fastapi_gateway_url: Optional[str] = None,
         fastapi_gateway_namespace: Optional[str] = None,
         fastapi_gateway_pod: Optional[str] = None,
+        fastapi_gateway_template_id: Optional[int] = None,
     ) -> None:
         self._gateway_client = gateway_client
         self._awx_client = awx_client
@@ -356,6 +288,7 @@ class InvestigationService:
         self._fastapi_gateway_url = fastapi_gateway_url
         self._fastapi_gateway_namespace = fastapi_gateway_namespace
         self._fastapi_gateway_pod = fastapi_gateway_pod
+        self._fastapi_gateway_template_id = fastapi_gateway_template_id
 
     def create_budget(
         self,
@@ -377,90 +310,6 @@ class InvestigationService:
         )
         chosen_clock = clock if clock is not None else self._monotonic_clock
         return RequestBudget(seconds, clock=chosen_clock)
-
-    async def _invoke_client(
-        self, client: Any, afk_run_id: str, budget: RequestBudget
-    ) -> Any:
-        async_method = getattr(client, "fetch_run_async", None)
-        if callable(async_method) and inspect.iscoroutinefunction(async_method):
-            if _accepts_keyword(async_method, "budget"):
-                return await async_method(afk_run_id, budget=budget)
-            return await async_method(afk_run_id)
-        fetch = getattr(client, "fetch_run", None)
-        if not callable(fetch):
-            raise TypeError("Investigation client has no fetch_run method")
-        if inspect.iscoroutinefunction(fetch):
-            if _accepts_keyword(fetch, "budget"):
-                return await fetch(afk_run_id, budget=budget)
-            return await fetch(afk_run_id)
-        if _accepts_keyword(fetch, "budget"):
-            return await _run_sync_call_in_daemon_thread(
-                lambda: fetch(afk_run_id, budget=budget)
-            )
-        return await _run_sync_call_in_daemon_thread(lambda: fetch(afk_run_id))
-
-    async def _run_source(
-        self, source: str, client: Any, afk_run_id: str, budget: RequestBudget
-    ) -> Any:
-        if budget.expired():
-            return _timeout_result(source)
-        try:
-            return await self._invoke_client(client, afk_run_id, budget)
-        except asyncio.CancelledError:
-            logger.warning("%s lookup was cancelled at the request deadline", _source_label(source))
-            return _timeout_result(source)
-        except Exception:
-            logger.warning("%s lookup failed unexpectedly", _source_label(source))
-            return _unexpected_failure_result(source)
-
-    async def _gather(
-        self, afk_run_id: str, budget: RequestBudget
-    ) -> List[Any]:
-        sources = [("gateway", self._gateway_client)]
-        if self._awx_client is not None:
-            sources.append(("awx", self._awx_client))
-
-        results: Dict[str, Any] = {}
-        tasks: Dict[str, "asyncio.Task[Any]"] = {}
-        remaining = budget.remaining_seconds()
-        for source, client in sources:
-            if remaining <= 0.0:
-                results[source] = _timeout_result(source)
-            else:
-                tasks[source] = asyncio.create_task(
-                    self._run_source(source, client, afk_run_id, budget)
-                )
-
-        if tasks:
-            try:
-                done, pending = await asyncio.wait(
-                    set(tasks.values()),
-                    timeout=budget.remaining_seconds(),
-                    return_when=asyncio.ALL_COMPLETED,
-                )
-            except asyncio.CancelledError:
-                for task in tasks.values():
-                    task.cancel()
-                await asyncio.gather(*tasks.values(), return_exceptions=True)
-                raise
-            for task in pending:
-                task.cancel()
-            if pending:
-                await asyncio.gather(*pending, return_exceptions=True)
-            for source, task in tasks.items():
-                if task in done:
-                    try:
-                        results[source] = task.result()
-                    except asyncio.CancelledError:
-                        results[source] = _timeout_result(source)
-                    except Exception:
-                        logger.warning(
-                            "%s lookup failed unexpectedly", _source_label(source)
-                        )
-                        results[source] = _unexpected_failure_result(source)
-                else:
-                    results[source] = _timeout_result(source)
-        return [results[source] for source, _ in sources]
 
     async def _attach_explanation(
         self, response: Dict[str, Any], budget: RequestBudget
@@ -527,6 +376,7 @@ class InvestigationService:
             fastapi_gateway_url=self._fastapi_gateway_url,
             fastapi_gateway_namespace=self._fastapi_gateway_namespace,
             fastapi_gateway_pod=self._fastapi_gateway_pod,
+            fastapi_gateway_template_id=self._fastapi_gateway_template_id,
         )
         graph_result = await graph.investigate(afk_run_id, active_budget)
         evidence.extend(copy.deepcopy(item) for item in graph_result.evidence)
@@ -594,6 +444,7 @@ class InvestigationService:
             "source_states": source_states,
             "uncertainties": uncertainties,
             "summary": summary,
+            "inspections": copy.deepcopy(graph_result.inspections),
         }
         try:
             validate_document(response, kind="response")
