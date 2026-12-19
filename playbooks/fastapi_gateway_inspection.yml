@@ -7,7 +7,9 @@
 #
 # This playbook performs GET-only HTTP probes, read-only pod-log retrieval and
 # read-only /metrics parsing. It contains no write, exec, shell, remediation,
-# retry, cancel or deployment task.
+# retry, cancel or deployment task. Probe responses, raw /metrics content, raw
+# pod logs and intermediate facts are suppressed from AWX task events with
+# no_log; only the final sanitized, bounded fastapi_gateway task is emitted.
 - name: Read-only FastAPI Gateway supplemental inspection
   hosts: localhost
   gather_facts: false
@@ -45,6 +47,7 @@
       register: gateway_health_response
       failed_when: false
       changed_when: false
+      no_log: true
 
     - name: Probe configured /ready endpoint read-only
       ansible.builtin.uri:
@@ -57,6 +60,7 @@
       register: gateway_readiness_response
       failed_when: false
       changed_when: false
+      no_log: true
 
     - name: Fetch configured /metrics endpoint read-only
       ansible.builtin.uri:
@@ -69,11 +73,13 @@
       register: gateway_metrics_response
       failed_when: false
       changed_when: false
+      no_log: true
 
     - name: Initialize allowlisted numeric metric summary
       ansible.builtin.set_fact:
         gateway_metrics_summary: {}
       changed_when: false
+      no_log: true
 
     - name: Extract only allowlisted numeric metrics
       ansible.builtin.set_fact:
@@ -92,6 +98,7 @@
       loop: "{{ gateway_metric_allowlist }}"
       when: metric_matches | length > 0
       changed_when: false
+      no_log: true
 
     - name: Read bounded pod logs read-only
       kubernetes.core.k8s_log:
@@ -101,11 +108,12 @@
       register: gateway_pod_logs
       failed_when: false
       changed_when: false
+      no_log: true
 
     - name: Redact sensitive pod-log lines and keep at most 50 lines
       ansible.builtin.set_fact:
         gateway_redacted_log_lines: >-
-          {{ ((gateway_log_lines
+          {{ (gateway_log_lines
               | map('string')
               | map('regex_replace',
                     '(?i)(password|passwd|secret|token|authorization|bearer|api[_-]?key|credential|private[ _-]?key).*',
@@ -115,8 +123,9 @@
         gateway_log_lines: >-
           {{ gateway_pod_logs.log_lines
              if gateway_pod_logs.log_lines is defined
-             else (gateway_pod_logs.log | default('') | string).splitlines() }}
+              else (gateway_pod_logs.log | default('') | string).splitlines() }}
       changed_when: false
+      no_log: true
 
     # Emit the whole result as one Jinja dict expression so default Ansible
     # templating restores native ints/floats/bools/dict/list in the job event.
