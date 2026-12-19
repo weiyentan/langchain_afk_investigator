@@ -1,0 +1,46 @@
+{
+  "count": 2,
+  "results": [
+    {
+      "id": 1,
+      "job": 42,
+      "event": "runner_on_ok",
+      "counter": 1,
+      "started": "2026-12-18T03:38:01Z",
+      "finished": "2026-12-18T03:38:02Z",
+      "stdout": "raw-sensitive-log: test-awx-token-not-a-live-credential",
+      "event_data": {
+        "task": "cluster_overview",
+        "res": {
+          "query": "cluster_overview",
+          "cluster_context": "public-prod",
+          "facts": {
+            "nodes_total": 3,
+            "nodes_ready": 3,
+            "pods_running": 12,
+            "pods_failed": 0,
+            "kubernetes_version": "v1.28.3"
+          },
+          "raw_secret": "must-not-escape"
+        },
+        "hosts": {
+          "node-1": {
+            "ansible_facts": {
+              "secret": "must-not-escape"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": 2,
+      "job": 42,
+      "event": "playbook_on_stats",
+      "counter": 2,
+      "finished": "2026-12-18T03:38:03Z",
+      "event_data": {
+        "playbook": "cluster_overview.yml"
+      }
+    }
+  ]
+}

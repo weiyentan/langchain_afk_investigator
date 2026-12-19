@@ -17,21 +17,63 @@ unavailability or failure; the deterministic rules produce `decision` and
 `failure_stage` from the baseline independently of the model. The response
 `summary` is advisory and never changes deterministic fields.
 
-On top of that baseline, the approved issue #17 architecture lets LangGraph
-request only allowlisted, narrowly scoped, read-only supplemental AWX job
-templates (at most 3 calls, within the shared request budget and 180-second
-hard deadline, capped at 50 evidence records). AWX job-event JSON is
-normalized into existing evidence contracts, and missing templates, malformed
-or unavailable event data, timeouts and tool failures are informational or
-partial (`docs/graph-investigation.md`). Supplemental inspections never replace
-or alter required baseline evidence.
+On top of that baseline, the bounded LangGraph investigation may request only
+allowlisted, narrowly scoped, read-only supplemental AWX job templates across
+the four implemented inspection families (Kubernetes `cluster_overview`,
+OpenCode activity, OpenCode runner and FastAPI Gateway). It is limited to at
+most 3 supplemental inspection tool launches per investigation, within the
+shared request budget and 180-second hard deadline, capped at 50 evidence
+records; each launch is one allowlisted launch `POST`, bounded status `GET`
+polls up to `MAX_JOB_POLLS` (`600`) and one bounded events `GET`. AWX
+job-event JSON is normalized into existing evidence contracts, and missing
+templates, malformed or unavailable event data, timeouts and tool failures are
+informational or partial (`docs/graph-investigation.md`). Supplemental
+inspections never replace or alter required baseline evidence. Sanitized
+supplemental result envelopes are also returned in the optional,
+backward-compatible response `inspections` array.
 
 The baseline AWX lookup is strictly read-only: each lookup issues one HTTP
 `GET` to a job-list endpoint, never follows redirects, ignores environment
 proxies, and has no code path to launch, retry, cancel, edit, create or delete
 an AWX job, workflow, template or any other AWX resource. Supplemental
 inspections are limited to the approved read-only job templates and have no
-remediation, mutation or recovery path.
+remediation, mutation or recovery path. All four allowlisted read-only
+families are implemented. For the Kubernetes `cluster_overview` family, the
+adapter may issue `POST
+<base>/api/v2/job_templates/500/launch/` (only template #500 with fixed
+`query` and configured `cluster_context` extra vars), then `GET
+<base>/api/v2/jobs/<job_id>/` and `GET
+<base>/api/v2/jobs/<job_id>/events/?page_size=50`; no other template, target,
+URL, command, namespace or write endpoint is reachable. For OpenCode activity,
+the adapter may issue `POST <base>/api/v2/job_templates/219/launch/` only with
+the fixed `opencode_activity` query, the configured trusted `database_path`
+extra var, and a `session_id` proven from the requested run's established
+execution bindings (matching baseline evidence), followed by the same status and
+bounded event reads; the model never supplies the database path or session. For
+the OpenCode runner, the adapter may issue `POST
+<base>/api/v2/job_templates/303/launch/` only with the fixed `opencode_runner`
+query and a `session_id` proven from the requested run's established execution
+bindings (matching baseline evidence), followed by the same status and bounded
+event reads; the model never supplies a target, session, process identifier,
+command or flag. The OpenCode runner requires no additional runtime variable
+beyond the configured AWX base URL and token; template #303 defines the fixed
+read-only runner target inventory. For the FastAPI Gateway, the adapter may
+issue `POST <base>/api/v2/job_templates/<configured-template-id>/launch/` (the
+trusted configured template identifier, default approved #501) only with the
+fixed `fastapi_gateway` query and the configured trusted `gateway_url`,
+`namespace` and `pod` extra vars (matching the
+`fastapi_gateway_inspection.yml` read-only playbook), followed by the same
+status and bounded event reads; the model never supplies a template identifier,
+host, URL, namespace, pod, command, metric name or target. The tool is exposed
+only when the AWX client, all three trusted target values and a valid trusted
+FastAPI Gateway template identifier are configured. The template identifier
+comes from trusted runtime configuration
+`AFK_AWX_FASTAPI_GATEWAY_TEMPLATE_ID` (default approved `501`; an explicitly
+set value must be a positive integer in the FastAPI Gateway approved allowlist,
+currently `501`, otherwise the `fastapi_gateway` tool is left
+unexposed/fail-closed). The template identifier and target values come only
+from trusted runtime configuration; the adapter and AWX launch use only those
+trusted configured values, and they are never supplied by the model.
 
 ## Runtime configuration
 
@@ -40,6 +82,12 @@ remediation, mutation or recovery path.
 | `AFK_AWX_BASE_URL` | AWX API base URL supplied at runtime. Must be `http`/`https` with no userinfo, query or fragment. Trailing `/` is normalized away; an optional path prefix is preserved. |
 | `AFK_AWX_TOKEN` | Bearer credential supplied at runtime. Sent only in the `Authorization` header; never returned, logged or included in errors or source links. |
 | `AFK_AWX_TIMEOUT_SECONDS` | Optional positive float request timeout; defaults to 5 seconds. Invalid/non-positive values use the default. |
+| `AFK_AWX_CLUSTER_CONTEXT` | Explicit configured public-cluster context for the allowlisted Kubernetes `cluster_overview` supplemental inspection (template #500). Required to expose the `cluster_overview` model tool; never supplied by the model. |
+| `AFK_AWX_OPENCODE_DATABASE_PATH` | Trusted absolute database path pinned for the allowlisted OpenCode session-activity supplemental inspection (template #219, `session_activity.yml` playbook). Required to expose the `opencode_activity` model tool; never supplied by the model. |
+| `AFK_AWX_FASTAPI_GATEWAY_URL` | Trusted normalized `http`/`https` FastAPI Gateway target base URL with no userinfo, query or fragment, used for the allowlisted `/health`, `/ready` and `/metrics` probes (template #501, `fastapi_gateway_inspection.yml` playbook). Required (with namespace and pod) to expose the `fastapi_gateway` model tool; never supplied by the model. |
+| `AFK_AWX_FASTAPI_GATEWAY_NAMESPACE` | Trusted Kubernetes namespace for the allowlisted bounded pod-log read (template #501). Required (with URL and pod) to expose `fastapi_gateway`; never supplied by the model. |
+| `AFK_AWX_FASTAPI_GATEWAY_POD` | Trusted pod name for the allowlisted bounded pod-log read (template #501). Required (with URL and namespace) to expose `fastapi_gateway`; never supplied by the model. |
+| `AFK_AWX_FASTAPI_GATEWAY_TEMPLATE_ID` | Trusted FastAPI Gateway AWX job template identifier (template #501 is the approved default and only allowlisted value currently). Must be a positive integer in the FastAPI Gateway approved allowlist; an explicitly invalid or out-of-allowlist value leaves the `fastapi_gateway` tool unexposed; never supplied by the model. |
 
 Tests and embedders can inject configuration, a client or a transport:
 
@@ -55,7 +103,20 @@ create_app(client=gateway_client, awx_client=awx_client)
 
 `AwxClient` accepts an `httpx` transport via `transport=`/`awx_transport=` and a
 clock via `clock=` for deterministic tests. `AwxConfig.from_env()` reads the
-runtime variables above.
+runtime variables above; `create_app(...)` also accepts the trusted inspection
+targets directly as `cluster_context=`, `opencode_database_path=`,
+`fastapi_gateway_url=`, `fastapi_gateway_namespace=`,
+`fastapi_gateway_pod=` and `fastapi_gateway_template_id=` (with matching fields
+on `AwxConfig`, including `fastapi_gateway_template_id`; an absent template
+identifier uses the approved default `501`). Invalid, incomplete or missing
+trusted target values simply leave the corresponding tool unexposed; an
+explicitly invalid or out-of-allowlist FastAPI Gateway template identifier
+leaves `fastapi_gateway` unexposed/fail-closed.
+`AwxClient.launch_approved_inspection_job` pins supplied extra-var values to
+trusted `AwxConfig` values (`cluster_context`, `database_path` and the FastAPI
+Gateway `gateway_url`/`namespace`/`pod` target values and template identifier)
+in addition to format and allowlist checks, so supplied values must equal the
+trusted configuration rather than merely match the expected format.
 
 If no AWX configuration is supplied (neither base URL nor token), AWX is not
 queried and no `awx` entry is added to `source_states`; this preserves
@@ -82,10 +143,14 @@ Accept: application/json
   configured investigation as required baseline evidence, regardless of
   whether an investigation model is configured or what the model requests.
 - Supplemental AWX inspections are separate from this baseline lookup: the
-  model may request at most 3 allowlisted read-only AWX job templates per
-  investigation, within the shared request budget, 180-second hard deadline
-  and 50 evidence-record cap. AWX job-event JSON is normalized into existing
-  evidence contracts (`docs/graph-investigation.md`).
+  model may request at most 3 supplemental inspection tool launches per
+  investigation (allowlisted read-only AWX job templates), within the shared
+  request budget, 180-second hard deadline and 50 evidence-record cap. Each
+  launch is one allowlisted launch `POST`, bounded status `GET` polls up to
+  `MAX_JOB_POLLS` (`600`) and one bounded events `GET`. AWX job-event JSON is
+  normalized into existing evidence contracts, and sanitized result envelopes
+  are returned in the optional, backward-compatible response `inspections`
+  array (`docs/graph-investigation.md`).
 - The assumed single-page list response shape (no pagination `next` link is
   followed in this slice) is:
 
@@ -150,6 +215,74 @@ Assumed AWX job status mapping:
 A missing/blank status becomes `fact_state: not_established` with a `missing`
 `execution_outcome` uncertainty. An unrecognized string status becomes
 `fact_state: unknown` with an `unknown` uncertainty. Neither is guessed.
+
+### FastAPI Gateway AWX job-event JSON contract
+
+The approved FastAPI Gateway template #501 (`fastapi_gateway_inspection.yml`)
+emits one `runner_on_ok` event whose `event_data.task` is `fastapi_gateway` and
+whose `event_data.res` object is:
+
+```json
+{
+  "query": "fastapi_gateway",
+  "target": {
+    "url": "https://fastapi-gateway.example.invalid",
+    "namespace": "gateway-prod",
+    "pod": "fastapi-gateway-0"
+  },
+  "health": {
+    "endpoint": "/health",
+    "status_code": 200,
+    "ok": true,
+    "latency_ms": 12.5
+  },
+  "readiness": {
+    "endpoint": "/ready",
+    "status_code": 200,
+    "ok": true,
+    "latency_ms": 8.25
+  },
+  "pod_logs": {
+    "pod": "fastapi-gateway-0",
+    "lines": ["INFO request completed status=200", "DEBUG [REDACTED]"]
+  },
+  "metrics": {
+    "http_requests_total": 1420,
+    "http_request_duration_seconds": 0.1234
+  }
+}
+```
+
+- `query` must be the fixed `fastapi_gateway` value and `target` must exactly
+  match the configured trusted URL, namespace and pod; events for any other
+  scope are ignored with a sanitized warning.
+- `health` must target `/health` and `readiness` must target `/ready`; each
+  requires an integer HTTP `status_code` (100-599), boolean `ok` and optional
+  non-negative numeric `latency_ms`. The playbook emits these as native JSON
+  numbers/booleans via a single templated result object; the normalizer also
+  defensively accepts bounded numeric strings (for example `"200"` and
+  `"12.5"`) and boolean strings produced by Ansible template variations.
+  Invalid or out-of-range probe data is rejected as malformed.
+- `pod_logs.pod` must match the configured pod and `lines` is a bounded list of
+  strings. Only up to 50 lines are retained; each line has control characters
+  stripped, is bounded to 256 characters and sensitive lines
+  (`password`/`passwd`/`secret`/`token`/`authorization`/`bearer`/`api_key`/
+  `credential`/private key) are replaced with `[REDACTED]`. Raw stdout, raw
+  logs, event bodies and incidental fields are never read.
+- `metrics` must be a JSON object of numeric values (bounded numeric strings
+  are accepted defensively the same way as probe numbers). Only allowlisted
+  metric names are summarized: `http_requests_total`,
+  `http_request_duration_seconds`, `http_request_duration_seconds_sum`,
+  `http_request_duration_seconds_count`, `process_resident_memory_bytes`,
+  `process_cpu_seconds_total` and `asgi_requests_total`. Non-allowlisted names,
+  non-numeric values and raw exposition payloads are omitted or rejected with a
+  sanitized warning.
+- Normalized health, readiness, allowlisted numeric metric summaries, pod-log
+  summary and redacted log-line facts become source-linked `awx`
+  `inspection_result` evidence bounded by the shared 50-record response cap.
+  Missing templates, malformed/unavailable events, timeouts and tool failures
+  use the shared informational/partial envelope with sanitized warnings and
+  never alter baseline evidence, deterministic decisions or failure stages.
 
 ## Evidence and binding mapping
 
@@ -226,7 +359,12 @@ never reported as `no_failure_detected`.
 
 Recorded offline fixtures live in `tests/fixtures/awx/` (single/multiple
 executions with sessions, empty results, conflicting binding, ambiguous
-execution binding, missing run binding, foreign run and invalid shape) and
+execution binding, missing run binding, foreign run, invalid shape and
+job-event fixtures for each allowlisted template:
+`job_events_cluster_overview.json` for #500,
+`job_events_opencode_activity.json` for #219,
+`job_events_opencode_runner.json` for #303 and
+`job_events_fastapi_gateway.json` for #501) and
 `tests/fixtures/gateway/` (including a multi-execution fixture with matching
 sessions). Tests use local fake HTTP servers on `127.0.0.1` and injected/mocked
 transports; no live credentials are used.
@@ -242,11 +380,28 @@ transports; no live credentials are used.
   AWX client exceptions, runtime env configuration, gateway-only compatibility,
   repeatability, contract validation via the reusable validator and token
   redaction in responses/logs.
-- The follow-up issue #17 implementation updates `tests/test_graph.py` to
-  cover the offline API-level bounded graph loop with fake Gateway/AWX clients:
-  deterministic required baseline evidence, verdict invariance, allowlisted
-  supplemental AWX job-event normalization, the 3-call/180-second/50-record
-  limits, partial/error statuses, credential/raw-body/exception redaction and
+- `tests/test_inspection.py` covers the allowlisted Kubernetes
+  `cluster_overview` template #500 tool, `AFK_AWX_CLUSTER_CONTEXT` gating,
+  bounded facts, shared limits and sanitized failure envelopes using
+  `tests/fixtures/awx/job_events_cluster_overview.json`.
+- `tests/test_opencode_activity.py` covers the allowlisted OpenCode activity
+  template #219 tool, `AFK_AWX_OPENCODE_DATABASE_PATH` gating, proven session
+  binding, 50-record activity/cost summaries, shared limits and secret
+  redaction using `tests/fixtures/awx/job_events_opencode_activity.json`.
+- `tests/test_opencode_runner.py` covers the allowlisted OpenCode runner
+  template #303 tool, proven session binding, bounded session/process facts
+  with sensitive command arguments omitted, shared limits and secret redaction
+  using `tests/fixtures/awx/job_events_opencode_runner.json`.
+- `tests/test_fastapi_gateway.py` covers the allowlisted FastAPI Gateway
+  template #501 tool, configured target gating, `/health`/`/ready`, 50-line
+  redacted pod logs, `/metrics` allowlist numeric summaries, shared limits,
+  sanitized failure envelopes, baseline/verdict invariance and secret redaction
+  using `tests/fixtures/awx/job_events_fastapi_gateway.json`.
+- `tests/test_graph.py` covers the offline API-level bounded graph loop with
+  fake Gateway/AWX clients: deterministic required baseline evidence, verdict
+  invariance, allowlisted supplemental AWX job-event normalization, the limits
+  of 3 supplemental inspection tool launches, 180 seconds and 50 evidence
+  records, partial/error statuses, credential/raw-body/exception redaction and
   model fallback.
 
 ```bash

@@ -1,15 +1,18 @@
 """Bounded, read-only LangGraph evidence-gathering loop.
 
 Each investigation creates its own in-memory graph state; no checkpointer or
-persistent store is used.  Gateway evidence is always gathered first.  The
-model may then choose whether to call the narrowly scoped read-only AWX jobs
-tool, or finalize a versioned structured summary.  Deterministic rules remain
+persistent store is used.  A deterministic required baseline collection runs
+first (Gateway and, when configured, AWX evidence).  The model may then call
+only the allowlisted read-only supplemental AWX inspection tools (OpenCode
+activity, OpenCode runner, Kubernetes cluster overview and FastAPI Gateway) or
+finalize a versioned structured summary.  Deterministic rules remain
 authoritative for decisions and failure stages.
 """
 from __future__ import annotations
 
 import asyncio
 import copy
+import hashlib
 import inspect
 import json
 import logging
@@ -17,6 +20,7 @@ import os
 import re
 import threading
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any, Callable, Dict, List, Mapping, Optional, Set, Tuple, TypedDict
 
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -39,17 +43,36 @@ from .explanations import (
     _suppress_provider_transport_logs,
     normalize_provider,
 )
-from .gateway import GatewayFetchResult
+from .gateway import GatewayFetchResult, utc_now_iso
+from .inspection import (
+    CLUSTER_OVERVIEW_TOOL_NAME,
+    FASTAPI_GATEWAY_TOOL_NAME,
+    MAX_ENVELOPE_WARNINGS,
+    MAX_SUPPLEMENTAL_CALLS,
+    OPENCODE_ACTIVITY_TOOL_NAME,
+    OPENCODE_RUNNER_TOOL_NAME,
+    AwxInspectionAdapter,
+    InspectionEnvelope,
+    validate_tool_arguments,
+)
 
 logger = logging.getLogger(__name__)
 
-MAX_TOOL_CALLS = 3
+MAX_TOOL_CALLS = MAX_SUPPLEMENTAL_CALLS
 MAX_EVIDENCE_ITEMS = 50
 MAX_SUMMARY_ITEMS = 20
 MAX_SUMMARY_TEXT_CHARS = 2000
 SUMMARY_VERSION = "1"
-TOOL_FETCH_AWX_JOBS = "fetch_awx_jobs"
-ALLOWED_TOOL_NAMES = frozenset((TOOL_FETCH_AWX_JOBS,))
+# Required baseline collection runs before model-directed work; the only
+# model-selectable tools are the fixed, allowlisted inspection families.
+ALLOWED_TOOL_NAMES: frozenset = frozenset(
+    (
+        CLUSTER_OVERVIEW_TOOL_NAME,
+        FASTAPI_GATEWAY_TOOL_NAME,
+        OPENCODE_ACTIVITY_TOOL_NAME,
+        OPENCODE_RUNNER_TOOL_NAME,
+    )
+)
 
 INVESTIGATION_PROVIDER_ENV = "AFK_INVESTIGATION_PROVIDER"
 INVESTIGATION_MODEL_ENV = "AFK_INVESTIGATION_MODEL"
@@ -76,16 +99,19 @@ SUMMARY_FAILURE_DETAILS: Dict[str, str] = {
 INVESTIGATION_SYSTEM_PROMPT = (
     "You are a read-only AFK investigation assistant running inside a bounded "
     "LangGraph loop. Deterministic Python rules remain authoritative for the "
-    "decision category, recommended action and failure stage. You may call only "
-    "the explicitly available read-only evidence tool(s); never claim to have "
-    "performed, authorized or scheduled any AFK, AWX or Kubernetes mutation, "
-    "launch, restart, recovery or deployment. Use only the supplied sanitized "
-    "evidence, source links and source states; never expect or invent "
-    "credentials, raw source bodies or exception text. When you are done, "
-    "return a JSON object with separate 'findings' (each with 'text' and "
-    "'evidence_ids' citing evidence IDs present in the supplied evidence), "
-    "'hypotheses' (each with 'text' and \"confirmed\": false), and "
-    "'next_checks' (each with 'text', read-only inspection only)."
+    "decision category, recommended action and failure stage. Required baseline "
+    "evidence is collected deterministically before you act. You may call only "
+    "the explicitly available allowlisted read-only supplemental AWX inspection "
+    "tools (OpenCode activity, OpenCode runner, Kubernetes cluster overview and "
+    "FastAPI Gateway); never claim to have performed, authorized or scheduled "
+    "any AFK, AWX or Kubernetes mutation, launch, restart, recovery or "
+    "deployment. Use only the supplied sanitized evidence, source links and "
+    "source states; never expect or invent credentials, raw source bodies or "
+    "exception text. When you are done, return a JSON object with separate "
+    "'findings' (each with 'text' and 'evidence_ids' citing evidence IDs "
+    "present in the supplied evidence), 'hypotheses' (each with 'text' and "
+    "\"confirmed\": false), and 'next_checks' (each with 'text', read-only "
+    "inspection only)."
 )
 
 SYSTEM_PROMPT = INVESTIGATION_SYSTEM_PROMPT
@@ -219,65 +245,404 @@ def ok_summary(
     }
 
 
+def _canonical_json(value: Any) -> str:
+    try:
+        return json.dumps(
+            value, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        )
+    except (TypeError, ValueError):
+        return repr(value)
+
+
+def _observed_freshness(value: Any) -> Tuple[int, float, str]:
+    if isinstance(value, str):
+        normalized = (
+            value[:-1] + "+00:00"
+            if value and value[-1] in ("Z", "z")
+            else value
+        )
+        try:
+            parsed = datetime.fromisoformat(normalized)
+        except ValueError:
+            return (0, 0.0, value)
+        if parsed.tzinfo is None:
+            return (0, 0.0, value)
+        return (1, parsed.timestamp(), value)
+    return (0, 0.0, "")
+
+
+def _observation_key(item: Mapping[str, Any]) -> Optional[Tuple[Any, ...]]:
+    source = item.get("source")
+    identity = item.get("identity")
+    fact_kind = item.get("fact_kind")
+    if not isinstance(identity, dict) or not isinstance(fact_kind, str):
+        return None
+    return (
+        source,
+        identity.get("afk_run_id"),
+        identity.get("execution_id"),
+        fact_kind,
+        item.get("fact_state"),
+        _canonical_json(item.get("fact_value")),
+    )
+
+
+def _freshness_key(item: Mapping[str, Any]) -> Tuple[Any, ...]:
+    return (_observed_freshness(item.get("observed_at")), _canonical_json(item))
+
+
+def _normalize_evidence(
+    evidence: List[Any], uncertainties: List[Dict[str, Any]]
+) -> List[Dict[str, Any]]:
+    entries: List[Dict[str, Any]] = []
+    seen_observations: Dict[Tuple[Any, ...], int] = {}
+    for raw in evidence:
+        if not isinstance(raw, dict):
+            continue
+        item = copy.deepcopy(raw)
+        observation_key = _observation_key(item)
+        if observation_key is not None and observation_key in seen_observations:
+            index = seen_observations[observation_key]
+            if _freshness_key(item) > _freshness_key(entries[index]):
+                entries[index] = item
+            continue
+        if observation_key is not None:
+            seen_observations[observation_key] = len(entries)
+        entries.append(item)
+
+    used_ids: Set[str] = set()
+    id_groups: Dict[str, List[int]] = {}
+    for index, item in enumerate(entries):
+        evidence_id = item.get("evidence_id")
+        if isinstance(evidence_id, str):
+            used_ids.add(evidence_id)
+            id_groups.setdefault(evidence_id, []).append(index)
+    for evidence_id, indices in id_groups.items():
+        if len(indices) < 2:
+            continue
+        ordered = sorted(
+            indices,
+            key=lambda index: (
+                _freshness_key(entries[index]),
+                _canonical_json(entries[index]),
+            ),
+            reverse=True,
+        )
+        collision_ids = [evidence_id]
+        for duplicate_index in ordered[1:]:
+            digest = hashlib.sha256(
+                _canonical_json(entries[duplicate_index]).encode("utf-8")
+            ).hexdigest()[:10]
+            candidate = "{}~{}".format(evidence_id, digest)
+            counter = 1
+            while candidate in used_ids:
+                counter += 1
+                candidate = "{}~{}-{}".format(evidence_id, digest, counter)
+            used_ids.add(candidate)
+            entries[duplicate_index]["evidence_id"] = candidate
+            collision_ids.append(candidate)
+        uncertainties.append(
+            {
+                "topic": "evidence",
+                "state": "conflicting",
+                "evidence_ids": sorted(collision_ids),
+                "detail": (
+                    "Evidence collection returned duplicate evidence_id values "
+                    "with different observation content."
+                ),
+            }
+        )
+    return entries
+
+
+def _normalize_bindings(
+    execution_bindings: List[Any], uncertainties: List[Dict[str, Any]]
+) -> List[Dict[str, Any]]:
+    entries: List[Dict[str, Any]] = []
+    groups: Dict[str, List[int]] = {}
+    for raw in execution_bindings:
+        if not isinstance(raw, dict):
+            continue
+        item = copy.deepcopy(raw)
+        binding_id = item.get("binding_id")
+        if isinstance(binding_id, str):
+            canonical = _canonical_json(item)
+            existing = groups.get(binding_id, [])
+            if any(
+                _canonical_json(entries[index]) == canonical for index in existing
+            ):
+                continue
+            index = len(entries)
+            entries.append(item)
+            groups.setdefault(binding_id, []).append(index)
+        else:
+            entries.append(item)
+
+    used_ids = {
+        item.get("binding_id")
+        for item in entries
+        if isinstance(item.get("binding_id"), str)
+    }
+    for binding_id, indices in groups.items():
+        if len(indices) < 2:
+            continue
+        ordered = sorted(
+            indices, key=lambda index: _canonical_json(entries[index])
+        )
+        evidence_refs: Set[str] = set()
+        for index in ordered:
+            for ref in entries[index].get("evidence_ids", []) or []:
+                if isinstance(ref, str) and ref:
+                    evidence_refs.add(ref)
+        for duplicate_index in ordered[1:]:
+            digest = hashlib.sha256(
+                _canonical_json(entries[duplicate_index]).encode("utf-8")
+            ).hexdigest()[:10]
+            candidate = "{}~{}".format(binding_id, digest)
+            counter = 1
+            while candidate in used_ids:
+                counter += 1
+                candidate = "{}~{}-{}".format(binding_id, digest, counter)
+            used_ids.add(candidate)
+            entries[duplicate_index]["binding_id"] = candidate
+        uncertainties.append(
+            {
+                "topic": "execution_binding",
+                "state": "conflicting",
+                "evidence_ids": sorted(evidence_refs),
+                "detail": (
+                    "Evidence collection returned duplicate binding_id values "
+                    "with different binding content."
+                ),
+            }
+        )
+    return entries
+
+
+def _reconcile_inspections(
+    inspections: List[Any], evidence: List[Dict[str, Any]]
+) -> List[Dict[str, Any]]:
+    kept_ids = {
+        item.get("evidence_id")
+        for item in evidence
+        if isinstance(item, dict) and isinstance(item.get("evidence_id"), str)
+    }
+    reconciled: List[Dict[str, Any]] = []
+    for raw in inspections:
+        if not isinstance(raw, dict):
+            continue
+        envelope = copy.deepcopy(raw)
+        original = envelope.get("evidence", [])
+        kept_evidence: List[Dict[str, Any]] = []
+        dropped = False
+        if isinstance(original, list):
+            for item in original:
+                if (
+                    isinstance(item, dict)
+                    and item.get("evidence_id") in kept_ids
+                ):
+                    kept_evidence.append(item)
+                else:
+                    dropped = True
+        else:
+            dropped = True
+        envelope["evidence"] = kept_evidence
+        warnings = list(envelope.get("warnings", []) or [])
+        if dropped:
+            warning = (
+                "Some supplemental inspection evidence was omitted by the "
+                "response evidence cap."
+            )
+            if warning not in warnings:
+                warnings.append(warning)
+            if envelope.get("status") in ("ok", "partial"):
+                envelope["status"] = "partial"
+        envelope["warnings"] = warnings[:MAX_ENVELOPE_WARNINGS]
+        reconciled.append(envelope)
+    return reconciled
+
+
+def _is_decision_critical(
+    item: Mapping[str, Any], critical_ids: Set[str]
+) -> bool:
+    evidence_id = item.get("evidence_id")
+    if isinstance(evidence_id, str) and evidence_id in critical_ids:
+        return True
+    if not isinstance(evidence_id, str) or not evidence_id:
+        return True
+    if item.get("source") not in ("gateway", "awx"):
+        return True
+    identity = item.get("identity")
+    if not isinstance(identity, dict):
+        return True
+    if not isinstance(identity.get("afk_run_id"), str) or not identity.get("afk_run_id"):
+        return True
+    if not isinstance(item.get("source_link"), str) or not item.get("source_link"):
+        return True
+    if not isinstance(item.get("observed_at"), str) or not item.get("observed_at"):
+        return True
+    fact_kind = item.get("fact_kind")
+    fact_state = item.get("fact_state")
+    fact_value = item.get("fact_value")
+    if fact_kind == "inspection_result":
+        return False
+    if fact_kind not in ("run_status", "execution_status", "failure_stage"):
+        return True
+    if fact_state != "established":
+        return True
+    if fact_kind == "failure_stage":
+        return True
+    if fact_kind == "run_status":
+        allowed = ("succeeded", "failed", "running", "pending", "cancelled")
+        if identity.get("execution_id") is not None:
+            return True
+    else:
+        allowed = (
+            "succeeded",
+            "failed",
+            "running",
+            "pending",
+            "cancelled",
+            "timed_out",
+        )
+        execution_id = identity.get("execution_id")
+        if not isinstance(execution_id, str) or not execution_id:
+            return True
+    if fact_value not in allowed:
+        return True
+    return fact_value in ("failed", "timed_out", "running", "pending", "cancelled")
+
+
+def _round_robin_select(
+    entries: List[Dict[str, Any]], candidate_indices: List[int], limit: int
+) -> List[int]:
+    if limit <= 0:
+        return []
+    groups: Dict[str, List[int]] = {}
+    for index in candidate_indices:
+        source = entries[index].get("source")
+        key = source if isinstance(source, str) and source else "__unknown__"
+        groups.setdefault(key, []).append(index)
+    selected: List[int] = []
+    cursors = {key: 0 for key in groups}
+    keys = list(groups)
+    while len(selected) < limit:
+        progressed = False
+        for key in keys:
+            position = cursors[key]
+            bucket = groups[key]
+            if position >= len(bucket):
+                continue
+            selected.append(bucket[position])
+            cursors[key] = position + 1
+            progressed = True
+            if len(selected) >= limit:
+                break
+        if not progressed:
+            break
+    return selected
+
+
 def bound_evidence(
     evidence: List[Dict[str, Any]],
     execution_bindings: List[Dict[str, Any]],
     uncertainties: List[Dict[str, Any]],
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Dedupe/cap evidence to 50 items and drop references to dropped IDs.
+    """Normalize, dedupe and cap evidence to 50 items losslessly.
 
-    When over the cap, slots are distributed round-robin across evidence sources
-    (in first-appearance order) so no present source is dropped solely because
-    another source was gathered first.  Selected items are emitted in their
-    original order; a single source keeps the first ``MAX_EVIDENCE_ITEMS``.
+    Identical repeated observations collapse to the freshest observation, while
+    conflicting content with a repeated evidence ID is kept under a
+    deterministic disambiguated ID and reported as an explicit conflict.
+    Decision-critical evidence is selected first when over the cap; if more
+    than 50 critical records exist the result fails closed with an explicit
+    uncertainty. Remaining slots prioritize non-critical baseline evidence
+    ahead of supplemental inspection results, distributed round-robin across
+    sources within each group.
     """
-    unique: List[Dict[str, Any]] = []
-    seen_evidence: Set[Any] = set()
-    for item in evidence:
-        if not isinstance(item, dict):
-            continue
-        evidence_id = item.get("evidence_id")
-        if evidence_id in seen_evidence:
-            continue
-        seen_evidence.add(evidence_id)
-        unique.append(copy.deepcopy(item))
+    normalized_uncertainties: List[Dict[str, Any]] = [
+        copy.deepcopy(item) for item in uncertainties if isinstance(item, dict)
+    ]
+    unique = _normalize_evidence(list(evidence), normalized_uncertainties)
+    normalized_bindings = _normalize_bindings(
+        list(execution_bindings), normalized_uncertainties
+    )
+    critical_ids: Set[str] = set()
+    for uncertainty in normalized_uncertainties:
+        for ref in uncertainty.get("evidence_ids", []) or []:
+            if isinstance(ref, str) and ref:
+                critical_ids.add(ref)
+    for binding in normalized_bindings:
+        if binding.get("status") != "established":
+            for ref in binding.get("evidence_ids", []) or []:
+                if isinstance(ref, str) and ref:
+                    critical_ids.add(ref)
+
     if len(unique) <= MAX_EVIDENCE_ITEMS:
         kept = unique
     else:
-        groups: Dict[str, List[int]] = {}
-        for index, item in enumerate(unique):
-            source = item.get("source")
-            key = source if isinstance(source, str) and source else "__unknown__"
-            groups.setdefault(key, []).append(index)
-        selected: List[int] = []
-        cursors = {key: 0 for key in groups}
-        keys = list(groups)
-        while len(selected) < MAX_EVIDENCE_ITEMS:
-            progressed = False
-            for key in keys:
-                position = cursors[key]
-                bucket = groups[key]
-                if position >= len(bucket):
-                    continue
-                selected.append(bucket[position])
-                cursors[key] = position + 1
-                progressed = True
-                if len(selected) >= MAX_EVIDENCE_ITEMS:
-                    break
-            if not progressed:
-                break
+        critical_indices = [
+            index
+            for index, item in enumerate(unique)
+            if _is_decision_critical(item, critical_ids)
+        ]
+        critical_set = set(critical_indices)
+        noncritical_indices = [
+            index for index in range(len(unique)) if index not in critical_set
+        ]
+        noncritical_baseline_indices = [
+            index
+            for index in noncritical_indices
+            if unique[index].get("fact_kind") != "inspection_result"
+        ]
+        noncritical_supplemental_indices = [
+            index
+            for index in noncritical_indices
+            if unique[index].get("fact_kind") == "inspection_result"
+        ]
+        if len(critical_indices) > MAX_EVIDENCE_ITEMS:
+            selected = _round_robin_select(
+                unique, critical_indices, MAX_EVIDENCE_ITEMS
+            )
+            normalized_uncertainties.append(
+                {
+                    "topic": "evidence",
+                    "state": "conflicting",
+                    "evidence_ids": [],
+                    "detail": (
+                        "Decision-critical baseline evidence exceeded the "
+                        "{}-item response cap; the result fails closed.".format(
+                            MAX_EVIDENCE_ITEMS
+                        )
+                    ),
+                }
+            )
+        else:
+            selected = list(critical_indices)
+            remaining_slots = MAX_EVIDENCE_ITEMS - len(selected)
+            baseline_selected = _round_robin_select(
+                unique, noncritical_baseline_indices, remaining_slots
+            )
+            selected.extend(baseline_selected)
+            remaining_slots -= len(baseline_selected)
+            if remaining_slots > 0:
+                selected.extend(
+                    _round_robin_select(
+                        unique,
+                        noncritical_supplemental_indices,
+                        remaining_slots,
+                    )
+                )
         kept = [unique[index] for index in sorted(selected)]
     kept_ids = {item.get("evidence_id") for item in kept}
 
     filtered_bindings: List[Dict[str, Any]] = []
-    seen_bindings: Set[Any] = set()
-    for item in execution_bindings:
-        if not isinstance(item, dict):
-            continue
+    seen_bindings: Set[str] = set()
+    for item in normalized_bindings:
         binding_id = item.get("binding_id")
-        if binding_id in seen_bindings:
-            continue
-        seen_bindings.add(binding_id)
+        if isinstance(binding_id, str) and binding_id:
+            if binding_id in seen_bindings:
+                continue
+            seen_bindings.add(binding_id)
         binding = copy.deepcopy(item)
         refs = [
             ref
@@ -290,9 +655,7 @@ def bound_evidence(
         filtered_bindings.append(binding)
 
     filtered_uncertainties: List[Dict[str, Any]] = []
-    for item in uncertainties:
-        if not isinstance(item, dict):
-            continue
+    for item in normalized_uncertainties:
         uncertainty = copy.deepcopy(item)
         uncertainty["evidence_ids"] = [
             ref
@@ -301,22 +664,6 @@ def bound_evidence(
         ]
         filtered_uncertainties.append(uncertainty)
     return kept, filtered_bindings, filtered_uncertainties
-
-
-def _merge_source_state(
-    source_states: List[Dict[str, Any]], new_state: Dict[str, Any]
-) -> List[Dict[str, Any]]:
-    merged: List[Dict[str, Any]] = []
-    replaced = False
-    for state in source_states:
-        if state.get("source") == new_state.get("source"):
-            merged.append(copy.deepcopy(new_state))
-            replaced = True
-        else:
-            merged.append(copy.deepcopy(state))
-    if not replaced:
-        merged.append(copy.deepcopy(new_state))
-    return merged
 
 
 def _source_label(source: str) -> str:
@@ -572,6 +919,7 @@ class InvestigationState(TypedDict, total=False):
     execution_bindings: List[Dict[str, Any]]
     source_states: List[Dict[str, Any]]
     uncertainties: List[Dict[str, Any]]
+    inspections: List[Dict[str, Any]]
     tool_calls: int
     model_calls: int
     awx_fetched: bool
@@ -588,6 +936,7 @@ class GraphInvestigationResult:
     source_states: List[Dict[str, Any]] = field(default_factory=list)
     uncertainties: List[Dict[str, Any]] = field(default_factory=list)
     summary: Dict[str, Any] = field(default_factory=lambda: unavailable_summary("not_configured"))
+    inspections: List[Dict[str, Any]] = field(default_factory=list)
     tool_calls: int = 0
     model_failed: bool = False
     failure_code: Optional[str] = None
@@ -603,6 +952,12 @@ class GraphInvestigator:
         model: Optional[Any] = None,
         *,
         graph_deadline_seconds: Optional[float] = None,
+        cluster_context: Optional[str] = None,
+        opencode_database_path: Optional[str] = None,
+        fastapi_gateway_url: Optional[str] = None,
+        fastapi_gateway_namespace: Optional[str] = None,
+        fastapi_gateway_pod: Optional[str] = None,
+        fastapi_gateway_template_id: Optional[int] = None,
     ) -> None:
         self._gateway_client = gateway_client
         self._awx_client = awx_client
@@ -613,6 +968,15 @@ class GraphInvestigator:
             )
             if graph_deadline_seconds is not None
             else DEFAULT_GRAPH_DEADLINE_SECONDS
+        )
+        self._inspection_adapter = AwxInspectionAdapter(
+            awx_client,
+            cluster_context=cluster_context,
+            opencode_database_path=opencode_database_path,
+            fastapi_gateway_url=fastapi_gateway_url,
+            fastapi_gateway_namespace=fastapi_gateway_namespace,
+            fastapi_gateway_pod=fastapi_gateway_pod,
+            fastapi_gateway_template_id=fastapi_gateway_template_id,
         )
         self._secrets = self._configured_secrets()
 
@@ -694,66 +1058,140 @@ class GraphInvestigator:
             logger.warning("%s lookup failed unexpectedly", _source_label(source))
             return _unexpected_failure_result(source)
 
-    def _merge_result(
-        self, state: Mapping[str, Any], result: Any
+    def _result_parts(
+        self, source: str, result: Any
+    ) -> Tuple[
+        Dict[str, Any],
+        List[Dict[str, Any]],
+        List[Dict[str, Any]],
+        List[Dict[str, Any]],
+    ]:
+        label = _source_label(source)
+        raw_state = getattr(result, "source_state", None)
+        raw_evidence = getattr(result, "evidence", [])
+        raw_bindings = getattr(result, "execution_bindings", [])
+        raw_uncertainties = getattr(result, "uncertainties", [])
+        valid_lists = (
+            isinstance(raw_evidence, list)
+            and isinstance(raw_bindings, list)
+            and isinstance(raw_uncertainties, list)
+        )
+        if valid_lists:
+            evidence = copy.deepcopy(raw_evidence)
+            bindings = copy.deepcopy(raw_bindings)
+            uncertainties = copy.deepcopy(raw_uncertainties)
+        else:
+            evidence, bindings, uncertainties = [], [], []
+        valid_statuses = (
+            "answered_with_match",
+            "answered_no_match",
+            "unavailable",
+            "failed",
+            "timed_out",
+        )
+        if (
+            not valid_lists
+            or not isinstance(raw_state, dict)
+            or raw_state.get("source") != source
+            or raw_state.get("status") not in valid_statuses
+        ):
+            source_state: Dict[str, Any] = {
+                "source": source,
+                "status": "failed",
+                "detail": "{} lookup returned an incomplete result.".format(label),
+            }
+        else:
+            source_state = copy.deepcopy(raw_state)
+        if (
+            source_state.get("status") == "answered_with_match"
+            and not evidence
+            and not uncertainties
+        ):
+            uncertainties.append(
+                {
+                    "topic": "evidence",
+                    "state": "missing",
+                    "evidence_ids": [],
+                    "detail": "{} reported a match without evidence.".format(label),
+                }
+            )
+        return source_state, evidence, bindings, uncertainties
+
+    async def _node_gather_baseline(
+        self, state: InvestigationState
     ) -> Dict[str, Any]:
-        evidence = list(state.get("evidence", []))
-        evidence.extend(copy.deepcopy(item) for item in getattr(result, "evidence", []))
-        bindings = list(state.get("execution_bindings", []))
-        bindings.extend(
-            copy.deepcopy(item) for item in getattr(result, "execution_bindings", [])
-        )
-        uncertainties = list(state.get("uncertainties", []))
-        uncertainties.extend(
-            copy.deepcopy(item) for item in getattr(result, "uncertainties", [])
-        )
+        sources: List[Tuple[str, Any]] = [
+            ("gateway", self._gateway_client)
+        ]
+        if self._awx_client is not None:
+            sources.append(("awx", self._awx_client))
+        results: Dict[str, Any] = {}
+        tasks: Dict[str, "asyncio.Task[Any]"] = {}
+        remaining = self._remaining(state)
+        for source, client in sources:
+            if remaining <= 0.0:
+                results[source] = _timeout_result(source)
+            else:
+                tasks[source] = asyncio.create_task(
+                    self._fetch_source(source, client, state)
+                )
+        if tasks:
+            try:
+                done, pending = await asyncio.wait(
+                    set(tasks.values()),
+                    timeout=self._remaining(state),
+                    return_when=asyncio.ALL_COMPLETED,
+                )
+            except asyncio.CancelledError:
+                for task in tasks.values():
+                    task.cancel()
+                await asyncio.gather(*tasks.values(), return_exceptions=True)
+                raise
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+            for source, task in tasks.items():
+                if task in done:
+                    try:
+                        results[source] = task.result()
+                    except asyncio.CancelledError:
+                        results[source] = _timeout_result(source)
+                    except Exception:
+                        logger.warning(
+                            "%s lookup failed unexpectedly", _source_label(source)
+                        )
+                        results[source] = _unexpected_failure_result(source)
+                else:
+                    results[source] = _timeout_result(source)
+
+        evidence: List[Dict[str, Any]] = []
+        bindings: List[Dict[str, Any]] = []
+        uncertainties: List[Dict[str, Any]] = []
+        source_states: List[Dict[str, Any]] = []
+        for source, _client in sources:
+            source_state, parts_evidence, parts_bindings, parts_uncertainties = (
+                self._result_parts(source, results.get(source))
+            )
+            source_states.append(source_state)
+            evidence.extend(parts_evidence)
+            bindings.extend(parts_bindings)
+            uncertainties.extend(parts_uncertainties)
         evidence, bindings, uncertainties = bound_evidence(
             evidence, bindings, uncertainties
-        )
-        source_states = _merge_source_state(
-            list(state.get("source_states", [])),
-            getattr(result, "source_state", {}),
         )
         return {
             "evidence": evidence,
             "execution_bindings": bindings,
             "source_states": source_states,
             "uncertainties": uncertainties,
+            "awx_fetched": self._awx_client is not None,
         }
 
-    async def _node_gather_gateway(
-        self, state: InvestigationState
-    ) -> Dict[str, Any]:
-        result = await self._fetch_source(
-            "gateway", self._gateway_client, state
-        )
-        return self._merge_result(state, result)
-
     def _available_tools(self, state: Mapping[str, Any]) -> List[Dict[str, Any]]:
-        if self._awx_client is None:
+        if not self._inspection_adapter.available:
             return []
-        if int(state.get("tool_calls", 0)) >= MAX_TOOL_CALLS:
-            return []
-        return [
-            {
-                "name": TOOL_FETCH_AWX_JOBS,
-                "description": (
-                    "Read-only GET of AWX job evidence for this AFK run. "
-                    "Narrowly scoped to the requested afk_run_id; no mutations."
-                ),
-                "read_only": True,
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "afk_run_id": {
-                            "type": "string",
-                            "description": "Must match the requested AFK run.",
-                        }
-                    },
-                    "additionalProperties": False,
-                },
-            }
-        ]
+        return self._inspection_adapter.available_tool_specs()
 
     def _model_payload(self, state: Mapping[str, Any]) -> Dict[str, Any]:
         return {
@@ -768,6 +1206,7 @@ class GraphInvestigator:
             "tool_call_limit": MAX_TOOL_CALLS,
             "evidence_limit": MAX_EVIDENCE_ITEMS,
             "available_tools": self._available_tools(state),
+            "tool_results": copy.deepcopy(state.get("inspections", [])),
             "summary_contract": {
                 "version": SUMMARY_VERSION,
                 "findings": "list of {text, evidence_ids} citing supplied evidence IDs",
@@ -848,28 +1287,28 @@ class GraphInvestigator:
         if raw_tool_calls:
             if self._remaining(state) <= 0.0:
                 return self._model_failure(state, "deadline_exceeded")
-            tools = self._available_tools(state)
-            allowed_names = {item["name"] for item in tools}
-            normalized: List[Dict[str, Any]] = []
+            normalized_calls: List[Dict[str, Any]] = []
             for raw_call in raw_tool_calls:
                 call = _normalize_tool_call(raw_call)
-                if call is None:
+                if call is None or not self._inspection_adapter.is_tool_available(
+                    call["name"]
+                ):
                     return self._model_failure(state, "tool_call_rejected")
-                if call["name"] not in ALLOWED_TOOL_NAMES:
+                if not validate_tool_arguments(call["name"], call["args"]):
                     return self._model_failure(state, "tool_call_rejected")
-                if call["name"] not in allowed_names:
-                    return self._model_failure(state, "tool_call_rejected")
-                args = call["args"]
-                if set(args) - {"afk_run_id"}:
-                    return self._model_failure(state, "tool_call_rejected")
-                requested_run = args.get("afk_run_id")
-                if requested_run is not None and requested_run != state["afk_run_id"]:
-                    return self._model_failure(state, "tool_call_rejected")
-                normalized.append(call)
-            if int(state.get("tool_calls", 0)) + len(normalized) > MAX_TOOL_CALLS:
+                normalized_calls.append(call)
+            if not normalized_calls:
+                return self._model_failure(state, "tool_call_rejected")
+            if (
+                int(state.get("tool_calls", 0)) + len(normalized_calls)
+                > MAX_TOOL_CALLS
+            ):
                 return self._model_failure(state, "tool_call_rejected")
             return {
-                "pending_tool_calls": normalized,
+                "summary": None,
+                "model_failed": False,
+                "failure_code": None,
+                "pending_tool_calls": normalized_calls,
                 "model_calls": int(state.get("model_calls", 0)) + 1,
             }
 
@@ -889,62 +1328,6 @@ class GraphInvestigator:
             "model_calls": int(state.get("model_calls", 0)) + 1,
         }
 
-    async def _node_run_tools(self, state: InvestigationState) -> Dict[str, Any]:
-        pending = list(state.get("pending_tool_calls", []))
-        tool_calls = int(state.get("tool_calls", 0))
-        awx_fetched = bool(state.get("awx_fetched", False))
-        failure_code: Optional[str] = None
-        updates = dict(state)
-        for _call in pending:
-            if tool_calls >= MAX_TOOL_CALLS:
-                failure_code = "tool_call_rejected"
-                break
-            if self._remaining(state) <= 0.0:
-                failure_code = "deadline_exceeded"
-                break
-            tool_calls += 1
-            result = await self._fetch_source(
-                "awx", self._awx_client, state
-            )
-            merged = self._merge_result(updates, result)
-            updates.update(merged)
-            awx_fetched = True
-            if self._remaining(state) <= 0.0:
-                failure_code = "deadline_exceeded"
-                break
-        update: Dict[str, Any] = {
-            "evidence": updates.get("evidence", []),
-            "execution_bindings": updates.get("execution_bindings", []),
-            "source_states": updates.get("source_states", []),
-            "uncertainties": updates.get("uncertainties", []),
-            "tool_calls": tool_calls,
-            "awx_fetched": awx_fetched,
-            "pending_tool_calls": [],
-        }
-        if failure_code is not None:
-            selected = failure_code
-            logger.warning("Investigation summary generation failed (%s)", selected)
-            update.update(
-                {
-                    "summary": unavailable_summary(selected),
-                    "model_failed": True,
-                    "failure_code": selected,
-                }
-            )
-        return update
-
-    def _route_after_model(self, state: InvestigationState) -> str:
-        if state.get("model_failed"):
-            return "finalize"
-        if state.get("pending_tool_calls"):
-            return "tools"
-        return "finalize"
-
-    def _route_after_tools(self, state: InvestigationState) -> str:
-        if state.get("model_failed"):
-            return "finalize"
-        return "model"
-
     async def _node_finalize(self, state: InvestigationState) -> Dict[str, Any]:
         updates = dict(state)
         model_failed = bool(state.get("model_failed", False))
@@ -954,21 +1337,13 @@ class GraphInvestigator:
             selected = failure_code or "unexpected_error"
             failure_code = selected
             summary = unavailable_summary(selected)
-        if model_failed and self._awx_client is not None and not state.get(
-            "awx_fetched", False
-        ):
-            result = await self._fetch_source(
-                "awx", self._awx_client, state
-            )
-            updates.update(self._merge_result(updates, result))
-            updates["awx_fetched"] = True
-            updates["tool_calls"] = min(
-                MAX_TOOL_CALLS, int(state.get("tool_calls", 0)) + 1
-            )
         evidence, bindings, uncertainties = bound_evidence(
             list(updates.get("evidence", [])),
             list(updates.get("execution_bindings", [])),
             list(updates.get("uncertainties", [])),
+        )
+        inspections = _reconcile_inspections(
+            list(updates.get("inspections", [])), evidence
         )
         if summary.get("status") == "ok":
             known_ids = {
@@ -1005,30 +1380,134 @@ class GraphInvestigator:
             "source_states": list(updates.get("source_states", [])),
             "uncertainties": uncertainties,
             "summary": summary,
+            "inspections": inspections,
+            "pending_tool_calls": [],
             "model_failed": model_failed,
             "failure_code": failure_code,
             "tool_calls": int(updates.get("tool_calls", 0)),
             "awx_fetched": bool(updates.get("awx_fetched", False)),
         }
 
+    async def _node_execute_inspections(
+        self, state: InvestigationState
+    ) -> Dict[str, Any]:
+        pending = list(state.get("pending_tool_calls", []) or [])
+        evidence = copy.deepcopy(list(state.get("evidence", [])))
+        bindings = copy.deepcopy(list(state.get("execution_bindings", [])))
+        uncertainties = copy.deepcopy(list(state.get("uncertainties", [])))
+        inspections = copy.deepcopy(list(state.get("inspections", [])))
+        tool_calls = int(state.get("tool_calls", 0))
+        for _call in pending:
+            tool_calls += 1
+            tool_name = _call.get("name") if isinstance(_call, Mapping) else None
+            try:
+                if tool_name == OPENCODE_ACTIVITY_TOOL_NAME:
+                    envelope = (
+                        await self._inspection_adapter.inspect_opencode_activity(
+                            state["afk_run_id"],
+                            execution_bindings=bindings,
+                            evidence=evidence,
+                            budget=state["budget"],
+                            deadline_at=float(
+                                state.get("graph_deadline_at", 0.0)
+                            ),
+                        )
+                    )
+                elif tool_name == OPENCODE_RUNNER_TOOL_NAME:
+                    envelope = (
+                        await self._inspection_adapter.inspect_opencode_runner(
+                            state["afk_run_id"],
+                            execution_bindings=bindings,
+                            evidence=evidence,
+                            budget=state["budget"],
+                            deadline_at=float(
+                                state.get("graph_deadline_at", 0.0)
+                            ),
+                        )
+                    )
+                elif tool_name == FASTAPI_GATEWAY_TOOL_NAME:
+                    envelope = (
+                        await self._inspection_adapter.inspect_fastapi_gateway(
+                            state["afk_run_id"],
+                            budget=state["budget"],
+                            deadline_at=float(
+                                state.get("graph_deadline_at", 0.0)
+                            ),
+                        )
+                    )
+                elif tool_name == CLUSTER_OVERVIEW_TOOL_NAME:
+                    envelope = (
+                        await self._inspection_adapter.inspect_cluster_overview(
+                            state["afk_run_id"],
+                            budget=state["budget"],
+                            deadline_at=float(
+                                state.get("graph_deadline_at", 0.0)
+                            ),
+                        )
+                    )
+                else:
+                    envelope = InspectionEnvelope(
+                        status="error",
+                        target="unproven",
+                        observed_at="1970-01-01T00:00:00Z",
+                        evidence=[],
+                        warnings=["Rejected unapproved inspection tool call."],
+                    )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.warning(
+                    "Supplemental inspection dispatch failed unexpectedly"
+                )
+                envelope = InspectionEnvelope(
+                    status="error",
+                    target="unproven",
+                    observed_at=utc_now_iso(),
+                    evidence=[],
+                    warnings=["Supplemental inspection failed unexpectedly."],
+                )
+            envelope_dict = (
+                envelope.to_dict()
+                if hasattr(envelope, "to_dict")
+                else copy.deepcopy(envelope)
+            )
+            inspections.append(envelope_dict)
+            env_evidence = envelope_dict.get("evidence", [])
+            if isinstance(env_evidence, list):
+                evidence.extend(copy.deepcopy(env_evidence))
+            evidence, bindings, uncertainties = bound_evidence(
+                evidence, bindings, uncertainties
+            )
+        inspections = _reconcile_inspections(inspections, evidence)[:MAX_TOOL_CALLS]
+        return {
+            "evidence": evidence,
+            "execution_bindings": bindings,
+            "uncertainties": uncertainties,
+            "inspections": inspections,
+            "tool_calls": tool_calls,
+            "pending_tool_calls": [],
+        }
+
     def _build_graph(self) -> Any:
         builder = StateGraph(InvestigationState)
-        builder.add_node("gather_gateway", self._node_gather_gateway)
+        builder.add_node("gather_baseline", self._node_gather_baseline)
         builder.add_node("model_decide", self._node_model_decide)
-        builder.add_node("run_tools", self._node_run_tools)
+        builder.add_node("execute_inspections", self._node_execute_inspections)
         builder.add_node("finalize", self._node_finalize)
-        builder.set_entry_point("gather_gateway")
-        builder.add_edge("gather_gateway", "model_decide")
+        builder.set_entry_point("gather_baseline")
+        builder.add_edge("gather_baseline", "model_decide")
+
+        def _route_after_model(state: Mapping[str, Any]) -> str:
+            if state.get("pending_tool_calls"):
+                return "execute"
+            return "finalize"
+
         builder.add_conditional_edges(
             "model_decide",
-            self._route_after_model,
-            {"tools": "run_tools", "finalize": "finalize"},
+            _route_after_model,
+            {"execute": "execute_inspections", "finalize": "finalize"},
         )
-        builder.add_conditional_edges(
-            "run_tools",
-            self._route_after_tools,
-            {"model": "model_decide", "finalize": "finalize"},
-        )
+        builder.add_edge("execute_inspections", "model_decide")
         builder.add_edge("finalize", END)
         # No checkpointer: state lives only for this request invocation.
         return builder.compile()
@@ -1045,6 +1524,7 @@ class GraphInvestigator:
             "execution_bindings": [],
             "source_states": [],
             "uncertainties": [],
+            "inspections": [],
             "tool_calls": 0,
             "model_calls": 0,
             "awx_fetched": False,
@@ -1061,6 +1541,7 @@ class GraphInvestigator:
             uncertainties=list(final_state.get("uncertainties", [])),
             summary=final_state.get("summary")
             or unavailable_summary("unexpected_error"),
+            inspections=list(final_state.get("inspections", [])),
             tool_calls=int(final_state.get("tool_calls", 0)),
             model_failed=bool(final_state.get("model_failed", False)),
             failure_code=final_state.get("failure_code"),

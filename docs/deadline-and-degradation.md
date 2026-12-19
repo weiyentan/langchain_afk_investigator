@@ -6,9 +6,9 @@ when the request is accepted and uses it for the complete Gateway + AWX
 investigation, including required baseline collection and, when an
 investigation model is configured, the bounded LangGraph supplemental
 inspection loop. A source or model/tool step never receives a fresh deadline
-of its own. Issue #17 records the approved documentation-first architecture for
-required baseline evidence and allowlisted supplemental AWX inspections
-described below and in `docs/graph-investigation.md`.
+of its own. The bounded LangGraph investigation implements required baseline
+evidence and allowlisted supplemental AWX inspections described below and in
+`docs/graph-investigation.md`.
 
 ## Deadline configuration
 
@@ -53,7 +53,7 @@ model is configured. Gateway and AWX baseline lookups run as bounded
 `asyncio.wait(..., timeout=budget.remaining_seconds())`, and each client
 derives its `httpx` timeout and `asyncio.wait_for` bound from the same
 remaining budget. When an investigation model is configured, each supplemental
-AWX inspection/tool call is bounded by
+inspection tool launch is bounded by
 `asyncio.wait_for(..., timeout=remaining)` using the smaller of the shared
 budget and the 180-second graph hard cap. When the shared deadline expires:
 
@@ -124,7 +124,7 @@ model cannot extend the total. See `docs/explanations.md`.
 
 ## Bounded LangGraph investigation limits
 
-The approved issue #17 architecture runs required baseline Gateway and
+The bounded LangGraph investigation runs required baseline Gateway and
 configured AWX job collection deterministically under the same shared budget,
 before any model-directed work. When an investigation model is configured or
 injected, a per-request in-memory LangGraph loop may then request only
@@ -135,20 +135,23 @@ the shared budget and the configurable 180-second default graph hard cap:
   unavailability or timeout; missing, unavailable, timed-out or no-match
   baseline sources remain explicit source states and uncertainties, and a
   failed execution remains failed even if a later execution recovers.
-- At most 3 supplemental AWX calls are executed across the four allowlisted
-  inspection families (OpenCode activity template #219, OpenCode runner #303,
-  a new read-only FastAPI gateway playbook/template, and Kubernetes #500);
-  requests beyond the limit are rejected.
+- At most 3 supplemental inspection tool launches are executed across the four
+  allowlisted inspection families (OpenCode activity template #219, OpenCode
+  runner #303, FastAPI Gateway read-only template #501, and Kubernetes #500);
+  each launch is one allowlisted launch `POST`, bounded status `GET` polls up to
+  `MAX_JOB_POLLS` (`600`) and one bounded events `GET`, and requests beyond the
+  limit are rejected.
 - The response `evidence` list is capped at 50 records. Decision-critical
   baseline evidence is preserved or the result reports explicit uncertainty
   rather than silently dropping it; unique evidence is selected
   deterministically and bindings/uncertainties referencing omitted evidence
   remain honest. Individual inspection outputs are also capped (for example 50
   activity records or redacted pod-log lines).
-- Supplemental calls are bounded by the smaller of the remaining shared budget
-  and the 180-second graph hard cap; slow sync calls run in daemon threads and
-  are abandoned at the deadline. The loop can finish earlier whenever the model
-  returns a summary or a model/tool failure is known.
+- Supplemental inspection tool launches are bounded by the smaller of the
+  remaining shared budget and the 180-second graph hard cap; slow sync calls
+  run in daemon threads and are abandoned at the deadline. The loop can finish
+  earlier whenever the model returns a summary or a model/tool failure is
+  known.
 - Missing templates, malformed or unavailable AWX event data, timeouts and
   tool failures are informational or partial results with sanitized warnings;
   AWX job-event JSON is normalized into existing evidence contracts. Such
@@ -170,10 +173,9 @@ clock, Gateway failure with AWX success, AWX failure with Gateway success,
 Gateway/AWX delay past the deadline, both sources slow sharing one deadline,
 both failing, credential rejection and empty responses, contract validation,
 uncertainty states, secret/stack-trace redaction and remaining-budget exposure.
-The follow-up issue #17 implementation updates `tests/test_graph.py` to cover
-the bounded graph hard deadline (including configurable caps and early
-completion), required baseline collection, verdict invariance, supplemental AWX
-job-event normalization, tool/evidence limits, sanitized redaction,
-partial/error statuses and deterministic fallback without live calls, as
-specified in `docs/graph-investigation.md`. Existing issue #1-#3 tests remain
-green.
+`tests/test_graph.py` covers the bounded graph hard deadline (including
+configurable caps and early completion), required baseline collection, verdict
+invariance, supplemental AWX job-event normalization, tool/evidence limits,
+sanitized redaction, partial/error statuses and deterministic fallback without
+live calls, as specified in `docs/graph-investigation.md`. Existing issue
+#1-#3 tests remain green.

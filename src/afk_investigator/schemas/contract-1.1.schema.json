@@ -48,7 +48,12 @@
         },
         "observed_at": {"type": "string", "format": "date-time"},
         "fact_kind": {
-          "enum": ["run_status", "execution_status", "failure_stage"]
+          "enum": [
+            "run_status",
+            "execution_status",
+            "failure_stage",
+            "inspection_result"
+          ]
         },
         "fact_state": {
           "enum": [
@@ -129,6 +134,21 @@
                         "execution",
                         "none"
                       ]
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "properties": {"fact_kind": {"const": "inspection_result"}},
+                  "required": ["fact_kind"]
+                },
+                "then": {
+                  "properties": {
+                    "fact_value": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 512
                     }
                   }
                 }
@@ -559,6 +579,26 @@
         }
       ]
     },
+    "inspection_envelope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "target", "observed_at", "evidence", "warnings"],
+      "properties": {
+        "status": {
+          "enum": ["ok", "partial", "unavailable", "error"]
+        },
+        "target": {"type": "string"},
+        "observed_at": {"type": "string", "format": "date-time"},
+        "evidence": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/evidence"}
+        },
+        "warnings": {
+          "type": "array",
+          "items": {"type": "string"}
+        }
+      }
+    },
     "response": {
       "type": "object",
       "additionalProperties": false,
@@ -595,7 +635,11 @@
           "items": {"$ref": "#/$defs/uncertainty"}
         },
         "explanation": {"$ref": "#/$defs/explanation"},
-        "summary": {"$ref": "#/$defs/summary"}
+        "summary": {"$ref": "#/$defs/summary"},
+        "inspections": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/inspection_envelope"}
+        }
       }
     },
     "error": {

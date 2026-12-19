@@ -43,7 +43,10 @@ CATEGORY_ACTIONS: Dict[str, str] = {
 FAILURE_STAGES: Tuple[str, ...] = ("gateway", "awx", "afk_run", "execution", "none")
 
 KNOWN_SOURCES = frozenset(("gateway", "awx"))
-KNOWN_FACT_KINDS = frozenset(("run_status", "execution_status", "failure_stage"))
+SUPPLEMENTAL_FACT_KINDS = frozenset(("inspection_result",))
+KNOWN_FACT_KINDS = frozenset(
+    ("run_status", "execution_status", "failure_stage")
+) | SUPPLEMENTAL_FACT_KINDS
 KNOWN_FACT_STATES = frozenset(
     ("established", "unknown", "not_established", "conflicting", "ambiguous")
 )
@@ -138,6 +141,7 @@ def _build_context(
         unsupported = False
         source = item.get("source")
         fact_kind = item.get("fact_kind")
+        is_supplemental = fact_kind in SUPPLEMENTAL_FACT_KINDS
         fact_state = item.get("fact_state")
         fact_value = item.get("fact_value")
         identity = item.get("identity")
@@ -169,9 +173,17 @@ def _build_context(
                 unsupported = True
 
         if fact_state == "established":
-            allowed = ALLOWED_FACT_VALUES.get(fact_kind) if isinstance(fact_kind, str) else None
-            if allowed is None or fact_value not in allowed:
-                unsupported = True
+            if is_supplemental:
+                if not (
+                    _non_empty_str(fact_value)
+                    and isinstance(fact_value, str)
+                    and len(fact_value) <= 512
+                ):
+                    unsupported = True
+            else:
+                allowed = ALLOWED_FACT_VALUES.get(fact_kind) if isinstance(fact_kind, str) else None
+                if allowed is None or fact_value not in allowed:
+                    unsupported = True
         elif fact_state in KNOWN_FACT_STATES and fact_value is not None:
             unsupported = True
 
@@ -179,6 +191,11 @@ def _build_context(
             ctx.has_unsupported = True
             if _non_empty_str(evidence_id):
                 ctx.unsupported_ids.add(evidence_id)
+            continue
+
+        if is_supplemental:
+            # Supplemental inspection evidence is informational only and never
+            # participates in deterministic decisions or failure stages.
             continue
 
         ctx.established_ids.add(evidence_id) if fact_state == "established" else None

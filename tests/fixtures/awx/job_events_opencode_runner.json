@@ -1,0 +1,78 @@
+{
+  "count": 2,
+  "results": [
+    {
+      "id": 30,
+      "job": 47,
+      "event": "runner_on_ok",
+      "counter": 1,
+      "started": "2026-12-18T03:39:01Z",
+      "finished": "2026-12-18T03:39:02Z",
+      "stdout": "raw-sensitive-runner-log: test-awx-token-not-a-live-credential",
+      "event_data": {
+        "task": "opencode_runner",
+        "playbook": "runner_inspection.yml",
+        "res": {
+          "query": "opencode_runner",
+          "session_id": "session-101",
+          "sessions": [
+            {
+              "id": "session-101",
+              "name": "opencode-run-2026-001",
+              "status": "running",
+              "state": "active",
+              "attached": true,
+              "windows": 2,
+              "panes": 3,
+              "command": "tmux attach -t opencode-run-2026-001",
+              "args": ["--secret", "must-not-escape"],
+              "raw_secret": "must-not-escape"
+            }
+          ],
+          "processes": [
+            {
+              "pid": 4321,
+              "name": "opencode",
+              "status": "running",
+              "state": "sleeping",
+              "cpu_percent": 1.5,
+              "memory_mb": 128,
+              "threads": 4,
+              "command": "opencode run --token must-not-escape --api-key raw-sensitive-command-arg-must-not-escape",
+              "cmdline": ["opencode", "run", "--token", "must-not-escape"],
+              "args": {"secret": "must-not-escape"},
+              "env": {"TOKEN": "must-not-escape"},
+              "cwd": "/home/runner/private",
+              "raw_secret": "must-not-escape"
+            },
+            {
+              "pid": 4322,
+              "name": "node",
+              "status": "sleeping",
+              "cpu_percent": 0.25,
+              "memory_mb": 64.5
+            }
+          ],
+          "raw_secret": "must-not-escape"
+        },
+        "hosts": {
+          "runner-1": {
+            "ansible_facts": {
+              "secret": "must-not-escape"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": 31,
+      "job": 47,
+      "event": "playbook_on_stats",
+      "counter": 2,
+      "finished": "2026-12-18T03:39:03Z",
+      "event_data": {
+        "playbook": "runner_inspection.yml"
+      }
+    }
+  ]
+}

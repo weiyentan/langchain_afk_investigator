@@ -17,7 +17,12 @@ from afk_investigator.api import create_app
 from afk_investigator.awx import AwxConfig, AwxFetchResult
 from afk_investigator.budget import RequestBudget
 from afk_investigator.gateway import GatewayConfig, GatewayFetchResult
-from afk_investigator.graph import GraphInvestigator, ok_summary
+from afk_investigator.graph import (
+    GraphInvestigator,
+    MAX_TOOL_CALLS,
+    bound_evidence,
+    ok_summary,
+)
 from afk_investigator.validate import validate_document, validation_errors
 
 RUN_ID = "run-2026-001"
@@ -199,12 +204,11 @@ def make_app(gateway: FakeGateway, awx: Optional[FakeAwx] = None, model: Any = N
     )
 
 
-def test_api_graph_routes_required_gateway_then_model_selected_awx_tool_and_cited_summary():
+def test_api_graph_collects_required_baseline_before_model_and_returns_cited_summary():
     gateway = FakeGateway()
     awx = FakeAwx()
     model = ScriptedModel(
         [
-            tool_call_message(),
             summary_message(
                 findings=[
                     {
@@ -233,22 +237,18 @@ def test_api_graph_routes_required_gateway_then_model_selected_awx_tool_and_cite
     assert body["schema_version"] == "1.1"
     assert gateway.calls == 1
     assert awx.calls == 1
-    assert len(model.inputs) == 2
+    assert len(model.inputs) == 1
     assert model.inputs[0]["source_states"] == [
-        {"source": "gateway", "status": "answered_with_match"}
+        {"source": "gateway", "status": "answered_with_match"},
+        {"source": "awx", "status": "answered_with_match"},
     ]
-    assert "ev-awx-job-101" not in {
+    assert "ev-awx-job-101" in {
         item["evidence_id"] for item in model.inputs[0]["evidence"]
     }
-    assert {item["name"] for item in model.inputs[0]["available_tools"]} == {
-        "fetch_awx_jobs"
-    }
-    assert "ev-awx-job-101" in {
-        item["evidence_id"] for item in model.inputs[1]["evidence"]
-    }
+    assert [item["name"] for item in model.inputs[0]["available_tools"]] == ["opencode_runner"]
     assert all(
         item.get("source_link", "").startswith("https://")
-        for item in model.inputs[1]["evidence"]
+        for item in model.inputs[0]["evidence"]
     )
 
     assert body["decision"]["category"] == "failure_detected"
@@ -284,15 +284,20 @@ def test_api_graph_routes_required_gateway_then_model_selected_awx_tool_and_cite
         assert set(finding["evidence_ids"]).issubset(evidence_ids)
 
 
-def test_model_can_choose_not_to_call_configured_awx_and_summary_stays_cited():
+def test_model_summarizing_immediately_still_has_configured_awx_baseline():
     gateway = FakeGateway()
     awx = FakeAwx()
     model = ScriptedModel(
         [
             summary_message(
-                findings=[{"text": "Gateway reports a successful run.", "evidence_ids": ["ev-gw-run"]}],
-                hypotheses=[{"text": "No execution evidence was requested.", "confirmed": False}],
-                next_checks=[{"text": "Review Gateway evidence if more detail is needed."}],
+                findings=[
+                    {
+                        "text": "The AWX job for execution exec-1 failed.",
+                        "evidence_ids": ["ev-awx-job-101"],
+                    }
+                ],
+                hypotheses=[],
+                next_checks=[],
             )
         ]
     )
@@ -302,28 +307,35 @@ def test_model_can_choose_not_to_call_configured_awx_and_summary_stays_cited():
     body = response.json()
     assert validate_document(body) == "response"
     assert gateway.calls == 1
-    assert awx.calls == 0
-    assert [state["source"] for state in body["source_states"]] == ["gateway"]
-    assert body["decision"]["category"] == "no_failure_detected"
+    assert awx.calls == 1
+    assert [state["source"] for state in body["source_states"]] == [
+        "gateway",
+        "awx",
+    ]
+    assert body["decision"]["category"] == "failure_detected"
+    assert body["failure_stage"]["value"] == "execution"
     assert body["summary"]["status"] == "ok"
-    assert body["summary"]["findings"][0]["evidence_ids"] == ["ev-gw-run"]
+    assert body["summary"]["findings"][0]["evidence_ids"] == ["ev-awx-job-101"]
 
 
-def test_graph_limits_tool_calls_to_three():
+def test_graph_model_tool_request_is_rejected_without_extra_awx_lookup():
     gateway = FakeGateway()
     awx = FakeAwx()
     model = ScriptedModel([tool_call_message() for _ in range(5)])
     response = post_investigation(make_app(gateway, awx, model))
 
+    assert MAX_TOOL_CALLS == 3
     assert response.status_code == 200
     body = response.json()
     assert validate_document(body) == "response"
-    assert awx.calls == 3
-    assert len(model.inputs) == 4
+    assert awx.calls == 1
+    assert len(model.inputs) == 1
+    assert [item["name"] for item in model.inputs[0]["available_tools"]] == ["opencode_runner"]
     assert body["summary"]["status"] == "unavailable"
     assert body["summary"]["failure"]["code"] == "tool_call_rejected"
     assert body["summary"]["findings"] == []
     assert body["decision"]["category"] == "failure_detected"
+    assert body["failure_stage"]["value"] == "execution"
 
 
 def test_graph_caps_evidence_list_and_references_at_fifty_items():
@@ -379,7 +391,9 @@ def test_graph_caps_evidence_list_and_references_at_fifty_items():
     evidence_ids = {item["evidence_id"] for item in body["evidence"]}
     for binding in body["execution_bindings"]:
         assert set(binding["evidence_ids"]).issubset(evidence_ids)
-    assert body["execution_bindings"] == []
+    binding_ids = {item["binding_id"] for item in body["execution_bindings"]}
+    assert "binding-dropped" not in binding_ids
+    assert "awx-binding-101" in binding_ids
     for uncertainty in body["uncertainties"]:
         assert set(uncertainty["evidence_ids"]).issubset(evidence_ids)
 
@@ -495,7 +509,6 @@ def test_graph_model_input_and_response_exclude_credentials_raw_bodies_and_excep
     awx = FakeAwx(exc=RuntimeError("{} {}".format(EXCEPTION_TEXT, AWX_TOKEN)))
     model = ScriptedModel(
         [
-            tool_call_message(),
             summary_message(
                 findings=[
                     {"text": "Gateway reports a successful run.", "evidence_ids": ["ev-gw-run"]}
@@ -511,7 +524,7 @@ def test_graph_model_input_and_response_exclude_credentials_raw_bodies_and_excep
     assert response.status_code == 200
     body = response.json()
     assert validate_document(body) == "response"
-    assert len(model.inputs) == 2
+    assert len(model.inputs) == 1
     serialized_inputs = json.dumps(model.inputs)
     for forbidden in (
         GATEWAY_TOKEN,
@@ -762,7 +775,6 @@ def test_graph_caps_evidence_fairly_and_retains_awx_when_gateway_exceeds_cap():
     awx = FakeAwx()
     model = ScriptedModel(
         [
-            tool_call_message(),
             summary_message(
                 findings=[
                     {
@@ -789,11 +801,10 @@ def test_graph_caps_evidence_fairly_and_retains_awx_when_gateway_exceeds_cap():
     evidence_ids = {item["evidence_id"] for item in body["evidence"]}
     assert "ev-awx-job-101" in evidence_ids
     assert any(item["source"] == "awx" for item in body["evidence"])
-    assert len(model.inputs) == 2
+    assert len(model.inputs) == 1
     assert len(model.inputs[0]["evidence"]) <= 50
-    assert len(model.inputs[1]["evidence"]) <= 50
     assert "ev-awx-job-101" in {
-        item["evidence_id"] for item in model.inputs[1]["evidence"]
+        item["evidence_id"] for item in model.inputs[0]["evidence"]
     }
     for binding in body["execution_bindings"]:
         assert set(binding["evidence_ids"]).issubset(evidence_ids)
@@ -808,3 +819,638 @@ def test_graph_caps_evidence_fairly_and_retains_awx_when_gateway_exceeds_cap():
         "ev-awx-job-101",
         "ev-gw-execution-exec-0",
     ]
+
+
+def _deterministic_fields(body: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "decision": body["decision"],
+        "failure_stage": body["failure_stage"],
+        "evidence": body["evidence"],
+        "execution_bindings": body["execution_bindings"],
+        "source_states": body["source_states"],
+    }
+
+
+def test_issue19_required_baseline_collected_before_model_for_all_model_behaviors():
+    class FailingModel:
+        async def ainvoke(self, payload: Dict[str, Any]) -> Any:
+            raise RuntimeError("model failed")
+
+    class SlowModel:
+        async def ainvoke(self, payload: Dict[str, Any]) -> Any:
+            await asyncio.sleep(2.0)
+            return summary_message()
+
+    summary = summary_message(
+        findings=[
+            {
+                "text": "The AWX job for execution exec-1 failed.",
+                "evidence_ids": ["ev-awx-job-101", "ev-gw-run"],
+            }
+        ]
+    )
+    scenarios = [
+        ("unconfigured", None, {}),
+        ("summarizes_immediately", ScriptedModel([summary]), {}),
+        ("attempts_awx_tool", ScriptedModel([tool_call_message(), summary]), {}),
+        ("model_fails", FailingModel(), {}),
+        (
+            "model_times_out",
+            SlowModel(),
+            {"graph_deadline_seconds": 0.2, "deadline_seconds": 5.0},
+        ),
+    ]
+    baseline = None
+    for name, model, kwargs in scenarios:
+        gateway = FakeGateway()
+        awx = FakeAwx()
+        response = post_investigation(make_app(gateway, awx, model, **kwargs))
+        assert response.status_code == 200, name
+        body = response.json()
+        assert validate_document(body) == "response", name
+        assert gateway.calls == 1, name
+        assert awx.calls == 1, name
+        assert body["decision"]["category"] == "failure_detected", name
+        assert body["decision"]["recommended_action"] == "inspect_failure", name
+        assert body["failure_stage"] == {
+            "status": "established",
+            "value": "execution",
+            "evidence_ids": ["ev-awx-job-101"],
+        }, name
+        assert [state["source"] for state in body["source_states"]] == [
+            "gateway",
+            "awx",
+        ], name
+        assert all(
+            state["status"] == "answered_with_match"
+            for state in body["source_states"]
+        ), name
+        if model is not None and getattr(model, "inputs", None) is not None:
+            assert "ev-awx-job-101" in {
+                item["evidence_id"] for item in model.inputs[0]["evidence"]
+            }, name
+            assert [item["name"] for item in model.inputs[0]["available_tools"]] == ["opencode_runner"], name
+        fields = _deterministic_fields(body)
+        if baseline is None:
+            baseline = fields
+        else:
+            assert fields == baseline, name
+
+
+def test_issue19_unconfigured_awx_baseline_is_gateway_only_with_model():
+    gateway = FakeGateway()
+    model = ScriptedModel(
+        [
+            summary_message(
+                findings=[
+                    {
+                        "text": "Gateway reports a successful run.",
+                        "evidence_ids": ["ev-gw-run"],
+                    }
+                ]
+            )
+        ]
+    )
+    response = post_investigation(make_app(gateway, None, model))
+
+    assert response.status_code == 200
+    body = response.json()
+    assert validate_document(body) == "response"
+    assert gateway.calls == 1
+    assert [state["source"] for state in body["source_states"]] == ["gateway"]
+    assert body["decision"]["category"] == "no_failure_detected"
+    assert body["failure_stage"]["value"] == "none"
+    assert model.inputs[0]["available_tools"] == []
+    assert "awx" not in json.dumps(model.inputs[0]).lower()
+
+
+def test_issue19_required_source_absence_and_incomplete_states_never_false_clean():
+    summary = summary_message()
+
+    def run(gateway_result, awx_result):
+        awx = FakeAwx(awx_result) if awx_result is not None else None
+        response = post_investigation(
+            make_app(
+                FakeGateway(gateway_result),
+                awx,
+                ScriptedModel([copy.deepcopy(summary)]),
+            )
+        )
+        assert response.status_code == 200
+        body = response.json()
+        assert validate_document(body) == "response"
+        return body
+
+    gateway_success = gateway_success_result()
+    cases = [
+        (
+            "gateway_failed",
+            GatewayFetchResult(
+                source_state={
+                    "source": "gateway",
+                    "status": "failed",
+                    "detail": "Gateway failed.",
+                }
+            ),
+            None,
+            "insufficient_evidence",
+            "source.unavailable",
+        ),
+        (
+            "gateway_timed_out",
+            GatewayFetchResult(
+                source_state={
+                    "source": "gateway",
+                    "status": "timed_out",
+                    "detail": "Gateway request timed out.",
+                }
+            ),
+            None,
+            "insufficient_evidence",
+            "source.unavailable",
+        ),
+        (
+            "gateway_no_match",
+            GatewayFetchResult(
+                source_state={
+                    "source": "gateway",
+                    "status": "answered_no_match",
+                    "detail": "Gateway returned no match.",
+                }
+            ),
+            None,
+            "insufficient_evidence",
+            "source.no_match",
+        ),
+        (
+            "awx_failed",
+            gateway_success,
+            AwxFetchResult(
+                source_state={
+                    "source": "awx",
+                    "status": "failed",
+                    "detail": "AWX failed.",
+                }
+            ),
+            "insufficient_evidence",
+            "source.unavailable",
+        ),
+        (
+            "awx_timed_out",
+            gateway_success,
+            AwxFetchResult(
+                source_state={
+                    "source": "awx",
+                    "status": "timed_out",
+                    "detail": "AWX request timed out.",
+                }
+            ),
+            "insufficient_evidence",
+            "source.unavailable",
+        ),
+        (
+            "awx_no_match",
+            gateway_success,
+            AwxFetchResult(
+                source_state={
+                    "source": "awx",
+                    "status": "answered_no_match",
+                    "detail": "AWX returned no match.",
+                }
+            ),
+            "insufficient_evidence",
+            "source.no_match",
+        ),
+        (
+            "awx_incomplete_no_evidence",
+            gateway_success,
+            AwxFetchResult(
+                source_state={"source": "awx", "status": "answered_with_match"}
+            ),
+            "unknown",
+            "evidence.unresolved",
+        ),
+        (
+            "gateway_incomplete_no_evidence",
+            GatewayFetchResult(
+                source_state={"source": "gateway", "status": "answered_with_match"}
+            ),
+            None,
+            "unknown",
+            "evidence.unresolved",
+        ),
+    ]
+    for name, gateway_result, awx_result, category, rule_id in cases:
+        body = run(gateway_result, awx_result)
+        assert body["decision"]["category"] == category, name
+        assert body["decision"]["rule_id"] == rule_id, name
+        assert body["failure_stage"]["status"] == "unknown", name
+        if name.endswith("incomplete_no_evidence"):
+            assert any(
+                item["topic"] == "evidence" and item["state"] == "missing"
+                for item in body["uncertainties"]
+            ), name
+        else:
+            assert body["decision"]["category"] != "no_failure_detected", name
+
+    class MissingSourceStateGateway:
+        config = None
+
+        def fetch_run(self, afk_run_id: str) -> Any:
+            return SimpleNamespace(
+                source_state=None,
+                evidence=[],
+                execution_bindings=[],
+                uncertainties=[],
+            )
+
+    response = post_investigation(
+        create_app(
+            client=MissingSourceStateGateway(),
+            investigation_model=ScriptedModel([copy.deepcopy(summary)]),
+            clock=lambda: FIXED_NOW,
+        )
+    )
+    body = response.json()
+    assert response.status_code == 200
+    assert validate_document(body) == "response"
+    assert body["source_states"] == [
+        {
+            "source": "gateway",
+            "status": "failed",
+            "detail": "Gateway lookup returned an incomplete result.",
+        }
+    ]
+    assert body["decision"]["category"] == "insufficient_evidence"
+    assert body["decision"]["rule_id"] == "source.unavailable"
+    assert any(
+        item["topic"] == "evidence" and item["state"] == "not_established"
+        for item in body["uncertainties"]
+    )
+
+
+def test_issue19_duplicate_evidence_id_contradictions_remain_explicit():
+    first = make_evidence(
+        "ev-gw-execution-exec-1",
+        "gateway",
+        "execution_status",
+        "failed",
+        execution_id="exec-1",
+    )
+    first["observed_at"] = "2026-12-18T03:38:00Z"
+    second = copy.deepcopy(first)
+    second["fact_value"] = "succeeded"
+    second["observed_at"] = "2026-12-18T03:39:00Z"
+    gateway = FakeGateway(
+        GatewayFetchResult(
+            source_state={"source": "gateway", "status": "answered_with_match"},
+            evidence=[first, second],
+        )
+    )
+    model = ScriptedModel([summary_message()])
+    response = post_investigation(make_app(gateway, None, model))
+
+    assert response.status_code == 200
+    body = response.json()
+    assert validate_document(body) == "response"
+    assert body["decision"]["category"] == "conflicting_evidence"
+    assert body["decision"]["recommended_action"] == "manual_review"
+    assert body["failure_stage"] == {
+        "status": "unknown",
+        "value": None,
+        "evidence_ids": [],
+    }
+    evidence_ids = [item["evidence_id"] for item in body["evidence"]]
+    assert len(evidence_ids) == len(set(evidence_ids)) == 2
+    assert {item["fact_value"] for item in body["evidence"]} == {
+        "failed",
+        "succeeded",
+    }
+    assert any(
+        item["topic"] == "evidence"
+        and item["state"] == "conflicting"
+        and "duplicate evidence_id" in item.get("detail", "")
+        for item in body["uncertainties"]
+    )
+    assert len(model.inputs[0]["evidence"]) == 2
+
+
+def test_issue19_identical_repeated_observations_dedupe_to_freshest():
+    old = make_evidence("ev-gw-run-old", "gateway", "run_status", "succeeded")
+    old["observed_at"] = "2026-12-18T03:36:00Z"
+    new = copy.deepcopy(old)
+    new["evidence_id"] = "ev-gw-run-new"
+    new["observed_at"] = "2026-12-18T03:37:00Z"
+    gateway = FakeGateway(
+        GatewayFetchResult(
+            source_state={"source": "gateway", "status": "answered_with_match"},
+            evidence=[old, new],
+        )
+    )
+    response = post_investigation(
+        make_app(gateway, None, ScriptedModel([summary_message()]))
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert validate_document(body) == "response"
+    assert len(body["evidence"]) == 1
+    assert body["evidence"][0]["evidence_id"] == "ev-gw-run-new"
+    assert body["evidence"][0]["observed_at"] == "2026-12-18T03:37:00Z"
+    assert body["decision"]["category"] == "no_failure_detected"
+
+
+def test_issue19_failed_then_recovered_execution_remains_distinct_and_failed():
+    gateway_failed = make_evidence(
+        "ev-gw-execution-exec-1",
+        "gateway",
+        "execution_status",
+        "failed",
+        execution_id="exec-1",
+    )
+    gateway_recovered = make_evidence(
+        "ev-gw-execution-exec-2",
+        "gateway",
+        "execution_status",
+        "succeeded",
+        execution_id="exec-2",
+    )
+    gateway_recovered["observed_at"] = "2026-12-18T03:39:45Z"
+    gateway = FakeGateway(
+        GatewayFetchResult(
+            source_state={"source": "gateway", "status": "answered_with_match"},
+            evidence=[gateway_failed, gateway_recovered],
+            execution_bindings=[
+                {
+                    "binding_id": "binding-2",
+                    "afk_run_id": RUN_ID,
+                    "execution_id": "exec-2",
+                    "job_id": "102",
+                    "session_id": None,
+                    "status": "established",
+                    "source": "gateway",
+                    "source_link": "https://gateway.example.invalid/binding/2",
+                    "evidence_ids": ["ev-gw-execution-exec-2"],
+                }
+            ],
+        )
+    )
+    awx_failed = make_evidence(
+        "ev-awx-job-job-101",
+        "awx",
+        "execution_status",
+        "failed",
+        execution_id="exec-1",
+    )
+    awx_failed["observed_at"] = "2026-12-18T03:38:30Z"
+    awx_recovered = make_evidence(
+        "ev-awx-job-job-102",
+        "awx",
+        "execution_status",
+        "succeeded",
+        execution_id="exec-2",
+    )
+    awx_recovered["observed_at"] = "2026-12-18T03:39:45Z"
+    awx = FakeAwx(
+        AwxFetchResult(
+            source_state={"source": "awx", "status": "answered_with_match"},
+            evidence=[awx_failed, awx_recovered],
+            execution_bindings=[],
+        )
+    )
+    model = ScriptedModel(
+        [
+            summary_message(
+                findings=[
+                    {
+                        "text": "Execution exec-1 failed while exec-2 recovered.",
+                        "evidence_ids": [
+                            "ev-awx-job-job-101",
+                            "ev-gw-execution-exec-1",
+                        ],
+                    }
+                ]
+            )
+        ]
+    )
+    response = post_investigation(make_app(gateway, awx, model))
+
+    assert response.status_code == 200
+    body = response.json()
+    assert validate_document(body) == "response"
+    assert body["decision"]["category"] == "failure_detected"
+    assert body["failure_stage"] == {
+        "status": "established",
+        "value": "execution",
+        "evidence_ids": [
+            "ev-awx-job-job-101",
+            "ev-gw-execution-exec-1",
+        ],
+    }
+    assert {item["evidence_id"] for item in body["evidence"]} == {
+        "ev-gw-execution-exec-1",
+        "ev-gw-execution-exec-2",
+        "ev-awx-job-job-101",
+        "ev-awx-job-job-102",
+    }
+    identities = {
+        (item["identity"]["execution_id"], item["fact_value"])
+        for item in body["evidence"]
+    }
+    assert identities == {("exec-1", "failed"), ("exec-2", "succeeded")}
+    assert body["summary"]["status"] == "ok"
+
+
+def test_issue19_cap_preserves_decision_critical_evidence_and_fails_closed_on_overflow():
+    successes = [
+        make_evidence(
+            "ev-gw-execution-exec-{}".format(index),
+            "gateway",
+            "execution_status",
+            "succeeded",
+            execution_id="exec-{}".format(index),
+        )
+        for index in range(59)
+    ]
+    failed = make_evidence(
+        "ev-gw-execution-exec-failed",
+        "gateway",
+        "execution_status",
+        "failed",
+        execution_id="exec-failed",
+    )
+    gateway = FakeGateway(
+        GatewayFetchResult(
+            source_state={"source": "gateway", "status": "answered_with_match"},
+            evidence=successes + [failed],
+        )
+    )
+    response = post_investigation(
+        make_app(gateway, NothingAwx(), ScriptedModel([summary_message()]))
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert validate_document(body) == "response"
+    assert len(body["evidence"]) == 50
+    kept_ids = {item["evidence_id"] for item in body["evidence"]}
+    assert "ev-gw-execution-exec-failed" in kept_ids
+    assert body["decision"]["category"] == "failure_detected"
+    assert body["failure_stage"]["value"] == "execution"
+    assert "ev-gw-execution-exec-failed" in body["failure_stage"]["evidence_ids"]
+
+    all_failed = [
+        make_evidence(
+            "ev-gw-execution-exec-{}".format(index),
+            "gateway",
+            "execution_status",
+            "failed",
+            execution_id="exec-{}".format(index),
+        )
+        for index in range(60)
+    ]
+    overflow_gateway = FakeGateway(
+        GatewayFetchResult(
+            source_state={"source": "gateway", "status": "answered_with_match"},
+            evidence=all_failed,
+        )
+    )
+    overflow = post_investigation(
+        make_app(overflow_gateway, None, ScriptedModel([summary_message()]))
+    )
+    overflow_body = overflow.json()
+    assert overflow.status_code == 200
+    assert validate_document(overflow_body) == "response"
+    assert len(overflow_body["evidence"]) == 50
+    assert overflow_body["decision"]["category"] == "conflicting_evidence"
+    assert overflow_body["decision"]["recommended_action"] == "manual_review"
+    assert overflow_body["failure_stage"]["status"] == "unknown"
+    assert any(
+        item["topic"] == "evidence"
+        and item["state"] == "conflicting"
+        and "fails closed" in item.get("detail", "")
+        for item in overflow_body["uncertainties"]
+    )
+
+
+def test_bound_evidence_prioritizes_noncritical_baseline_over_supplemental_results():
+    critical = [
+        make_evidence(
+            "crit-{}".format(index),
+            "gateway",
+            "failure_stage",
+            "critical-{}".format(index),
+            execution_id="exec-crit-{}".format(index),
+        )
+        for index in range(45)
+    ]
+    baseline = [
+        make_evidence(
+            "base-{}".format(index),
+            "awx",
+            "execution_status",
+            "succeeded",
+            execution_id="exec-base-{}".format(index),
+        )
+        for index in range(3)
+    ]
+    supplemental = [
+        make_evidence(
+            "supp-{}".format(index),
+            "awx",
+            "inspection_result",
+            "supplemental-{}".format(index),
+        )
+        for index in range(10)
+    ]
+    kept, bindings, uncertainties = bound_evidence(
+        critical + baseline + supplemental, [], []
+    )
+
+    kept_ids = {item["evidence_id"] for item in kept}
+    assert len(kept) == 50
+    assert len(kept_ids) == 50
+    assert {item["evidence_id"] for item in critical} <= kept_ids
+    assert {item["evidence_id"] for item in baseline} <= kept_ids
+    kept_supplemental = [
+        item for item in kept if item.get("fact_kind") == "inspection_result"
+    ]
+    assert len(kept_supplemental) == 2
+    assert bindings == []
+    assert uncertainties == []
+
+
+def test_bound_evidence_handles_missing_and_non_string_binding_ids_without_collapse():
+    evidence = [
+        make_evidence(
+            "ev-awx-job-101",
+            "awx",
+            "execution_status",
+            "succeeded",
+            execution_id="exec-1",
+        )
+    ]
+    missing_one = {
+        "afk_run_id": RUN_ID,
+        "execution_id": "exec-1",
+        "status": "established",
+        "evidence_ids": ["ev-awx-job-101"],
+    }
+    missing_two = copy.deepcopy(missing_one)
+    non_string = dict(missing_one, binding_id=123)
+    null_id = dict(missing_one, binding_id=None)
+    identical_binding = dict(missing_one, binding_id="binding-1")
+    duplicate_identical = copy.deepcopy(identical_binding)
+
+    kept, filtered_bindings, uncertainties = bound_evidence(
+        evidence,
+        [
+            missing_one,
+            missing_two,
+            non_string,
+            null_id,
+            identical_binding,
+            duplicate_identical,
+        ],
+        [],
+    )
+
+    assert len(kept) == 1
+    assert uncertainties == []
+    assert len(filtered_bindings) == 5
+    assert sum(1 for item in filtered_bindings if "binding_id" not in item) == 2
+    assert (
+        sum(1 for item in filtered_bindings if item.get("binding_id") == 123) == 1
+    )
+    assert (
+        sum(
+            1
+            for item in filtered_bindings
+            if "binding_id" in item and item["binding_id"] is None
+        )
+        == 1
+    )
+    assert (
+        sum(
+            1
+            for item in filtered_bindings
+            if item.get("binding_id") == "binding-1"
+        )
+        == 1
+    )
+    assert all(
+        item["evidence_ids"] == ["ev-awx-job-101"] for item in filtered_bindings
+    )
+
+
+class NothingAwx(FakeAwx):
+    def __init__(self) -> None:
+        super().__init__(
+            AwxFetchResult(
+                source_state={
+                    "source": "awx",
+                    "status": "answered_no_match",
+                    "detail": "AWX returned no match.",
+                }
+            )
+        )
