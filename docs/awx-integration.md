@@ -363,6 +363,17 @@ never reported as `no_failure_detected`.
 | Unsafe, malformed, repeated or run-filter-changing `next` link | `failed` | Rejected before sending credentials to the link; fixed detail, link never echoed. |
 | Page/record cap exceeded or final `count` larger than retrieved records | `failed` | Incomplete-evidence detail; no partial page evidence reported as healthy. |
 
+Baseline and supplemental inspection response bodies are streamed and capped
+at a finite limit configured by `AFK_AWX_MAX_RESPONSE_BYTES` (default 1 MiB,
+1048576 bytes) or `AwxConfig.max_response_bytes` /
+`AwxClient(..., max_response_bytes=...)`. A declared `Content-Length` above the
+cap is rejected before any body is read; chunked streams are aborted once the
+cap is crossed. Oversized baseline responses fail closed as `failed` with the
+fixed detail `AWX response exceeded the configured size limit.`; oversized
+inspection responses fail as `malformed_response` (error envelope). Partial
+bodies are never treated as healthy evidence and no raw body or credential is
+exposed.
+
 ## Secret handling guarantees
 
 - The AWX token is read only from runtime configuration and used only in the

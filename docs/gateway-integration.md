@@ -200,6 +200,15 @@ decision, typically `insufficient_evidence` / `collect_missing_evidence`):
 | Missing/invalid config | `failed` | No request is made; detail says base URL or credentials are missing/invalid. |
 | 200 with invalid JSON, malformed shape, duplicate ids or wrong run identity | `failed` | Generic detail; raw response/exception text is never exposed. |
 
+Response bodies are streamed and capped at a finite limit configured by
+`AFK_GATEWAY_MAX_RESPONSE_BYTES` (default 1 MiB, 1048576 bytes) or
+`GatewayConfig.max_response_bytes` / `GatewayClient(..., max_response_bytes=...)`.
+A declared `Content-Length` above the cap is rejected before any body is read;
+chunked or undeclared streams are aborted once the cap is crossed. Oversized
+responses fail closed with `status: failed` and the fixed detail
+`Gateway response exceeded the configured size limit.`; partial bodies are
+never treated as healthy evidence and no raw body or credential is exposed.
+
 ## Secret handling guarantees
 
 - The token is read only from runtime configuration and used only in the

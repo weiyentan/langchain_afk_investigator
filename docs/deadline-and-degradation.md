@@ -68,11 +68,14 @@ budget and the 180-second graph hard cap. When the shared deadline expires:
 
 Synchronous injected clients and models are run in daemon threads so a hanging
 test client or model can be abandoned at the deadline without blocking response
-delivery or process shutdown. No retries are issued and redirects are not
-followed, so neither can extend the budget; baseline AWX pagination only
-follows validated same-origin job-list next pages within the documented
-page/record caps (`MAX_JOB_PAGES` `10`, `MAX_JOB_RECORDS` `50`) and the same
-shared deadline. An already-expired budget skips new source requests and reports
+delivery or process shutdown. Upstream response bodies are read as bounded
+streams within the same per-request timeout and `asyncio.wait_for` bound, so
+a slow or oversized upstream body cannot extend the shared deadline. No
+retries are issued and redirects are not followed, so neither can extend the
+budget; baseline AWX pagination only follows validated same-origin job-list
+next pages within the documented page/record caps (`MAX_JOB_PAGES` `10`,
+`MAX_JOB_RECORDS` `50`) and the same shared deadline. An already-expired
+budget skips new source requests and reports
 those sources as `timed_out` (and the graph marks its summary unavailable with
 `deadline_exceeded`).
 

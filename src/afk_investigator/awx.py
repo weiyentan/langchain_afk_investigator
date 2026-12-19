@@ -21,17 +21,23 @@ import httpx
 
 from .budget import RequestBudget, resolve_timeout
 from .gateway import (
+    DEFAULT_MAX_RESPONSE_BYTES,
     DEFAULT_TIMEOUT_SECONDS,
+    ResponseTooLargeError,
     _encode_segment,
     _is_valid_timestamp,
     _optional_identifier,
     _safe_now,
     _valid_token,
     normalize_base_url,
+    normalize_max_response_bytes,
+    read_bounded_response_bytes,
+    read_bounded_response_bytes_async,
     utc_now_iso,
 )
 
 logger = logging.getLogger(__name__)
+AWX_MAX_RESPONSE_BYTES_ENV = "AFK_AWX_MAX_RESPONSE_BYTES"
 
 _AWX_STATUS_MAP = {
     "successful": "succeeded",
@@ -318,6 +324,7 @@ class AwxConfig:
     fastapi_gateway_namespace: str = ""
     fastapi_gateway_pod: str = ""
     fastapi_gateway_template_id: int = FASTAPI_GATEWAY_TEMPLATE_ID
+    max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES
 
     @classmethod
     def from_env(cls, environ: Optional[Mapping[str, str]] = None) -> "AwxConfig":
@@ -357,6 +364,9 @@ class AwxConfig:
             ),
             fastapi_gateway_pod=env.get("AFK_AWX_FASTAPI_GATEWAY_POD", ""),
             fastapi_gateway_template_id=fastapi_gateway_template_id,
+            max_response_bytes=normalize_max_response_bytes(
+                env.get(AWX_MAX_RESPONSE_BYTES_ENV)
+            ),
         )
 
     @property
@@ -639,6 +649,7 @@ class AwxClient:
         transport: Optional[httpx.BaseTransport] = None,
         now: Optional[Callable[[], str]] = None,
         timeout_seconds: Optional[float] = None,
+        max_response_bytes: Optional[int] = None,
     ) -> None:
         self.config = config if config is not None else AwxConfig.from_env()
         self._transport = transport
@@ -647,6 +658,11 @@ class AwxClient:
             timeout_seconds
             if timeout_seconds is not None
             else self.config.timeout_seconds
+        )
+        self._max_response_bytes = normalize_max_response_bytes(
+            max_response_bytes
+            if max_response_bytes is not None
+            else self.config.max_response_bytes
         )
 
     def _decode_page(
@@ -734,13 +750,24 @@ class AwxClient:
                             "AWX request skipped: request deadline exceeded"
                         )
                         return _failure("timed_out", "AWX request timed out.")
-                    response = http_client.get(
+                    with http_client.stream(
+                        "GET",
                         url,
                         headers=headers,
                         timeout=httpx.Timeout(float(page_timeout)),
-                    )
+                    ) as response:
+                        body = (
+                            read_bounded_response_bytes(
+                                response, self._max_response_bytes
+                            )
+                            if response.status_code == 200
+                            else b""
+                        )
+                        mapped_response = httpx.Response(
+                            response.status_code, content=body
+                        )
                     payload, error = self._decode_page(
-                        response, pagination.page_number
+                        mapped_response, pagination.page_number
                     )
                     if error is not None:
                         return error
@@ -750,6 +777,11 @@ class AwxClient:
                     if next_url is None:
                         break
                     url = next_url
+        except ResponseTooLargeError:
+            logger.warning("AWX response exceeded configured byte limit")
+            return _failure(
+                "failed", "AWX response exceeded the configured size limit."
+            )
         except httpx.TimeoutException:
             logger.warning("AWX request timed out")
             return _failure("timed_out", "AWX request timed out.")
@@ -794,7 +826,17 @@ class AwxClient:
                 follow_redirects=False,
                 trust_env=False,
             ) as http_client:
-                return await http_client.get(request_url, headers=headers)
+                async with http_client.stream(
+                    "GET", request_url, headers=headers
+                ) as response:
+                    body = (
+                        await read_bounded_response_bytes_async(
+                            response, self._max_response_bytes
+                        )
+                        if response.status_code == 200
+                        else b""
+                    )
+                    return httpx.Response(response.status_code, content=body)
 
         while True:
             page_timeout = resolve_timeout(self._timeout_seconds, budget)
@@ -804,6 +846,11 @@ class AwxClient:
             try:
                 response = await asyncio.wait_for(
                     _send(url, page_timeout), timeout=page_timeout
+                )
+            except ResponseTooLargeError:
+                logger.warning("AWX response exceeded configured byte limit")
+                return _failure(
+                    "failed", "AWX response exceeded the configured size limit."
                 )
             except asyncio.TimeoutError:
                 logger.warning("AWX request timed out")
@@ -861,12 +908,30 @@ class AwxClient:
                 follow_redirects=False,
                 trust_env=False,
             ) as http_client:
-                return await http_client.request(
+                async with http_client.stream(
                     method, url, headers=headers, json=json_body
-                )
+                ) as response:
+                    accepted = (
+                        200 <= response.status_code < 300
+                        if launch
+                        else response.status_code == 200
+                    )
+                    body = (
+                        await read_bounded_response_bytes_async(
+                            response, self._max_response_bytes
+                        )
+                        if accepted
+                        else b""
+                    )
+                    return httpx.Response(response.status_code, content=body)
 
         try:
             response = await asyncio.wait_for(_send(), timeout=timeout_seconds)
+        except ResponseTooLargeError:
+            logger.warning(
+                "AWX inspection response exceeded configured byte limit"
+            )
+            raise AwxInspectionError("malformed_response")
         except asyncio.TimeoutError:
             logger.warning("AWX inspection request timed out")
             raise AwxInspectionError("timed_out")
