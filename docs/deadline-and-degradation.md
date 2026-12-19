@@ -65,7 +65,10 @@ budget and the 180-second graph hard cap. When the shared deadline expires:
 
 Synchronous injected clients and models are run in daemon threads so a hanging
 test client or model can be abandoned at the deadline without blocking response
-delivery or process shutdown. No retries are issued, so retries cannot extend
+delivery or process shutdown. Upstream response bodies are read as bounded
+streams within the same per-request timeout and `asyncio.wait_for` bound, so
+a slow or oversized upstream body cannot extend the shared deadline. No
+retries are issued, so retries cannot extend
 the budget. An already-expired budget skips new source requests and reports
 those sources as `timed_out` (and the graph marks its summary unavailable with
 `deadline_exceeded`).

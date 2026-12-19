@@ -23,6 +23,8 @@ from .budget import RequestBudget, resolve_timeout
 logger = logging.getLogger(__name__)
 
 DEFAULT_TIMEOUT_SECONDS = 5.0
+DEFAULT_MAX_RESPONSE_BYTES = 1024 * 1024
+GATEWAY_MAX_RESPONSE_BYTES_ENV = "AFK_GATEWAY_MAX_RESPONSE_BYTES"
 _RUN_STATUS_VALUES = frozenset(
     ("succeeded", "failed", "running", "pending", "cancelled")
 )
@@ -32,6 +34,69 @@ _EXECUTION_STATUS_VALUES = frozenset(
 _RFC3339_PATTERN = re.compile(
     r"^\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})$"
 )
+
+
+class ResponseTooLargeError(Exception):
+    """Raised when an upstream response exceeds the configured byte limit."""
+
+
+def normalize_max_response_bytes(
+    value: Any, default: int = DEFAULT_MAX_RESPONSE_BYTES
+) -> int:
+    """Return a positive integer byte limit or the configured default."""
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, int):
+        return value if value > 0 else default
+    if isinstance(value, str):
+        text = value.strip()
+        if text.isdigit():
+            parsed = int(text)
+            if parsed > 0:
+                return parsed
+    return default
+
+
+def _check_declared_response_size(response: httpx.Response, max_bytes: int) -> None:
+    raw = response.headers.get("content-length")
+    if raw is None:
+        return
+    try:
+        declared = int(raw.strip())
+    except (TypeError, ValueError):
+        return
+    if declared > max_bytes:
+        raise ResponseTooLargeError()
+
+
+def read_bounded_response_bytes(response: httpx.Response, max_bytes: int) -> bytes:
+    """Stream a response body, aborting once the configured limit is exceeded."""
+    cap = normalize_max_response_bytes(max_bytes)
+    _check_declared_response_size(response, cap)
+    chunks: List[bytes] = []
+    total = 0
+    for chunk in response.iter_bytes():
+        total += len(chunk)
+        if total > cap:
+            raise ResponseTooLargeError()
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+async def read_bounded_response_bytes_async(
+    response: httpx.Response, max_bytes: int
+) -> bytes:
+    """Async variant of :func:`read_bounded_response_bytes`."""
+    cap = normalize_max_response_bytes(max_bytes)
+    _check_declared_response_size(response, cap)
+    chunks: List[bytes] = []
+    total = 0
+    async for chunk in response.aiter_bytes():
+        total += len(chunk)
+        if total > cap:
+            raise ResponseTooLargeError()
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def utc_now_iso() -> str:
@@ -93,6 +158,7 @@ class GatewayConfig:
     base_url: str = ""
     token: Optional[str] = field(default=None, repr=False)
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
+    max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES
 
     @classmethod
     def from_env(cls, environ: Optional[Mapping[str, str]] = None) -> "GatewayConfig":
@@ -100,6 +166,9 @@ class GatewayConfig:
         return cls(
             base_url=env.get("AFK_GATEWAY_BASE_URL", ""),
             token=env.get("AFK_GATEWAY_TOKEN"),
+            max_response_bytes=normalize_max_response_bytes(
+                env.get(GATEWAY_MAX_RESPONSE_BYTES_ENV)
+            ),
         )
 
 
@@ -367,6 +436,7 @@ class GatewayClient:
         transport: Optional[httpx.BaseTransport] = None,
         now: Optional[Callable[[], str]] = None,
         timeout_seconds: Optional[float] = None,
+        max_response_bytes: Optional[int] = None,
     ) -> None:
         self.config = config if config is not None else GatewayConfig.from_env()
         self._transport = transport
@@ -375,6 +445,11 @@ class GatewayClient:
             timeout_seconds
             if timeout_seconds is not None
             else self.config.timeout_seconds
+        )
+        self._max_response_bytes = normalize_max_response_bytes(
+            max_response_bytes
+            if max_response_bytes is not None
+            else self.config.max_response_bytes
         )
 
     def _map_response(
@@ -443,7 +518,22 @@ class GatewayClient:
                 follow_redirects=False,
                 trust_env=False,
             ) as http_client:
-                response = http_client.get(url, headers=headers)
+                with http_client.stream("GET", url, headers=headers) as response:
+                    body = (
+                        read_bounded_response_bytes(
+                            response, self._max_response_bytes
+                        )
+                        if response.status_code == 200
+                        else b""
+                    )
+                    mapped_response = httpx.Response(
+                        response.status_code, content=body
+                    )
+        except ResponseTooLargeError:
+            logger.warning("Gateway response exceeded configured byte limit")
+            return _failure(
+                "failed", "Gateway response exceeded the configured size limit."
+            )
         except httpx.TimeoutException:
             logger.warning("Gateway request timed out")
             return _failure("timed_out", "Gateway request timed out.")
@@ -453,7 +543,7 @@ class GatewayClient:
         except Exception:
             logger.warning("Gateway request failed unexpectedly")
             return _failure("failed", "Gateway request failed.")
-        return self._map_response(response, base_url, afk_run_id)
+        return self._map_response(mapped_response, base_url, afk_run_id)
 
     async def fetch_run_async(
         self, afk_run_id: str, *, budget: Optional[RequestBudget] = None
@@ -488,10 +578,25 @@ class GatewayClient:
                 follow_redirects=False,
                 trust_env=False,
             ) as http_client:
-                return await http_client.get(url, headers=headers)
+                async with http_client.stream(
+                    "GET", url, headers=headers
+                ) as response:
+                    body = (
+                        await read_bounded_response_bytes_async(
+                            response, self._max_response_bytes
+                        )
+                        if response.status_code == 200
+                        else b""
+                    )
+                    return httpx.Response(response.status_code, content=body)
 
         try:
             response = await asyncio.wait_for(_send(), timeout=timeout_seconds)
+        except ResponseTooLargeError:
+            logger.warning("Gateway response exceeded configured byte limit")
+            return _failure(
+                "failed", "Gateway response exceeded the configured size limit."
+            )
         except asyncio.TimeoutError:
             logger.warning("Gateway request timed out")
             return _failure("timed_out", "Gateway request timed out.")
