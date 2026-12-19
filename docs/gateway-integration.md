@@ -23,6 +23,7 @@ explanation state. Contract-1.1 responses include the required advisory
 ```bash
 export AFK_GATEWAY_BASE_URL="https://gateway.internal.example"
 export AFK_GATEWAY_TOKEN="..."  # inject from a secret store at runtime
+export AFK_API_AUTH_TOKEN="..."  # required for POST /v1/investigations in production
 uvicorn afk_investigator.api:create_app --factory
 # or, after `pip install -e .`:
 afk-investigator-api
@@ -39,6 +40,55 @@ Optional process settings for the console entry: `AFK_INVESTIGATOR_HOST`
 Tests and embedders can inject configuration or a client directly:
 `create_app(config=GatewayConfig(...), clock=..., transport=...)` or
 `create_app(client=...)`. `GatewayConfig.from_env()` reads the same variables.
+
+## Request admission and authentication
+
+`POST /v1/investigations` is protected by application middleware before any
+body parsing, query validation or source lookup:
+
+1. **Bearer-token authentication** — when `AFK_API_AUTH_TOKEN` is configured,
+   callers must send `Authorization: Bearer <token>`. The token comparison uses
+   `hmac.compare_digest` (constant time). Missing, malformed or wrong
+   credentials get HTTP 401 with `WWW-Authenticate: Bearer`, a bounded
+   contract-valid `invalid_request`/`rejection` error (`Authentication
+   required.`) and no credential echo. Neither the configured token nor the
+   supplied header is logged.
+2. **Rate limit** — an in-process fixed window rejects excess authorized
+   requests with HTTP 429, a bounded `Retry-After` header (1–3600 seconds) and a
+   bounded error (`Rate limit exceeded.`, detail `request`/`rate_limited`).
+3. **Concurrency limit** — at most `AFK_API_MAX_CONCURRENT_REQUESTS`
+   investigations run at once. A bounded wait queue
+   (`AFK_API_QUEUE_TIMEOUT_SECONDS`, default `0` for immediate rejection)
+   rejects overflow with HTTP 429, `Retry-After` and a bounded error (`Too many
+   concurrent requests.`, detail `request`/`concurrency_limited`).
+
+`GET /healthz` is always exempt from authentication and both limits so liveness
+and readiness probes keep working. Unauthorized requests are rejected before
+the body is read or any Gateway/AWX/model work starts; rate-limited and
+overflowing requests never reach the investigation service.
+
+| Variable | Meaning |
+| --- | --- |
+| `AFK_API_AUTH_TOKEN` | Required API bearer token for `POST /v1/investigations`. When unset, authentication is disabled with a warning for backward compatibility; production deployments must set a non-empty secret and inject it from a secret store at runtime. |
+| `AFK_API_RATE_LIMIT_REQUESTS` | Maximum authorized `POST /v1/investigations` requests per fixed window per process; positive integer, default `60`. |
+| `AFK_API_RATE_LIMIT_WINDOW_SECONDS` | Fixed rate-limit window in seconds; positive number, default `60`. |
+| `AFK_API_MAX_CONCURRENT_REQUESTS` | Maximum in-flight `POST /v1/investigations` requests per process; positive integer, default `4`. |
+| `AFK_API_QUEUE_TIMEOUT_SECONDS` | Bounded wait for a concurrency slot before returning 429; non-negative number, default `0` (reject immediately). |
+
+Invalid or non-positive limit values fall back to the safe defaults. Tests and
+embedders can inject `create_app(admission_config=AdmissionConfig(...))` or
+`AdmissionConfig.from_env(environ)`; `AdmissionConfig` excludes the token from
+its `repr`.
+
+Limits are per process (per Uvicorn worker/replica). For multi-worker or
+multi-replica deployments, combine the application middleware with rate and
+connection limits at the existing trusted ingress/reverse proxy and shared
+upstream capacity controls; keep `AFK_API_AUTH_TOKEN` enabled even when an
+ingress also authenticates callers. Terminate TLS at the trusted ingress,
+forward the `Authorization` header without logging it, exempt `/healthz` from
+ingress authentication/rate limits, and cap request body size (the app still
+enforces 64 KiB). Never place credentials in images, build args or committed
+environment files.
 
 ## Endpoints
 
@@ -63,19 +113,22 @@ Rejections are contract-valid error documents, never stack traces:
 | HTTP | `error.code` | `error.kind` | Cause |
 | --- | --- | --- | --- |
 | 400 | `invalid_request` | `rejection` | Malformed JSON, empty body, invalid UTF-8, duplicate JSON object keys, or non-standard constants. |
+| 401 | `invalid_request` | `rejection` | Missing, malformed or wrong `Authorization: Bearer` token when `AFK_API_AUTH_TOKEN` is configured. Fixed message `Authentication required.` and `authorization`/`unauthorized` detail; no credential echo. |
 | 404 | `not_found` | `error` | Unknown path or trailing-slash mismatch (redirects are disabled). Message is always `"Resource not found."`; the requested path is never reflected. |
 | 405 | `invalid_request` | `rejection` | Wrong HTTP method for an existing path (for example `GET /v1/investigations` or `POST /healthz`). Message is always `"Method not allowed."` with fixed `method`/`method_not_allowed` details. |
 | 413 | `invalid_request` | `rejection` | Request body exceeds 64 KiB (`MAX_REQUEST_BODY_BYTES`); fixed `body`/`body_too_large` detail. |
 | 422 | `invalid_request` | `rejection` | Body fails the request schema (missing, extra, wrong-type, empty or whitespace-containing `afk_run_id`), or unexpected query parameters are supplied. |
+| 429 | `invalid_request` | `rejection` | Authorized request exceeds the rate limit or concurrency bound. Fixed message and `request`/`rate_limited` or `request`/`concurrency_limited` detail, plus bounded `Retry-After` header. |
 | 500 | `internal_error` | `error` | Unexpected internal failure. Message is always `"Internal server error."`; no internal detail is exposed. |
 
-Missing, malformed or extra/ambiguous input, unknown paths and wrong methods make
-zero Gateway requests. A caller cannot supply a Gateway URL, path, header or
-credentials.
+Missing, malformed or extra/ambiguous input, unauthorized requests, admission
+rejections, unknown paths and wrong methods make zero Gateway/AWX/model calls.
+A caller cannot supply a Gateway URL, path, header or credentials.
 
 ### `GET /healthz`
 
-Returns HTTP 200 `{"status": "ok"}` without contacting the Gateway.
+Returns HTTP 200 `{"status": "ok"}` without contacting the Gateway. It is exempt
+from authentication and admission limits.
 
 ## Read-only Gateway request
 
@@ -204,6 +257,9 @@ decision, typically `insufficient_evidence` / `collect_missing_evidence`):
 
 - The token is read only from runtime configuration and used only in the
   `Authorization` header.
+- The incoming API bearer token (`AFK_API_AUTH_TOKEN`) is compared in constant
+  time, never logged and never echoed in 401/429 responses or errors;
+  `AdmissionConfig.repr` hides it.
 - It is never placed in response bodies, contract errors, source links,
   uncertainty details, logs or exception text. Logs contain fixed event
   messages; response bodies and raw upstream bodies are never copied into
@@ -227,5 +283,10 @@ normalization, configuration guards, transport failures, malformed responses,
 GET-only/auth-header behavior, path encoding, and identity-preserving mapping.
 Combined Gateway + AWX behavior is covered in `docs/awx-integration.md` and
 `tests/test_awx_service.py`. Bounded graph API behavior is covered in
-`docs/graph-investigation.md` and `tests/test_graph.py`. Issue #1 tests remain
-unchanged and green.
+`docs/graph-investigation.md` and `tests/test_graph.py`. Request admission
+(applied at the application middleware boundary) is covered by
+`tests/test_api_admission.py`: unauthorized requests rejected before sources
+with no credential echo/logging, `GET /healthz` exemption, bounded 429
+rate-limit/concurrency responses with `Retry-After`, concurrency slot release
+and bounded queue wait, env/DI configuration, and hidden token `repr`. Issue #1
+tests remain unchanged and green.

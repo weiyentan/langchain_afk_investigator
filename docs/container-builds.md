@@ -291,6 +291,32 @@ returns HTTP 200 with JSON `{"status":"ok"}`, and fails nonzero on a wrong
 response or timeout. On failure it prints the container logs for diagnosis.
 An exit trap always force-removes the container.
 
+### Deployment configuration for API admission
+
+The image ships no credentials; configure admission at runtime through the
+orchestrator's secret/environment injection:
+
+- Set `AFK_API_AUTH_TOKEN` (from a secret store) to require
+  `Authorization: Bearer <token>` on `POST /v1/investigations`. Without it,
+  authentication is disabled with a warning for backward compatibility, so
+  production deployments must set it. Credentials are compared in constant
+  time, rejected with bounded HTTP 401 before body parsing or source/model work,
+  and never logged or echoed.
+- Tune `AFK_API_RATE_LIMIT_REQUESTS` (default `60`),
+  `AFK_API_RATE_LIMIT_WINDOW_SECONDS` (default `60`),
+  `AFK_API_MAX_CONCURRENT_REQUESTS` (default `4`) and
+  `AFK_API_QUEUE_TIMEOUT_SECONDS` (default `0`) to bound admission; excess
+  authorized requests get bounded HTTP 429 with `Retry-After`.
+- Keep `GET /healthz` unauthenticated and exempt from ingress rate limits for
+  liveness/readiness probes; the container smoke script only probes `/healthz`
+  and needs no credentials.
+- Place the service behind the existing trusted TLS-terminating ingress or
+  reverse proxy, forward `Authorization` without logging it, cap request body
+  size, and configure ingress rate/connection limits as defense in depth for
+  multi-worker or multi-replica deployments because application limits are per
+  process. Never pass credentials through Docker build args or image `ENV`
+  layers. See `docs/gateway-integration.md` and `README.md`.
+
 ## Out of scope
 
 Automatic GitHub Releases or changelogs, source version bumps, deployment to a

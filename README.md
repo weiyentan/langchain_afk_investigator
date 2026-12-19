@@ -48,6 +48,7 @@ python -m pip install -e . "pytest==8.4.2"
 ```bash
 export AFK_GATEWAY_BASE_URL="https://gateway.internal.example"
 export AFK_GATEWAY_TOKEN="..."  # inject from a secret store at runtime
+export AFK_API_AUTH_TOKEN="..."  # required for POST /v1/investigations in production
 
 # After `pip install -e .`, either:
 afk-investigator-api
@@ -66,10 +67,12 @@ AWX job evidence is enabled with the AWX runtime variables below; when configure
 ```bash
 curl -sS -X POST http://127.0.0.1:8000/v1/investigations \
   -H 'Content-Type: application/json' \
+  -H "Authorization: Bearer $AFK_API_AUTH_TOKEN" \
   -d '{"afk_run_id": "run-2026-001"}'
 ```
 
-`GET /healthz` returns HTTP 200 `{"status": "ok"}` without contacting any source.
+`GET /healthz` returns HTTP 200 `{"status": "ok"}` without contacting any source
+and is always exempt from authentication and admission limits.
 
 The request body must contain only a non-empty, non-whitespace `afk_run_id` (max 256 characters):
 
@@ -290,6 +293,33 @@ The investigation model reuses the selected provider's existing `*_BASE_URL` and
 | `AFK_INVESTIGATOR_HOST` | Host for the `afk-investigator-api` console entry; default `127.0.0.1`. |
 | `AFK_INVESTIGATOR_PORT` | Port for the `afk-investigator-api` console entry; default `8000`. |
 
+### Request admission for `POST /v1/investigations`
+
+Application middleware enforces admission before body parsing or source/model
+work; `GET /healthz` is exempt. Unauthorized requests get bounded HTTP 401
+(`WWW-Authenticate: Bearer`, fixed `Authentication required.` error) with no
+credential echo; excess authorized requests get bounded HTTP 429 with
+`Retry-After` and a fixed error. Credentials are compared with
+`hmac.compare_digest` and never logged. Tests/embedders can inject
+`create_app(admission_config=AdmissionConfig(...))` (which hides the token from
+`repr`).
+
+| Variable | Meaning |
+| --- | --- |
+| `AFK_API_AUTH_TOKEN` | API bearer token required for `POST /v1/investigations`. When unset, authentication is disabled with a warning for backward compatibility; production deployments **must** set a non-empty secret from a secret store. |
+| `AFK_API_RATE_LIMIT_REQUESTS` | Max authorized requests per fixed window per process; positive integer, default `60`. |
+| `AFK_API_RATE_LIMIT_WINDOW_SECONDS` | Rate-limit window seconds; positive number, default `60`. |
+| `AFK_API_MAX_CONCURRENT_REQUESTS` | Max in-flight investigations per process; positive integer, default `4`. |
+| `AFK_API_QUEUE_TIMEOUT_SECONDS` | Bounded wait for a concurrency slot before 429; non-negative number, default `0` (reject immediately). |
+
+Limits are per process/worker. For multi-worker or multi-replica deployments,
+configure matching rate/connection limits at the existing trusted ingress or
+reverse proxy, terminate TLS there, forward `Authorization` without logging it,
+exempt `/healthz` from ingress auth/rate limits, and keep
+`AFK_API_AUTH_TOKEN` enabled as defense in depth. Never bake credentials into
+images, build args or committed environment files. See
+`docs/gateway-integration.md`.
+
 ## Deterministic decisions and explanation guardrails
 
 The rule table is evaluated in priority order and the first matching rule wins. `basis_evidence_ids` is always sorted and de-duplicated, so evaluation is repeatable and independent of input list order.
@@ -405,7 +435,7 @@ bash scripts/container-smoke.sh afk-investigator:ci 18080
 
 - **Secret redaction:** Gateway, AWX and provider tokens/API keys are read only from runtime configuration, excluded from config `repr`, used only in the `Authorization` header (for Gateway/AWX), and never placed in response bodies, contract errors, source links, uncertainty details, logs or exception text. Logs contain fixed messages; raw upstream bodies, exception text and stack traces are never copied into results or errors.
 - **URL safety:** Base URLs with userinfo, query or fragment are rejected. Redirects are not followed and environment proxies are ignored. Source links are built only from configured base URLs and encoded identifiers.
-- **Bounded input and errors:** Request bodies are capped at 64 KiB (`MAX_REQUEST_BODY_BYTES`) and oversized bodies get HTTP 413 with `invalid_request`/`body_too_large`. Malformed JSON, invalid UTF-8, duplicate JSON object keys and non-standard constants get HTTP 400; schema failures and unexpected query parameters get HTTP 422. Unknown paths and trailing-slash mismatches get HTTP 404 `not_found` (redirects are disabled, fixed message `Resource not found.`), and wrong methods get HTTP 405 `invalid_request` rejection with the fixed message `Method not allowed.`; neither reflects request paths or query input. Rejection details are bounded to 20 entries (`MAX_REQUEST_DETAILS`) and field names truncated to 64 characters. API docs/OpenAPI/Swagger/ReDoc endpoints are disabled. Unexpected failures return HTTP 500 `internal_error` with the fixed message `Internal server error.` and no internal detail. Missing, malformed or ambiguous input makes zero Gateway/AWX requests; unknown paths and wrong methods also make zero source requests.
+- **Bounded input, admission and errors:** `POST /v1/investigations` requires `Authorization: Bearer <AFK_API_AUTH_TOKEN>` when configured; missing or wrong credentials return bounded HTTP 401 `invalid_request`/`rejection` (`Authentication required.`, `WWW-Authenticate: Bearer`) before body parsing or any Gateway/AWX/model request, and the token/header is never logged or echoed. Rate or concurrency overflow returns bounded HTTP 429 with `Retry-After` (`Rate limit exceeded.` or `Too many concurrent requests.`) without contacting sources; `GET /healthz` is exempt. Request bodies are capped at 64 KiB (`MAX_REQUEST_BODY_BYTES`) and oversized bodies get HTTP 413 with `invalid_request`/`body_too_large`. Malformed JSON, invalid UTF-8, duplicate JSON object keys and non-standard constants get HTTP 400; schema failures and unexpected query parameters get HTTP 422. Unknown paths and trailing-slash mismatches get HTTP 404 `not_found` (redirects are disabled, fixed message `Resource not found.`), and wrong methods get HTTP 405 `invalid_request` rejection with the fixed message `Method not allowed.`; neither reflects request paths or query input. Rejection details are bounded to 20 entries (`MAX_REQUEST_DETAILS`) and field names truncated to 64 characters. API docs/OpenAPI/Swagger/ReDoc endpoints are disabled. Unexpected failures return HTTP 500 `internal_error` with the fixed message `Internal server error.` and no internal detail. Missing, malformed, unauthorized or admission-rejected input makes zero Gateway/AWX/model requests; unknown paths and wrong methods also make zero source requests.
 - **Error documents:** contract `error.code` is one of `invalid_request`, `unsupported_schema_version`, `not_found`, `internal_error`; `kind` is `rejection` or `error`; only optional `afk_run_id` and bounded `details[]` (`field`, `issue`) are allowed. Extra fields such as raw stack traces are rejected by the schema.
 - **Fork-safe workflows and least privilege:** PR workflow runs only on `pull_request` with `contents: read`, no registry credentials, no publish and no repository secrets. Main/release workflows receive `packages: write` only where publishing requires it; promotion has only `packages: write`. Checkout uses `persist-credentials: false`; publish guards verify immutability; release validation executes only the validator from trusted `origin/main`; no `continue-on-error` or publish-before-test paths exist.
 - **No credential-bearing image:** The Dockerfile has no secret `ARG`/`ENV` values and copies only `pyproject.toml`, `src/`, and the built virtual environment; `.dockerignore` excludes credential material.
@@ -416,6 +446,7 @@ bash scripts/container-smoke.sh afk-investigator:ci 18080
 - **One run per request:** the only request input is a single `afk_run_id`; there is no batch or listing API and no caller-supplied URL, header, credential or query parameters.
 - **Read-only, bounded lookups:** Gateway and AWX job-evidence lookups are GET-only (one required baseline lookup per configured source), with no redirects; the AWX baseline lookup uses a single-page assumed response shape and does not follow pagination. Supplemental AWX inspection is limited to at most 3 supplemental inspection tool launches (each launch is one allowlisted launch `POST`, bounded status polls up to `MAX_JOB_POLLS` and one bounded events `GET`), a 180-second hard deadline within the shared request budget, and 50 evidence records; failures are informational or partial, with no retries, cancellations or mutations.
 - **Model output is not authoritative:** required baseline evidence and deterministic rules are independent of model behavior; explanation generation and the bounded graph summary may fail or be unconfigured, and model output never feeds the deterministic decision/failure-stage rules. Structured fallback states preserve deterministic fields; newly recognized failure patterns require an explicit deterministic rule update (trade-offs documented in ADR 0001/0002).
+- **Request admission scope:** Authentication and rate/concurrency limits apply to `POST /v1/investigations` per process; `GET /healthz` stays open for probes. The API token is opt-in when unset for backward compatibility, so production deployments must configure `AFK_API_AUTH_TOKEN` and pair multi-worker/multi-replica limits with trusted ingress controls (see `docs/gateway-integration.md`). Admission does not alter investigation decisions or evidence.
 - **Container/release scope:** automatic GitHub Releases/changelogs, source version bumps, deployment to a runtime environment, pre-release channels and additional investigator API features are out of scope. PR builds never publish; failed, malformed or off-main release tags publish nothing and never move `latest`.
 
 ## Documentation index
