@@ -204,7 +204,7 @@ PYTHONPATH=src python3 -m afk_investigator.validate fixtures/valid/*.json
 PYTHONPATH=src python3 -m afk_investigator.validate fixtures/invalid/*.json
 ```
 
-Directory arguments are supported; the CLI exits nonzero if any file is invalid. `--kind {request,response,error}` can force the document kind when auto-detection is not desired. Validation runs JSON Schema checks (including formats) and, for responses, semantic checks: run identity consistency, unique evidence/binding IDs, valid evidence references, one state per source, and deterministic equality of `decision` and `failure_stage`. Responses are dispatched by `schema_version` to the contract-1.0 or 1.1 schema; for 1.1, `summary.findings[].evidence_ids` must cite evidence present in the response and every hypothesis must be explicitly unconfirmed.
+Directory arguments are supported; the CLI exits nonzero if any file is invalid. `--kind {request,response,error}` can force the document kind when auto-detection is not desired. Validation runs JSON Schema checks (including formats) and, for responses, semantic checks: run identity consistency, unique evidence/binding IDs, valid evidence references, one state per source, and deterministic equality of `decision` and `failure_stage`. Responses are dispatched by `schema_version` to the contract-1.0 or 1.1 schema; for 1.1, `summary.findings[].evidence_ids` must cite evidence present in the response and every hypothesis must be explicitly unconfirmed. Citation validation is referential only: it checks that cited IDs exist in the response, not that the evidence supports the claim (summary claims are not fact-checked). Summary text is advisory, unverified and never changes deterministic decisions or failure stages.
 
 ### Run tests
 
