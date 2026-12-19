@@ -10,6 +10,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from .admission import AdmissionConfig, RequestAdmissionGuard
 from .awx import AwxClient, AwxConfig
 from .budget import (
     DEFAULT_GRAPH_DEADLINE_SECONDS,
@@ -126,6 +127,34 @@ def _safe_error_headers(headers: Optional[Any]) -> Dict[str, str]:
     return safe
 
 
+def _unauthorized_response() -> JSONResponse:
+    return JSONResponse(
+        status_code=401,
+        headers={"WWW-Authenticate": "Bearer"},
+        content=build_error_document(
+            "invalid_request",
+            "rejection",
+            "Authentication required.",
+            details=[{"field": "authorization", "issue": "unauthorized"}],
+        ),
+    )
+
+
+def _too_many_requests_response(
+    message: str, issue: str, retry_after: int
+) -> JSONResponse:
+    return JSONResponse(
+        status_code=429,
+        headers={"Retry-After": str(retry_after)},
+        content=build_error_document(
+            "invalid_request",
+            "rejection",
+            message,
+            details=[{"field": "request", "issue": issue}],
+        ),
+    )
+
+
 def _http_error_response(
     status_code: int, headers: Optional[Dict[str, str]] = None
 ) -> JSONResponse:
@@ -193,6 +222,7 @@ def create_app(
     fastapi_gateway_namespace: Optional[str] = None,
     fastapi_gateway_pod: Optional[str] = None,
     fastapi_gateway_template_id: Optional[int] = None,
+    admission_config: Optional[AdmissionConfig] = None,
 ) -> FastAPI:
     """Create the service application with runtime Gateway and AWX configuration."""
     if client is None:
@@ -236,6 +266,14 @@ def create_app(
         if graph_deadline_seconds is not None
         else graph_deadline_seconds_from_env()
     )
+    resolved_admission_config = (
+        admission_config
+        if admission_config is not None
+        else AdmissionConfig.from_env()
+    )
+    admission_guard = RequestAdmissionGuard(
+        resolved_admission_config, monotonic_clock=monotonic_clock
+    )
     service = InvestigationService(
         gateway_client,
         awx_client=resolved_awx_client,
@@ -269,6 +307,31 @@ def create_app(
     app.state.fastapi_gateway_namespace = fastapi_gateway_namespace
     app.state.fastapi_gateway_pod = fastapi_gateway_pod
     app.state.fastapi_gateway_template_id = fastapi_gateway_template_id
+    app.state.admission_guard = admission_guard
+
+    @app.middleware("http")
+    async def admission_middleware(request: Request, call_next: Any) -> Any:
+        if request.method != "POST" or request.url.path != "/v1/investigations":
+            return await call_next(request)
+        if not admission_guard.authenticate(
+            request.headers.get("authorization")
+        ):
+            return _unauthorized_response()
+        rate_retry_after = admission_guard.check_rate_limit()
+        if rate_retry_after is not None:
+            return _too_many_requests_response(
+                "Rate limit exceeded.", "rate_limited", rate_retry_after
+            )
+        if not await admission_guard.acquire():
+            return _too_many_requests_response(
+                "Too many concurrent requests.",
+                "concurrency_limited",
+                admission_guard.concurrency_retry_after(),
+            )
+        try:
+            return await call_next(request)
+        finally:
+            admission_guard.release()
 
     @app.exception_handler(StarletteHTTPException)
     async def http_error_handler(
