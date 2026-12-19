@@ -11,11 +11,13 @@ explanation can never change AWX-facing decisions or authorize AWX action.
 
 Required AWX job evidence is gathered deterministically alongside Gateway
 evidence as part of the required baseline, regardless of whether an
-investigation model is configured. This baseline collection issues one `GET`
-per configured investigation and cannot be skipped by model choice,
-unavailability or failure; the deterministic rules produce `decision` and
-`failure_stage` from the baseline independently of the model. The response
-`summary` is advisory and never changes deterministic fields.
+investigation model is configured. This baseline collection starts with one
+`GET` per configured investigation, follows only validated same-origin
+job-list `next` links within a documented page/record cap and the shared
+budget, and cannot be skipped by model choice, unavailability or failure; the
+deterministic rules produce `decision` and `failure_stage` from the baseline
+independently of the model. The response `summary` is advisory and never
+changes deterministic fields.
 
 On top of that baseline, the bounded LangGraph investigation may request only
 allowlisted, narrowly scoped, read-only supplemental AWX job templates across
@@ -32,10 +34,11 @@ inspections never replace or alter required baseline evidence. Sanitized
 supplemental result envelopes are also returned in the optional,
 backward-compatible response `inspections` array.
 
-The baseline AWX lookup is strictly read-only: each lookup issues one HTTP
-`GET` to a job-list endpoint, never follows redirects, ignores environment
-proxies, and has no code path to launch, retry, cancel, edit, create or delete
-an AWX job, workflow, template or any other AWX resource. Supplemental
+The baseline AWX lookup is strictly read-only: each lookup issues an initial
+HTTP `GET` to the job-list endpoint and may issue bounded `GET` requests to
+validated same-origin job-list `next` pages, never follows redirects, ignores
+environment proxies, and has no code path to launch, retry, cancel, edit,
+create or delete an AWX job, workflow, template or any other AWX resource. Supplemental
 inspections are limited to the approved read-only job templates and have no
 remediation, mutation or recovery path. All four allowlisted read-only
 families are implemented. For the Kubernetes `cluster_overview` family, the
@@ -124,10 +127,10 @@ gateway-only behaviour and issue #1/#2 tests. A partially configured or invalid
 AWX configuration (for example a base URL without a token) is treated as an
 explicit source failure rather than silently omitted.
 
-## Read-only AWX request and assumed wire shape
+## Read-only AWX request and wire shape
 
 Location and credentials come only from runtime configuration. Each lookup
-issues exactly one HTTP `GET` for the requested AFK run:
+starts with one HTTP `GET` for the requested AFK run:
 
 ```http
 GET <normalized AFK_AWX_BASE_URL>/api/v2/jobs/?afk_run_id=<percent-encoded afk_run_id>
@@ -139,6 +142,19 @@ Accept: application/json
   path, header, credential or write verb.
 - Redirect responses are not followed and environment proxies are ignored, so
   the bearer token cannot be forwarded to another location.
+- When a page response contains a non-null `next` link, it must be an absolute
+  or root-relative URL whose scheme, host and effective port match the
+  normalized `AFK_AWX_BASE_URL` origin, whose path is exactly the configured
+  `<base path>/api/v2/jobs/` endpoint, whose netloc has no userinfo, and whose
+  query retains exactly one `afk_run_id` equal to the requested run. Unsafe,
+  cross-origin, unexpected-endpoint, malformed, repeated or run-filter-changing
+  next links fail the AWX source closed as `failed` before any credentials are
+  sent to that link; rejected links are never echoed in results or logs.
+- Baseline pagination is capped at `MAX_JOB_PAGES` (`10`) page requests
+  (including the initial page) and `MAX_JOB_RECORDS` (`50`) raw job records
+  across all pages. Exceeding either cap, or ending pagination with a reported
+  `count` larger than the records retrieved, fails closed as `failed` with an
+  incomplete-evidence detail; partial pages are never reported as healthy.
 - The deterministic service performs one AWX job-evidence lookup per
   configured investigation as required baseline evidence, regardless of
   whether an investigation model is configured or what the model requests.
@@ -151,12 +167,12 @@ Accept: application/json
   normalized into existing evidence contracts, and sanitized result envelopes
   are returned in the optional, backward-compatible response `inspections`
   array (`docs/graph-investigation.md`).
-- The assumed single-page list response shape (no pagination `next` link is
-  followed in this slice) is:
+- The job-list response shape (with optional `next` pagination links) is:
 
 ```json
 {
   "count": 2,
+  "next": null,
   "results": [
     {
       "id": "job-101",
@@ -180,13 +196,16 @@ Accept: application/json
 }
 ```
 
-- The payload must be an object with a `results` list. `count` is optional and
-  ignored.
+- The payload must be an object with a `results` list. `count` is optional; if
+  present it must be a non-negative integer, and a final `count` larger than the
+  total records retrieved across all pages fails closed as incomplete. `next`
+  is optional; `null`/absent ends pagination and any other value must be a
+  validated safe job-list link.
 - Each result must be an object with a usable `id` (positive integer or
   non-empty string, normalized to a string job identifier). Missing IDs,
-  non-object entries, non-list `results`, duplicate job IDs and wrong optional
-  field types fail the whole AWX source closed as `failed`; raw bodies are
-  never exposed.
+  non-object entries, non-list `results`, duplicate job IDs (within a page or
+  across pages) and wrong optional field types fail the whole AWX source
+  closed as `failed`; raw bodies are never exposed.
 - `afk_run_id` is the explicit run binding. Without a non-blank value equal to
   the requested `afk_run_id`, the job is not attached: missing/blank declares a
   `missing` execution-binding uncertainty, while a different run identifier is
@@ -336,11 +355,13 @@ never reported as `no_failure_detected`.
 | 404 | `answered_no_match` | Detail reports HTTP 404; no raw body. |
 | 401 | `failed` | Detail says AWX rejected the configured credentials (HTTP 401); no secret echoed. |
 | 403 | `failed` | Detail says AWX refused the request (HTTP 403). |
-| Other non-200 (including 3xx/5xx) | `failed` | Detail reports only the HTTP status code; response body ignored. |
+| Other non-200 (including 3xx/5xx) | `failed` | Detail reports only the HTTP status code; response body ignored. A 404 after the first page also fails closed. |
 | Network error before response | `unavailable` | Generic detail; no exception text. |
-| Timeout | `timed_out` | Generic detail. |
+| Timeout (including between or during later pages) | `timed_out` | Generic detail; no partial page evidence. |
 | Missing/invalid config | `failed` | No request is made; base URL or credentials missing/invalid. |
 | 200 with invalid JSON, malformed shape, duplicate IDs or wrong field types | `failed` | Generic detail; raw response/exception text is never exposed. |
+| Unsafe, malformed, repeated or run-filter-changing `next` link | `failed` | Rejected before sending credentials to the link; fixed detail, link never echoed. |
+| Page/record cap exceeded or final `count` larger than retrieved records | `failed` | Incomplete-evidence detail; no partial page evidence reported as healthy. |
 
 ## Secret handling guarantees
 

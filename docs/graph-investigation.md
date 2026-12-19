@@ -86,6 +86,12 @@ Every supplemental inspection uses a shared result envelope containing:
 - bounded, source-linked `evidence`;
 - `warnings`.
 
+The deterministic baseline AWX job-list lookup is separate from supplemental
+inspection: it follows only validated same-origin job-list `next` links within
+the shared request budget and the `MAX_JOB_PAGES` (`10`) / `MAX_JOB_RECORDS`
+(`50`) caps, and fails closed without partial evidence if a next link is unsafe
+or pagination is incomplete or times out.
+
 The AWX adapter launches only the approved read-only template, waits within the
 remaining shared request budget and the 180-second hard deadline, reads
 structured AWX job-event JSON, and deterministically normalizes expected task

@@ -518,3 +518,73 @@ def test_absent_awx_config_omits_awx_source_and_partial_config_fails_closed(monk
             "detail": "AWX credentials are not configured.",
         }
         assert body["decision"]["rule_id"] == "source.unavailable"
+
+
+def test_paginated_awx_later_page_failure_is_detected_not_healthy():
+    page_one = {
+        "count": 2,
+        "next": "/api/v2/jobs/?afk_run_id={}&page=2".format(RUN_ID),
+        "results": [
+            {
+                "id": "job-101",
+                "status": "successful",
+                "afk_run_id": RUN_ID,
+                "execution_id": "exec-1",
+                "session_id": None,
+                "started": "2026-12-18T03:36:40Z",
+                "finished": "2026-12-18T03:36:59Z",
+            }
+        ],
+    }
+    page_two = {
+        "count": 2,
+        "next": None,
+        "results": [
+            {
+                "id": "job-202",
+                "status": "failed",
+                "afk_run_id": RUN_ID,
+                "execution_id": "exec-2",
+                "session_id": None,
+                "started": "2026-12-18T03:39:00Z",
+                "finished": "2026-12-18T03:39:45Z",
+            }
+        ],
+    }
+
+    def awx_responder(record: Dict[str, Any]):
+        if "page=2" in record["path"]:
+            return (200, page_two)
+        return (200, page_one)
+
+    with StubSource(
+        lambda r: (200, fixture(GATEWAY_FIXTURES, "run_success.json"))
+    ) as gw:
+        with StubSource(awx_responder) as awx:
+            response = post_investigation(make_app(gw, awx))
+
+    assert response.status_code == 200
+    body = response.json()
+    assert validate_document(body) == "response"
+    assert body["source_states"] == [
+        {"source": "gateway", "status": "answered_with_match"},
+        {"source": "awx", "status": "answered_with_match"},
+    ]
+    assert body["decision"]["category"] == "failure_detected"
+    assert body["decision"]["recommended_action"] == "inspect_failure"
+    assert body["decision"]["rule_id"] == "failure.detected"
+    evidence = {item["evidence_id"]: item for item in body["evidence"]}
+    assert evidence["ev-awx-job-job-101"]["fact_value"] == "succeeded"
+    assert evidence["ev-awx-job-job-202"]["fact_value"] == "failed"
+    assert len(awx.requests) == 2
+    assert [request["path"] for request in awx.requests] == [
+        "/api/v2/jobs/?afk_run_id={}".format(RUN_ID),
+        "/api/v2/jobs/?afk_run_id={}&page=2".format(RUN_ID),
+    ]
+    assert all(request["method"] == "GET" for request in awx.requests)
+    assert all(
+        request["headers"]["authorization"] == "Bearer {}".format(AWX_TOKEN)
+        for request in awx.requests
+    )
+    assert AWX_TOKEN not in response.text
+    assert GATEWAY_TOKEN not in response.text

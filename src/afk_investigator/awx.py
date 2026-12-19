@@ -1,10 +1,11 @@
 """Read-only AWX job lookup and mapping into contract evidence.
 
 AWX location and credentials are supplied by runtime configuration only.  The
-client issues a single HTTP GET, never follows redirects, ignores environment
-proxies, and never places credentials, raw response bodies or exception text in
-results, errors or logs.  AWX job evidence is attached only when the job
-declares the requested AFK run and an execution identity.
+client issues read-only HTTP GETs (bounded to the configured AWX origin and
+job-list endpoint when following pagination), never follows redirects, ignores
+environment proxies, and never places credentials, raw response bodies or
+exception text in results, errors or logs.  AWX job evidence is attached only
+when the job declares the requested AFK run and an execution identity.
 """
 from __future__ import annotations
 
@@ -13,8 +14,8 @@ import logging
 import os
 import re
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
-from urllib.parse import quote
+from typing import Any, Callable, Dict, List, Mapping, Optional, Set, Tuple
+from urllib.parse import parse_qs, quote, urlsplit
 
 import httpx
 
@@ -52,10 +53,100 @@ def _encode_query_value(value: str) -> str:
 
 
 def build_jobs_url(base_url: str, afk_run_id: str) -> str:
-    """Build the single read-only AWX job-list lookup URL for one run."""
+    """Build the initial read-only AWX job-list lookup URL for one run."""
     return "{}/api/v2/jobs/?afk_run_id={}".format(
         base_url, _encode_query_value(afk_run_id)
     )
+
+
+MAX_JOB_PAGES = 10
+MAX_JOB_RECORDS = 50
+_SHAPE_ERROR_DETAIL = "AWX returned an unexpected response shape."
+_PAGINATION_CAP_DETAIL = (
+    "AWX pagination exceeded the page or record limit; evidence is incomplete."
+)
+_PAGINATION_INCOMPLETE_DETAIL = (
+    "AWX pagination ended before all reported jobs were retrieved; "
+    "evidence is incomplete."
+)
+_UNSAFE_PAGINATION_DETAIL = "AWX returned an unsafe pagination link."
+_RUN_FILTER_PAGINATION_DETAIL = (
+    "AWX pagination link did not preserve the requested AFK run filter."
+)
+_MALFORMED_PAGINATION_DETAIL = "AWX returned malformed pagination data."
+_REPEATED_PAGINATION_DETAIL = "AWX pagination repeated a page link."
+
+
+def _origin_parts(parsed: Any) -> Optional[Tuple[str, str, int]]:
+    """Return a normalized (scheme, host, port) tuple for a parsed URL."""
+    try:
+        host = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        return None
+    scheme = parsed.scheme.lower()
+    if not host or scheme not in ("http", "https"):
+        return None
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    return scheme, host.lower(), port
+
+
+def _validate_jobs_next_url(
+    next_url: Any, base_url: str, afk_run_id: str
+) -> Tuple[Optional[str], Optional[str]]:
+    """Validate an AWX job-list next link before attaching credentials.
+
+    Returns ``(absolute_url, None)`` for a same-origin link on the configured
+    job-list endpoint that preserves the requested ``afk_run_id`` filter.
+    Otherwise returns ``(None, fixed_detail)`` without echoing the link.
+    """
+    if not isinstance(next_url, str):
+        return None, _MALFORMED_PAGINATION_DETAIL
+    raw = next_url.strip()
+    if not raw or any(
+        ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw
+    ):
+        return None, _MALFORMED_PAGINATION_DETAIL
+    if "\\" in raw:
+        return None, _UNSAFE_PAGINATION_DETAIL
+    try:
+        parsed = urlsplit(raw)
+        base = urlsplit(base_url)
+    except ValueError:
+        return None, _MALFORMED_PAGINATION_DETAIL
+    if parsed.username is not None or parsed.password is not None:
+        return None, _UNSAFE_PAGINATION_DETAIL
+    if "@" in parsed.netloc:
+        return None, _UNSAFE_PAGINATION_DETAIL
+    if parsed.fragment:
+        return None, _UNSAFE_PAGINATION_DETAIL
+    base_origin = _origin_parts(base)
+    if base_origin is None:
+        return None, _UNSAFE_PAGINATION_DETAIL
+    if parsed.scheme or parsed.netloc:
+        if _origin_parts(parsed) != base_origin:
+            return None, _UNSAFE_PAGINATION_DETAIL
+        absolute = raw
+    else:
+        if not raw.startswith("/") or raw.startswith("//"):
+            return None, _UNSAFE_PAGINATION_DETAIL
+        absolute = "{}://{}{}".format(base.scheme, base.netloc, raw)
+        try:
+            parsed = urlsplit(absolute)
+        except ValueError:
+            return None, _UNSAFE_PAGINATION_DETAIL
+    expected_path = base.path.rstrip("/") + "/api/v2/jobs/"
+    if parsed.path != expected_path:
+        return None, _UNSAFE_PAGINATION_DETAIL
+    try:
+        params = parse_qs(parsed.query, keep_blank_values=True)
+    except ValueError:
+        return None, _MALFORMED_PAGINATION_DETAIL
+    run_values = params.get("afk_run_id")
+    if run_values is None or len(run_values) != 1 or run_values[0] != afk_run_id:
+        return None, _RUN_FILTER_PAGINATION_DETAIL
+    return absolute, None
 
 
 def build_job_url(base_url: str, job_id: str) -> str:
@@ -316,27 +407,17 @@ def _map_awx_status(raw_status: Any) -> Tuple[str, Optional[str], Optional[str]]
     return "unknown", None, "unrecognized"
 
 
-def _map_wire_payload(
-    afk_run_id: str,
-    base_url: str,
-    payload: Any,
-    now: Callable[[], str],
-) -> AwxFetchResult:
-    if not isinstance(payload, dict):
-        return _failure("failed", "AWX returned an unexpected response shape.")
-    results = payload.get("results")
-    if not isinstance(results, list):
-        return _failure("failed", "AWX returned an unexpected response shape.")
-
-    seen_job_ids = set()
+def _validate_wire_results(
+    results: List[Any], seen_job_ids: Set[str]
+) -> Optional[str]:
     for item in results:
         if not isinstance(item, dict):
-            return _failure("failed", "AWX returned an unexpected response shape.")
+            return _SHAPE_ERROR_DETAIL
         job_id = _normalize_job_id(item.get("id"))
         if job_id is None:
-            return _failure("failed", "AWX returned an unexpected response shape.")
+            return _SHAPE_ERROR_DETAIL
         if job_id in seen_job_ids:
-            return _failure("failed", "AWX returned duplicate job identities.")
+            return "AWX returned duplicate job identities."
         seen_job_ids.add(job_id)
         for field_name in (
             "afk_run_id",
@@ -349,8 +430,35 @@ def _map_wire_payload(
         ):
             value = item.get(field_name)
             if value is not None and not isinstance(value, str):
-                return _failure("failed", "AWX returned an unexpected response shape.")
+                return _SHAPE_ERROR_DETAIL
+    return None
 
+
+def _map_wire_payload(
+    afk_run_id: str,
+    base_url: str,
+    payload: Any,
+    now: Callable[[], str],
+) -> AwxFetchResult:
+    if not isinstance(payload, dict):
+        return _failure("failed", _SHAPE_ERROR_DETAIL)
+    results = payload.get("results")
+    if not isinstance(results, list):
+        return _failure("failed", _SHAPE_ERROR_DETAIL)
+
+    seen_job_ids: Set[str] = set()
+    error_detail = _validate_wire_results(results, seen_job_ids)
+    if error_detail is not None:
+        return _failure("failed", error_detail)
+    return _map_wire_results(afk_run_id, base_url, results, now)
+
+
+def _map_wire_results(
+    afk_run_id: str,
+    base_url: str,
+    results: List[Any],
+    now: Callable[[], str],
+) -> AwxFetchResult:
     fallback_time = _safe_now(now)
     evidence: List[Dict[str, Any]] = []
     execution_bindings: List[Dict[str, Any]] = []
@@ -462,8 +570,67 @@ def _map_wire_payload(
     )
 
 
+@dataclass
+class _JobPagination:
+    """Bounded page accumulator for one baseline AWX job-list lookup."""
+
+    base_url: str
+    afk_run_id: str
+    results: List[Any] = field(default_factory=list)
+    seen_job_ids: Set[str] = field(default_factory=set)
+    visited_urls: Set[str] = field(default_factory=set)
+    page_number: int = 1
+    reported_count: Optional[int] = None
+
+    def add_page(
+        self, payload: Any
+    ) -> Tuple[Optional[str], Optional[AwxFetchResult]]:
+        if not isinstance(payload, dict):
+            return None, _failure("failed", _SHAPE_ERROR_DETAIL)
+        page_results = payload.get("results")
+        if not isinstance(page_results, list):
+            return None, _failure("failed", _SHAPE_ERROR_DETAIL)
+        count = payload.get("count")
+        if count is not None and (
+            isinstance(count, bool) or not isinstance(count, int) or count < 0
+        ):
+            return None, _failure("failed", _SHAPE_ERROR_DETAIL)
+        if count is not None:
+            self.reported_count = count
+        error_detail = _validate_wire_results(page_results, self.seen_job_ids)
+        if error_detail is not None:
+            return None, _failure("failed", error_detail)
+        if len(self.results) + len(page_results) > MAX_JOB_RECORDS:
+            return None, _failure("failed", _PAGINATION_CAP_DETAIL)
+        self.results.extend(page_results)
+        next_link = payload.get("next")
+        if next_link is None:
+            if (
+                self.reported_count is not None
+                and self.reported_count > len(self.results)
+            ):
+                return None, _failure("failed", _PAGINATION_INCOMPLETE_DETAIL)
+            return None, None
+        next_url, link_error = _validate_jobs_next_url(
+            next_link, self.base_url, self.afk_run_id
+        )
+        if link_error is not None:
+            logger.warning("AWX pagination link rejected")
+            return None, _failure("failed", link_error)
+        if self.page_number >= MAX_JOB_PAGES:
+            return None, _failure("failed", _PAGINATION_CAP_DETAIL)
+        if len(self.results) >= MAX_JOB_RECORDS:
+            return None, _failure("failed", _PAGINATION_CAP_DETAIL)
+        assert next_url is not None
+        if next_url in self.visited_urls:
+            return None, _failure("failed", _REPEATED_PAGINATION_DETAIL)
+        self.page_number += 1
+        self.visited_urls.add(next_url)
+        return next_url, None
+
+
 class AwxClient:
-    """HTTP client for one read-only AWX job lookup."""
+    """HTTP client for one read-only, bounded AWX job lookup."""
 
     def __init__(
         self,
@@ -482,21 +649,24 @@ class AwxClient:
             else self.config.timeout_seconds
         )
 
-    def _map_response(
-        self, response: httpx.Response, base_url: str, afk_run_id: str
-    ) -> AwxFetchResult:
+    def _decode_page(
+        self, response: httpx.Response, page_number: int
+    ) -> Tuple[Any, Optional[AwxFetchResult]]:
         status_code = response.status_code
         if status_code == 404:
-            return AwxFetchResult(
-                source_state={
-                    "source": "awx",
-                    "status": "answered_no_match",
-                    "detail": (
-                        "AWX reported that no job evidence matched the AFK run "
-                        "(HTTP 404)."
-                    ),
-                }
-            )
+            if page_number == 1:
+                return None, AwxFetchResult(
+                    source_state={
+                        "source": "awx",
+                        "status": "answered_no_match",
+                        "detail": (
+                            "AWX reported that no job evidence matched the AFK run "
+                            "(HTTP 404)."
+                        ),
+                    }
+                )
+            logger.warning("AWX pagination page returned HTTP 404")
+            return None, _failure("failed", "AWX returned HTTP 404.")
         if status_code in (401, 403):
             logger.warning(
                 "AWX rejected authentication or authorization (HTTP %s)",
@@ -507,16 +677,24 @@ class AwxClient:
                 if status_code == 401
                 else "AWX refused the request (HTTP 403)."
             )
-            return _failure("failed", detail)
+            return None, _failure("failed", detail)
         if status_code != 200:
             logger.warning("AWX returned non-success HTTP status %s", status_code)
-            return _failure("failed", "AWX returned HTTP {}.".format(status_code))
+            return None, _failure("failed", "AWX returned HTTP {}.".format(status_code))
         try:
             payload = response.json()
         except (ValueError, UnicodeDecodeError):
-            return _failure(
+            return None, _failure(
                 "failed", "AWX returned a response that was not valid JSON."
             )
+        return payload, None
+
+    def _map_response(
+        self, response: httpx.Response, base_url: str, afk_run_id: str
+    ) -> AwxFetchResult:
+        payload, error = self._decode_page(response, 1)
+        if error is not None:
+            return error
         return _map_wire_payload(afk_run_id, base_url, payload, self._now)
 
     def fetch_run(
@@ -540,6 +718,8 @@ class AwxClient:
             "Authorization": "Bearer {}".format(self.config.token),
             "Accept": "application/json",
         }
+        pagination = _JobPagination(base_url=base_url, afk_run_id=afk_run_id)
+        pagination.visited_urls.add(url)
         try:
             with httpx.Client(
                 transport=self._transport,
@@ -547,7 +727,29 @@ class AwxClient:
                 follow_redirects=False,
                 trust_env=False,
             ) as http_client:
-                response = http_client.get(url, headers=headers)
+                while True:
+                    page_timeout = resolve_timeout(self._timeout_seconds, budget)
+                    if page_timeout is None:
+                        logger.warning(
+                            "AWX request skipped: request deadline exceeded"
+                        )
+                        return _failure("timed_out", "AWX request timed out.")
+                    response = http_client.get(
+                        url,
+                        headers=headers,
+                        timeout=httpx.Timeout(float(page_timeout)),
+                    )
+                    payload, error = self._decode_page(
+                        response, pagination.page_number
+                    )
+                    if error is not None:
+                        return error
+                    next_url, error = pagination.add_page(payload)
+                    if error is not None:
+                        return error
+                    if next_url is None:
+                        break
+                    url = next_url
         except httpx.TimeoutException:
             logger.warning("AWX request timed out")
             return _failure("timed_out", "AWX request timed out.")
@@ -557,7 +759,9 @@ class AwxClient:
         except Exception:
             logger.warning("AWX request failed unexpectedly")
             return _failure("failed", "AWX request failed.")
-        return self._map_response(response, base_url, afk_run_id)
+        return _map_wire_results(
+            afk_run_id, base_url, pagination.results, self._now
+        )
 
     async def fetch_run_async(
         self, afk_run_id: str, *, budget: Optional[RequestBudget] = None
@@ -580,33 +784,53 @@ class AwxClient:
             "Authorization": "Bearer {}".format(self.config.token),
             "Accept": "application/json",
         }
+        pagination = _JobPagination(base_url=base_url, afk_run_id=afk_run_id)
+        pagination.visited_urls.add(url)
 
-        async def _send() -> httpx.Response:
+        async def _send(request_url: str, request_timeout: float) -> httpx.Response:
             async with httpx.AsyncClient(
                 transport=self._transport,
-                timeout=httpx.Timeout(float(timeout_seconds)),
+                timeout=httpx.Timeout(float(request_timeout)),
                 follow_redirects=False,
                 trust_env=False,
             ) as http_client:
-                return await http_client.get(url, headers=headers)
+                return await http_client.get(request_url, headers=headers)
 
-        try:
-            response = await asyncio.wait_for(_send(), timeout=timeout_seconds)
-        except asyncio.TimeoutError:
-            logger.warning("AWX request timed out")
-            return _failure("timed_out", "AWX request timed out.")
-        except httpx.TimeoutException:
-            logger.warning("AWX request timed out")
-            return _failure("timed_out", "AWX request timed out.")
-        except httpx.RequestError:
-            logger.warning("AWX request failed before a response was received")
-            return _failure("unavailable", "AWX could not be reached.")
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.warning("AWX request failed unexpectedly")
-            return _failure("failed", "AWX request failed.")
-        return self._map_response(response, base_url, afk_run_id)
+        while True:
+            page_timeout = resolve_timeout(self._timeout_seconds, budget)
+            if page_timeout is None:
+                logger.warning("AWX request skipped: request deadline exceeded")
+                return _failure("timed_out", "AWX request timed out.")
+            try:
+                response = await asyncio.wait_for(
+                    _send(url, page_timeout), timeout=page_timeout
+                )
+            except asyncio.TimeoutError:
+                logger.warning("AWX request timed out")
+                return _failure("timed_out", "AWX request timed out.")
+            except httpx.TimeoutException:
+                logger.warning("AWX request timed out")
+                return _failure("timed_out", "AWX request timed out.")
+            except httpx.RequestError:
+                logger.warning("AWX request failed before a response was received")
+                return _failure("unavailable", "AWX could not be reached.")
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.warning("AWX request failed unexpectedly")
+                return _failure("failed", "AWX request failed.")
+            payload, error = self._decode_page(response, pagination.page_number)
+            if error is not None:
+                return error
+            next_url, error = pagination.add_page(payload)
+            if error is not None:
+                return error
+            if next_url is None:
+                break
+            url = next_url
+        return _map_wire_results(
+            afk_run_id, base_url, pagination.results, self._now
+        )
 
     async def _inspection_request_json(
         self,

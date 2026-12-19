@@ -52,7 +52,10 @@ model is configured. Gateway and AWX baseline lookups run as bounded
 `asyncio` tasks while the service waits with
 `asyncio.wait(..., timeout=budget.remaining_seconds())`, and each client
 derives its `httpx` timeout and `asyncio.wait_for` bound from the same
-remaining budget. When an investigation model is configured, each supplemental
+remaining budget. Baseline AWX pagination re-resolves the remaining-budget
+timeout before every page request; an expired budget before or between pages
+stops pagination and reports `timed_out` without partial page evidence. When an
+investigation model is configured, each supplemental
 inspection tool launch is bounded by
 `asyncio.wait_for(..., timeout=remaining)` using the smaller of the shared
 budget and the 180-second graph hard cap. When the shared deadline expires:
@@ -65,8 +68,11 @@ budget and the 180-second graph hard cap. When the shared deadline expires:
 
 Synchronous injected clients and models are run in daemon threads so a hanging
 test client or model can be abandoned at the deadline without blocking response
-delivery or process shutdown. No retries are issued, so retries cannot extend
-the budget. An already-expired budget skips new source requests and reports
+delivery or process shutdown. No retries are issued and redirects are not
+followed, so neither can extend the budget; baseline AWX pagination only
+follows validated same-origin job-list next pages within the documented
+page/record caps (`MAX_JOB_PAGES` `10`, `MAX_JOB_RECORDS` `50`) and the same
+shared deadline. An already-expired budget skips new source requests and reports
 those sources as `timed_out` (and the graph marks its summary unavailable with
 `deadline_exceeded`).
 
