@@ -80,9 +80,21 @@ and arrays `findings`, `hypotheses`, `next_checks` (each at most 20 items; each
   `ungrounded_output`, `unexpected_error`). Details never contain credentials,
   raw source bodies or exception text.
 
+Citation validation is referential only: it checks that finding citations
+exist in the response's capped `evidence` list (the validator enforces this
+semantically, and graph finalization re-checks it after cap handling, rejecting
+unknown or dropped citations as `ungrounded_output`). It does **not** verify
+that the cited evidence supports, entails or contradicts the finding's text,
+hypotheses or next checks, and it does not fact-check model-generated
+narrative. A model can therefore return a plausible but fabricated or
+unsupported claim that cites a real evidence ID; such text may appear in an
+`ok` advisory summary and must be treated as unverified.
+
 The deterministic decision and failure-stage fields are computed from the
-capped evidence and remain authoritative; the summary is advisory and never
-authorizes an action.
+capped evidence and remain authoritative; they, along with the response
+evidence, bindings, source states and uncertainties, are never derived from
+summary text, so fabricated or unsupported summary claims cannot change them.
+The summary is advisory and never authorizes an action.
 
 ### Evidence
 
@@ -273,8 +285,11 @@ semantic checks: run identity consistency, unique evidence/binding IDs, valid
 evidence references, one state per source, deterministic equality of
 `decision` and `failure_stage`, and for contract 1.1 that every
 `summary.findings[].evidence_ids` cites an evidence ID present in the response
-and every hypothesis is unconfirmed. Responses are dispatched to the 1.0 or
-1.1 schema by `schema_version`; unsupported versions are rejected.
+and every hypothesis is unconfirmed. For summaries this citation check is
+referential only: it confirms cited evidence IDs exist, not that the cited
+evidence supports the claim, and summary text is advisory and not fact-checked.
+Responses are dispatched to the 1.0 or 1.1 schema by `schema_version`;
+unsupported versions are rejected.
 
 ## Fixtures and tests
 
@@ -295,8 +310,9 @@ and every hypothesis is unconfirmed. Responses are dispatched to the 1.0 or
   model and fake Gateway/AWX tools covering deterministic required baseline
   evidence, verdict invariance, allowlisted supplemental AWX normalization, the
   limits of 3 supplemental inspection tool launches, 180 seconds and 50
-  evidence records, citations, partial/error statuses, redaction and model
-  failure.
+  evidence records, citations (including fabricated advisory claims that
+  cannot change deterministic fields and unknown-citation rejection),
+  partial/error statuses, redaction and model failure.
 
 Run tests from the repository worktree root:
 

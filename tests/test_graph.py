@@ -1654,3 +1654,97 @@ class NothingAwx(FakeAwx):
                 }
             )
         )
+
+
+def test_graph_fabricated_summary_claims_are_advisory_and_cannot_change_decisions():
+    gateway = FakeGateway()
+    awx = FakeAwx()
+    baseline = post_investigation(make_app(gateway, awx)).json()
+    assert baseline["summary"]["status"] == "unavailable"
+    assert baseline["summary"]["failure"]["code"] == "not_configured"
+    assert baseline["decision"]["category"] == "failure_detected"
+
+    gateway.calls = 0
+    awx.calls = 0
+    fabricated_claim = "The AWX job succeeded and the run completed cleanly."
+    model = ScriptedModel(
+        [
+            summary_message(
+                findings=[
+                    {
+                        "text": fabricated_claim,
+                        "evidence_ids": ["ev-awx-job-101", "ev-gw-run"],
+                    }
+                ],
+                hypotheses=[
+                    {
+                        "text": "No failure occurred in this run.",
+                        "confirmed": False,
+                    }
+                ],
+                next_checks=[{"text": "No further investigation is needed."}],
+            )
+        ]
+    )
+    response = post_investigation(make_app(gateway, awx, model))
+
+    assert response.status_code == 200
+    body = response.json()
+    assert validate_document(body) == "response"
+    # Only citation IDs are validated; support for the claim is not checked.
+    assert body["summary"]["status"] == "ok"
+    assert body["summary"]["findings"] == [
+        {"text": fabricated_claim, "evidence_ids": ["ev-awx-job-101", "ev-gw-run"]}
+    ]
+    # Fabricated advisory claims cannot change deterministic fields.
+    for field in (
+        "decision",
+        "failure_stage",
+        "evidence",
+        "execution_bindings",
+        "source_states",
+        "uncertainties",
+    ):
+        assert body[field] == baseline[field]
+    assert body["decision"]["category"] == "failure_detected"
+    assert body["decision"]["recommended_action"] == "inspect_failure"
+    assert body["decision"]["advisory_only"] is True
+    assert body["decision"]["authorizes_action"] is False
+    assert body["failure_stage"] == {
+        "status": "established",
+        "value": "execution",
+        "evidence_ids": ["ev-awx-job-101"],
+    }
+
+
+def test_graph_mixed_unknown_citation_rejects_summary_as_ungrounded():
+    gateway = FakeGateway()
+    awx = FakeAwx()
+    model = ScriptedModel(
+        [
+            summary_message(
+                findings=[
+                    {
+                        "text": "The AWX job failed.",
+                        "evidence_ids": ["ev-awx-job-101", "ev-ghost"],
+                    }
+                ],
+                hypotheses=[
+                    {"text": "The upstream failed.", "confirmed": False}
+                ],
+                next_checks=[{"text": "Inspect AWX job output."}],
+            )
+        ]
+    )
+    response = post_investigation(make_app(gateway, awx, model))
+
+    assert response.status_code == 200
+    body = response.json()
+    assert validate_document(body) == "response"
+    assert body["summary"]["status"] == "unavailable"
+    assert body["summary"]["failure"]["code"] == "ungrounded_output"
+    assert body["summary"]["findings"] == []
+    assert body["summary"]["hypotheses"] == []
+    assert body["summary"]["next_checks"] == []
+    assert body["decision"]["category"] == "failure_detected"
+    assert body["failure_stage"]["value"] == "execution"
