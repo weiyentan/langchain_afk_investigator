@@ -26,7 +26,7 @@ Optional source-linked **evidence** gathered through allowlisted, read-only AWX 
 A per-request, in-memory LangGraph loop that runs after required baseline **evidence** is collected, may request allowlisted read-only supplemental AWX inspections within fixed call, record and deadline limits, and drafts a **structured summary**. It keeps no cross-request state and never authorizes an action.
 
 **Structured summary**:
-The advisory, versioned part of an **Investigation** response that separates findings (each citing evidence IDs present in the response), explicitly unconfirmed hypotheses, and read-only next checks. It never determines the **decision category** or **failure stage**.
+The advisory, versioned part of an **Investigation** response that separates findings (each citing evidence IDs present in the response), explicitly unconfirmed hypotheses, and read-only next checks. Citation validation is referential only: cited evidence IDs must exist in the response, but claim-evidence support and factual accuracy are not verified. It never determines the **decision category** or **failure stage**.
 
 **Evidence**:
 A source-linked fact about an **AFK run** or **execution**, including its identity and time.

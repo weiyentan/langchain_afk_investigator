@@ -163,7 +163,9 @@ semantic-version tags or moves `latest`. It triggers on all tag pushes
 (`tags: ["**"]`) rather than only `v*` tags, so every tag push enters
 validation and malformed, pre-release or out-of-scope tags fail with a clear
 validation error before any build, publish or promotion job can run. Release
-runs serialize per tag with `cancel-in-progress: false`.
+builds serialize per tag with `cancel-in-progress: false`; `latest` promotion
+is additionally serialized repository-wide (see below) while builds for
+different tags still run concurrently.
 
 ### Tag validation and main ancestry
 
@@ -192,11 +194,13 @@ The `validate` job runs first with `permissions: contents: read`:
 The `build-test-publish` job needs `validate`, so malformed or off-main tags
 never reach it. It grants `contents: read` and `packages: write` and calls the
 shared `.github/workflows/container-build-test.yml` with `publish: true`,
-`ref` and `revision` both set to `${{ github.sha }}`, and `tags` set to
+`ref` and `revision` both set to `${{ github.sha }}`, `version` set to
+`${{ github.ref_name }}`, and `tags` set to
 `ghcr.io/${{ github.repository }}:${{ github.ref_name }}`. The shared workflow
 runs the repository tests, local image build and container smoke check before
-the immutability guard and push, publishes only the stable versioned tag
-(never `latest`) from the same smoke-tested local image, and exposes the
+the immutability guard and push, records the release version in the
+`org.opencontainers.image.version` label, publishes only the stable versioned
+tag (never `latest`) from the same smoke-tested local image, and exposes the
 published image digest as its workflow output.
 A failed test, build, smoke check, guard check or publish fails the job and
 prevents promotion.
@@ -207,10 +211,34 @@ The `promote-latest` job needs `build-test-publish` and runs only after that
 job succeeds. It has only `permissions: packages: write`, logs in to `ghcr.io`
 with the built-in short-lived `${{ github.actor }}` / `${{ github.token }}`
 credentials (no personal access token or repository secret), and reads the
-published digest from `needs.build-test-publish.outputs.digest`. On an
-idempotent retry where the guard skipped republishing an already-published
+published digest from `needs.build-test-publish.outputs.digest`. Promotions
+from different release tags serialize in a job-level `concurrency` group
+keyed repository-wide
+(`release-promote-latest-${{ github.repository }}`, `cancel-in-progress:
+false`), so overlapping releases cannot race while updating `latest`; the
+per-tag workflow concurrency still lets independent release builds proceed in
+parallel.
+
+On an idempotent retry where the guard skipped republishing an already-published
 versioned tag, it resolves the digest of that versioned image. It verifies the
-versioned tag resolves to the expected digest, runs the digest-preserving copy
+versioned tag resolves to the expected digest, then verifies version ordering
+before changing `latest`:
+
+- If `latest` is absent, promotion proceeds (first release).
+- If `latest` already resolves to the same digest as the versioned image, the
+  rerun succeeds idempotently without recreating the tag.
+- Otherwise it inspects the existing `latest` image with
+  `docker buildx imagetools inspect --format '{{json .Image}}'` and reads its
+  `org.opencontainers.image.version` label. If the label is missing or
+  malformed, or inspection fails for a reason other than a strict absence
+  message, the job fails closed and leaves `latest` untouched.
+- Candidate and existing versions are compared using numeric
+  `vMAJOR.MINOR.PATCH` ordering. A candidate older than the existing `latest`
+  version fails nonzero without calling `imagetools create`, so an older
+  release finishing after a newer release cannot downgrade `latest`. An equal
+  version is allowed and remains idempotent.
+
+It then runs the digest-preserving copy
 `docker buildx imagetools create -t ghcr.io/<owner>/<repo>:latest
 --prefer-index=false ghcr.io/<owner>/<repo>@<digest>`, which copies the
 single-platform source manifest without wrapping it in a new manifest list,
@@ -263,12 +291,20 @@ DNS, connection, timeout/EOF and empty inspect errors.
   stable `vMAJOR.MINOR.PATCH` tags on commits reachable from `main`. The shared
   workflow then publishes only the versioned tag
   `ghcr.io/<owner>/<repo>:<tag>` after tests, local build, smoke check and the
-  immutability guard pass.
+  immutability guard pass, recording the tag in the
+  `org.opencontainers.image.version` label.
 - `latest` promotion: runs only after a successful release build and publish,
   with only `packages: write` and built-in `github.actor`/`github.token`
-  credentials. It uses `docker buildx imagetools create --prefer-index=false`
-  with the published digest so `latest` resolves to the exact same digest as
-  the versioned image.
+  credentials. Promotions across release tags serialize on the repository-wide
+  job concurrency group `release-promote-latest-${{ github.repository }}` with
+  `cancel-in-progress: false`. Before moving `latest`, the job compares the
+  candidate version against the existing `latest` image's
+  `org.opencontainers.image.version` label using numeric semver ordering,
+  refuses older versions (never downgrading `latest`), allows equal versions
+  and same-digest reruns idempotently, and fails closed if the existing version
+  cannot be determined. It then uses
+  `docker buildx imagetools create --prefer-index=false` with the published
+  digest so `latest` resolves to the exact same digest as the versioned image.
 - Never created or moved by PR builds, main-commit builds, failed checks,
   malformed tags or off-main tags: `latest` and semantic-version tags. `latest`
   appears only in the release promotion job.
@@ -290,6 +326,32 @@ environment variables, polls `GET http://127.0.0.1:<port>/healthz` until it
 returns HTTP 200 with JSON `{"status":"ok"}`, and fails nonzero on a wrong
 response or timeout. On failure it prints the container logs for diagnosis.
 An exit trap always force-removes the container.
+
+### Deployment configuration for API admission
+
+The image ships no credentials; configure admission at runtime through the
+orchestrator's secret/environment injection:
+
+- Set `AFK_API_AUTH_TOKEN` (from a secret store) to require
+  `Authorization: Bearer <token>` on `POST /v1/investigations`. Without it,
+  authentication is disabled with a warning for backward compatibility, so
+  production deployments must set it. Credentials are compared in constant
+  time, rejected with bounded HTTP 401 before body parsing or source/model work,
+  and never logged or echoed.
+- Tune `AFK_API_RATE_LIMIT_REQUESTS` (default `60`),
+  `AFK_API_RATE_LIMIT_WINDOW_SECONDS` (default `60`),
+  `AFK_API_MAX_CONCURRENT_REQUESTS` (default `4`) and
+  `AFK_API_QUEUE_TIMEOUT_SECONDS` (default `0`) to bound admission; excess
+  authorized requests get bounded HTTP 429 with `Retry-After`.
+- Keep `GET /healthz` unauthenticated and exempt from ingress rate limits for
+  liveness/readiness probes; the container smoke script only probes `/healthz`
+  and needs no credentials.
+- Place the service behind the existing trusted TLS-terminating ingress or
+  reverse proxy, forward `Authorization` without logging it, cap request body
+  size, and configure ingress rate/connection limits as defense in depth for
+  multi-worker or multi-replica deployments because application limits are per
+  process. Never pass credentials through Docker build args or image `ENV`
+  layers. See `docs/gateway-integration.md` and `README.md`.
 
 ## Out of scope
 

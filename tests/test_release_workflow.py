@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import re
 import subprocess
@@ -225,6 +226,142 @@ def _run_text(job: dict) -> str:
     )
 
 
+def _install_fake_promote_docker(tmp_path: Path) -> tuple[Path, Path, Path]:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    registry_dir = tmp_path / "registry"
+    registry_dir.mkdir()
+    calls_path = tmp_path / "docker-calls.txt"
+    fake_docker = bin_dir / "docker"
+    fake_docker.write_text(
+        """#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" >> "${FAKE_DOCKER_CALLS:?}"
+registry="${FAKE_REGISTRY_DIR:?}"
+if [[ "$1" == "buildx" && "$2" == "imagetools" && "$3" == "inspect" ]]; then
+  shift 3
+  format=""
+  ref=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --format) format="$2"; shift 2 ;;
+      --format=*) format="${1#*=}"; shift ;;
+      *) ref="$1"; shift ;;
+    esac
+  done
+  if [[ "$ref" == *":latest" ]]; then
+    if [[ ! -f "$registry/latest" ]]; then
+      echo "ERROR: ${ref}: not found" >&2
+      exit 1
+    fi
+    if [[ "$format" == *"json .Image"* ]]; then
+      cat "$registry/latest.image.json"
+    else
+      cat "$registry/latest"
+    fi
+  else
+    if [[ "$format" == *"json .Image"* ]]; then
+      cat "$registry/versioned.image.json"
+    else
+      cat "$registry/versioned"
+    fi
+  fi
+  exit 0
+fi
+if [[ "$1" == "buildx" && "$2" == "imagetools" && "$3" == "create" ]]; then
+  prefer_index=true
+  source=""
+  shift 3
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -t|--tag) shift 2 ;;
+      --prefer-index=true) prefer_index=true; shift ;;
+      --prefer-index=false) prefer_index=false; shift ;;
+      *) source="$1"; shift ;;
+    esac
+  done
+  source="${source#*@}"
+  if [[ "$prefer_index" == "true" ]]; then
+    printf '%s' "${FAKE_WRAPPED_DIGEST:?}" > "$registry/latest"
+  else
+    printf '%s' "$source" > "$registry/latest"
+  fi
+  if [[ -f "$registry/versioned.image.json" ]]; then
+    cp "$registry/versioned.image.json" "$registry/latest.image.json"
+  fi
+  exit 0
+fi
+echo "unexpected docker invocation: $*" >&2
+exit 1
+""",
+        encoding="utf-8",
+    )
+    fake_docker.chmod(0o755)
+    return bin_dir, registry_dir, calls_path
+
+
+def _write_image_version(registry_dir: Path, name: str, version: str | None) -> None:
+    labels = {}
+    if version is not None:
+        labels["org.opencontainers.image.version"] = version
+    payload = {
+        "architecture": "amd64",
+        "os": "linux",
+        "config": {"Labels": labels},
+    }
+    (registry_dir / f"{name}.image.json").write_text(
+        json.dumps(payload), encoding="utf-8"
+    )
+
+
+def _run_promote_shell(
+    tmp_path: Path,
+    *,
+    version_tag: str,
+    latest_digest: str | None = None,
+    latest_version: str | None = None,
+    source_digest: str | None = None,
+) -> tuple[subprocess.CompletedProcess[str], Path, Path]:
+    data = _load_yaml(RELEASE_WORKFLOW)
+    run = _run_text(data["jobs"]["promote-latest"])
+    source_digest = source_digest or "sha256:" + "a" * 64
+    bin_dir, registry_dir, calls_path = _install_fake_promote_docker(tmp_path)
+    (registry_dir / "versioned").write_text(source_digest, encoding="utf-8")
+    _write_image_version(registry_dir, "versioned", version_tag)
+    if latest_digest is not None:
+        (registry_dir / "latest").write_text(latest_digest, encoding="utf-8")
+        _write_image_version(registry_dir, "latest", latest_version)
+
+    env = os.environ.copy()
+    env.update(
+        {
+            "PATH": f"{bin_dir}:{env['PATH']}",
+            "SOURCE_DIGEST": source_digest,
+            "VERSION_TAG": version_tag,
+            "IMAGE_REPOSITORY": "ghcr.io/example/app",
+            "FAKE_REGISTRY_DIR": str(registry_dir),
+            "FAKE_DOCKER_CALLS": str(calls_path),
+            "FAKE_WRAPPED_DIGEST": "sha256:" + "b" * 64,
+        }
+    )
+    result = subprocess.run(
+        ["bash", "-c", run],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    return result, registry_dir, calls_path
+
+
+def _create_calls(calls_path: Path) -> list[str]:
+    return [
+        line
+        for line in calls_path.read_text(encoding="utf-8").splitlines()
+        if "imagetools create" in line
+    ]
+
+
 def test_release_workflow_triggers_on_all_tag_pushes_only():
     data = _load_yaml(RELEASE_WORKFLOW)
     triggers = _triggers(data)
@@ -337,6 +474,7 @@ def test_release_build_job_reuses_shared_workflow_for_versioned_image_only():
     assert with_.get("ref") == "${{ github.sha }}"
     assert with_.get("revision") == "${{ github.sha }}"
     assert with_.get("publish") is True
+    assert with_.get("version") == "${{ github.ref_name }}"
     assert with_.get("tags") == (
         "ghcr.io/${{ github.repository }}:${{ github.ref_name }}"
     )
@@ -395,72 +533,11 @@ def test_release_promote_job_moves_latest_to_exact_release_digest():
 def test_release_promote_preserves_source_digest_for_single_platform_image(
     tmp_path,
 ):
-    data = _load_yaml(RELEASE_WORKFLOW)
-    run = _run_text(data["jobs"]["promote-latest"])
     source_digest = "sha256:" + "a" * 64
-    wrapped_digest = "sha256:" + "b" * 64
-
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    registry_dir = tmp_path / "registry"
-    registry_dir.mkdir()
-    (registry_dir / "versioned").write_text(source_digest, encoding="utf-8")
-    calls_path = tmp_path / "docker-calls.txt"
-    fake_docker = bin_dir / "docker"
-    fake_docker.write_text(
-        """#!/usr/bin/env bash
-set -euo pipefail
-printf '%s\n' "$*" >> "${FAKE_DOCKER_CALLS:?}"
-if [[ "$1" == "buildx" && "$2" == "imagetools" && "$3" == "inspect" ]]; then
-  ref="${@: -1}"
-  if [[ "$ref" == *":latest" ]]; then
-    cat "${FAKE_REGISTRY_DIR:?}/latest"
-  else
-    cat "${FAKE_REGISTRY_DIR:?}/versioned"
-  fi
-  exit 0
-fi
-if [[ "$1" == "buildx" && "$2" == "imagetools" && "$3" == "create" ]]; then
-  prefer_index=true
-  for arg in "$@"; do
-    if [[ "$arg" == "--prefer-index=false" ]]; then
-      prefer_index=false
-    fi
-  done
-  source="${@: -1}"
-  source="${source#*@}"
-  if [[ "$prefer_index" == "true" ]]; then
-    printf '%s' "${FAKE_WRAPPED_DIGEST:?}" > "${FAKE_REGISTRY_DIR:?}/latest"
-  else
-    printf '%s' "$source" > "${FAKE_REGISTRY_DIR:?}/latest"
-  fi
-  exit 0
-fi
-echo "unexpected docker invocation: $*" >&2
-exit 1
-""",
-        encoding="utf-8",
-    )
-    fake_docker.chmod(0o755)
-
-    env = os.environ.copy()
-    env.update(
-        {
-            "PATH": f"{bin_dir}:{env['PATH']}",
-            "SOURCE_DIGEST": source_digest,
-            "VERSION_TAG": "v1.2.3",
-            "IMAGE_REPOSITORY": "ghcr.io/example/app",
-            "FAKE_REGISTRY_DIR": str(registry_dir),
-            "FAKE_DOCKER_CALLS": str(calls_path),
-            "FAKE_WRAPPED_DIGEST": wrapped_digest,
-        }
-    )
-    result = subprocess.run(
-        ["bash", "-c", run],
-        capture_output=True,
-        text=True,
-        env=env,
-        check=False,
+    result, registry_dir, calls_path = _run_promote_shell(
+        tmp_path,
+        version_tag="v1.2.3",
+        source_digest=source_digest,
     )
     output = result.stdout + result.stderr
     assert result.returncode == 0, output
@@ -469,14 +546,135 @@ exit 1
     ) == source_digest
     assert source_digest in result.stdout
 
-    create_calls = [
-        line
-        for line in calls_path.read_text(encoding="utf-8").splitlines()
-        if "imagetools create" in line
-    ]
+    create_calls = _create_calls(calls_path)
     assert len(create_calls) == 1
     assert "--prefer-index=false" in create_calls[0]
     assert f"@{source_digest}" in create_calls[0]
+
+
+def test_release_promote_job_serializes_latest_promotion_across_release_tags():
+    data = _load_yaml(RELEASE_WORKFLOW)
+    job = data["jobs"]["promote-latest"]
+    concurrency = job.get("concurrency")
+    assert isinstance(concurrency, dict)
+    group = str(concurrency.get("group", ""))
+    assert "github.repository" in group
+    assert "github.ref_name" not in group
+    assert "github.sha" not in group
+    assert concurrency.get("cancel-in-progress") is False
+
+    workflow_concurrency = data.get("concurrency")
+    assert isinstance(workflow_concurrency, dict)
+    assert "github.ref_name" in str(workflow_concurrency.get("group", ""))
+    assert workflow_concurrency.get("cancel-in-progress") is False
+
+
+def test_release_promotion_first_release_with_absent_latest_succeeds(tmp_path):
+    source_digest = "sha256:" + "a" * 64
+    result, registry_dir, calls_path = _run_promote_shell(
+        tmp_path,
+        version_tag="v0.1.0",
+        source_digest=source_digest,
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    assert (registry_dir / "latest").read_text(
+        encoding="utf-8"
+    ) == source_digest
+    assert len(_create_calls(calls_path)) == 1
+
+
+def test_release_promotion_moves_latest_forward_to_newer_version(tmp_path):
+    old_digest = "sha256:" + "c" * 64
+    new_digest = "sha256:" + "a" * 64
+    result, registry_dir, calls_path = _run_promote_shell(
+        tmp_path,
+        version_tag="v1.10.0",
+        source_digest=new_digest,
+        latest_digest=old_digest,
+        latest_version="v1.9.0",
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    assert (registry_dir / "latest").read_text(
+        encoding="utf-8"
+    ) == new_digest
+    assert len(_create_calls(calls_path)) == 1
+
+
+def test_release_promotion_refuses_older_version_than_existing_latest(tmp_path):
+    newer_digest = "sha256:" + "c" * 64
+    older_digest = "sha256:" + "a" * 64
+    result, registry_dir, calls_path = _run_promote_shell(
+        tmp_path,
+        version_tag="v1.9.0",
+        source_digest=older_digest,
+        latest_digest=newer_digest,
+        latest_version="v2.0.0",
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode != 0
+    assert "newer than" in output
+    assert "v2.0.0" in output
+    assert "v1.9.0" in output
+    assert (registry_dir / "latest").read_text(
+        encoding="utf-8"
+    ) == newer_digest
+    assert _create_calls(calls_path) == []
+
+
+def test_release_promotion_rerun_same_digest_is_idempotent(tmp_path):
+    digest = "sha256:" + "a" * 64
+    result, registry_dir, calls_path = _run_promote_shell(
+        tmp_path,
+        version_tag="v1.2.3",
+        source_digest=digest,
+        latest_digest=digest,
+        latest_version="v1.2.3",
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    assert (registry_dir / "latest").read_text(encoding="utf-8") == digest
+    assert _create_calls(calls_path) == []
+
+
+def test_release_promotion_equal_version_label_is_allowed(tmp_path):
+    old_digest = "sha256:" + "c" * 64
+    new_digest = "sha256:" + "a" * 64
+    result, registry_dir, calls_path = _run_promote_shell(
+        tmp_path,
+        version_tag="v1.2.3",
+        source_digest=new_digest,
+        latest_digest=old_digest,
+        latest_version="v1.2.3",
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    assert (registry_dir / "latest").read_text(
+        encoding="utf-8"
+    ) == new_digest
+    assert len(_create_calls(calls_path)) == 1
+
+
+def test_release_promotion_refuses_existing_latest_without_version_label(
+    tmp_path,
+):
+    old_digest = "sha256:" + "c" * 64
+    new_digest = "sha256:" + "a" * 64
+    result, registry_dir, calls_path = _run_promote_shell(
+        tmp_path,
+        version_tag="v1.2.3",
+        source_digest=new_digest,
+        latest_digest=old_digest,
+        latest_version=None,
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode != 0
+    assert "org.opencontainers.image.version" in output
+    assert (registry_dir / "latest").read_text(
+        encoding="utf-8"
+    ) == old_digest
+    assert _create_calls(calls_path) == []
 
 
 def test_release_workflow_has_least_privilege_and_builtin_token_only():

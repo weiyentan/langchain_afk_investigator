@@ -13,6 +13,11 @@ on:
         required: false
         type: string
         default: ${{ github.sha }}
+      version:
+        description: Version recorded in the OCI image version label
+        required: false
+        type: string
+        default: ""
       publish:
         description: Publish the tested image to the requested registry tags
         required: false
@@ -41,6 +46,7 @@ jobs:
       image_tags: ${{ steps.guard.outputs.push_tags }}
     env:
       IMAGE_REVISION: ${{ inputs.revision }}
+      IMAGE_VERSION: ${{ inputs.version }}
       IMAGE_SOURCE: ${{ github.server_url }}/${{ github.repository }}
     steps:
       - name: Check out requested ref
@@ -63,9 +69,14 @@ jobs:
 
       - name: Build container image locally
         run: |
+          version_label=()
+          if [[ -n "${IMAGE_VERSION:-}" ]]; then
+            version_label=(--label "org.opencontainers.image.version=${IMAGE_VERSION}")
+          fi
           docker build --file Dockerfile --tag afk-investigator:ci \
             --label "org.opencontainers.image.revision=${IMAGE_REVISION}" \
             --label "org.opencontainers.image.source=${IMAGE_SOURCE}" \
+            "${version_label[@]}" \
             .
 
       - name: Run container smoke check

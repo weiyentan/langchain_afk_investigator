@@ -133,6 +133,8 @@ def test_reusable_workflow_declares_callable_inputs_and_outputs():
     assert inputs["ref"]["default"] == "${{ github.sha }}"
     assert inputs["revision"]["type"] == "string"
     assert inputs["revision"]["default"] == "${{ github.sha }}"
+    assert inputs["version"]["type"] == "string"
+    assert inputs["version"]["default"] == ""
 
     outputs = call["outputs"]
     assert "digest" in outputs
@@ -174,6 +176,7 @@ def test_reusable_workflow_runs_tests_build_and_smoke_before_guarded_publish():
     job = next(iter(data["jobs"].values()))
     env = job.get("env", {})
     assert env.get("IMAGE_REVISION") == "${{ inputs.revision }}"
+    assert env.get("IMAGE_VERSION") == "${{ inputs.version }}"
     assert "github.repository" in str(env.get("IMAGE_SOURCE", ""))
 
     run = _run_text(data)
@@ -262,6 +265,7 @@ def test_reusable_workflow_runs_tests_build_and_smoke_before_guarded_publish():
     build_run = str(build_step.get("run", ""))
     assert "org.opencontainers.image.revision=${IMAGE_REVISION}" in build_run
     assert "org.opencontainers.image.source=${IMAGE_SOURCE}" in build_run
+    assert "org.opencontainers.image.version=${IMAGE_VERSION}" in build_run
 
     for step in steps[login_index:]:
         if "if" in step:

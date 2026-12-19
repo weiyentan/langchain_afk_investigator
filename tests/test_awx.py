@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from pathlib import Path
@@ -8,11 +9,14 @@ from typing import Any, Callable, Dict, List
 import httpx
 
 from afk_investigator.awx import (
+    MAX_JOB_PAGES,
+    MAX_JOB_RECORDS,
     AwxClient,
     AwxConfig,
     build_job_url,
     build_jobs_url,
 )
+from afk_investigator.budget import RequestBudget
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "awx"
 RUN_ID = "run-2026-001"
@@ -393,3 +397,324 @@ def test_awx_client_fails_closed_on_http_transport_and_shape_errors(caplog):
             assert TOKEN not in repr(result)
     assert TOKEN not in caplog.text
     assert "bad token" not in caplog.text
+
+
+def page_payload(results, *, next_link=None, count=None):
+    payload = {
+        "count": len(results) if count is None else count,
+        "results": results,
+    }
+    if next_link is not None:
+        payload["next"] = next_link
+    return payload
+
+
+def job(job_id, *, status="successful", run_id=RUN_ID, execution_id=None):
+    return {
+        "id": job_id,
+        "status": status,
+        "afk_run_id": run_id,
+        "execution_id": execution_id or "exec-{}".format(job_id),
+    }
+
+
+def page_two_url():
+    return BASE + "/api/v2/jobs/?afk_run_id={}&page=2".format(RUN_ID)
+
+
+def test_awx_client_follows_pagination_and_reports_later_page_failure():
+    seen: List[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if request.url.params.get("page") == "2":
+            return httpx.Response(
+                200,
+                json=page_payload(
+                    [
+                        job("job-102", status="failed", execution_id="exec-2"),
+                        job(
+                            "job-foreign",
+                            status="failed",
+                            run_id="other-run",
+                            execution_id="exec-x",
+                        ),
+                    ],
+                    count=3,
+                ),
+            )
+        return httpx.Response(
+            200,
+            json=page_payload(
+                [job("job-101", status="successful", execution_id="exec-1")],
+                next_link=page_two_url(),
+                count=3,
+            ),
+        )
+
+    result = fetch(handler)
+
+    assert len(seen) == 2
+    assert [request.url.path for request in seen] == [
+        "/api/v2/jobs/",
+        "/api/v2/jobs/",
+    ]
+    assert all(request.url.params["afk_run_id"] == RUN_ID for request in seen)
+    assert seen[1].url.params["page"] == "2"
+    assert all(
+        request.headers["authorization"] == "Bearer {}".format(TOKEN)
+        for request in seen
+    )
+    assert result.source_state == {"source": "awx", "status": "answered_with_match"}
+    evidence = {item["evidence_id"]: item for item in result.evidence}
+    assert set(evidence) == {"ev-awx-job-job-101", "ev-awx-job-job-102"}
+    assert evidence["ev-awx-job-job-101"]["fact_value"] == "succeeded"
+    assert evidence["ev-awx-job-job-102"]["fact_value"] == "failed"
+    assert evidence["ev-awx-job-job-102"]["identity"]["execution_id"] == "exec-2"
+    assert "ev-awx-job-job-foreign" not in evidence
+    assert result.uncertainties == []
+    assert TOKEN not in repr(result)
+
+
+def test_awx_client_rejects_duplicate_job_across_pages():
+    seen: List[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if request.url.params.get("page") == "2":
+            return httpx.Response(200, json=page_payload([job("job-101")]))
+        return httpx.Response(
+            200, json=page_payload([job("job-101")], next_link=page_two_url())
+        )
+
+    result = fetch(handler)
+
+    assert len(seen) == 2
+    assert result.source_state == {
+        "source": "awx",
+        "status": "failed",
+        "detail": "AWX returned duplicate job identities.",
+    }
+    assert result.evidence == []
+    assert result.execution_bindings == []
+    assert result.uncertainties == []
+
+
+def test_awx_client_rejects_unsafe_next_links_without_sending_credentials():
+    unsafe_links = [
+        "https://evil.example.invalid/api/v2/jobs/?afk_run_id={}&page=2".format(RUN_ID),
+        "http://awx.example.invalid/api/v2/jobs/?afk_run_id={}&page=2".format(RUN_ID),
+        "https://awx.example.invalid:8443/api/v2/jobs/?afk_run_id={}&page=2".format(RUN_ID),
+        "https://user:secret@awx.example.invalid/api/v2/jobs/?afk_run_id={}&page=2".format(
+            RUN_ID
+        ),
+        BASE + "/api/v2/job_templates/?afk_run_id={}&page=2".format(RUN_ID),
+        BASE + "/api/v2/jobs/?afk_run_id=other-run&page=2",
+        BASE + "/api/v2/jobs/?page=2",
+        "//evil.example.invalid/api/v2/jobs/?afk_run_id={}&page=2".format(RUN_ID),
+        BASE + "/api/v2/jobs/../job_templates/?afk_run_id={}&page=2".format(RUN_ID),
+    ]
+    for link in unsafe_links:
+        calls: List[httpx.Request] = []
+
+        def handler(request: httpx.Request, link: str = link) -> httpx.Response:
+            calls.append(request)
+            return httpx.Response(
+                200,
+                json=page_payload([job("job-101")], next_link=link),
+            )
+
+        result = fetch(handler)
+
+        assert result.source_state["source"] == "awx", link
+        assert result.source_state["status"] == "failed", link
+        assert result.evidence == [], link
+        assert result.execution_bindings == [], link
+        assert result.uncertainties == [], link
+        assert len(calls) == 1, link
+        assert TOKEN not in repr(result)
+        assert "secret" not in repr(result)
+        assert link not in repr(result)
+
+
+def test_awx_client_fails_closed_on_malformed_next_link():
+    for bad_next in (123, "", ["url"], {"url": "x"}):
+        calls: List[httpx.Request] = []
+
+        def handler(request: httpx.Request, bad_next: Any = bad_next) -> httpx.Response:
+            calls.append(request)
+            payload = page_payload([job("job-101")])
+            payload["next"] = bad_next
+            return httpx.Response(200, json=payload)
+
+        result = fetch(handler)
+
+        assert result.source_state["status"] == "failed", bad_next
+        assert result.evidence == []
+        assert len(calls) == 1
+
+
+def test_awx_client_fails_closed_on_pagination_page_and_record_caps():
+    calls: List[httpx.Request] = []
+
+    def endless(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        page_number = len(calls)
+        return httpx.Response(
+            200,
+            json=page_payload(
+                [job("job-{}".format(page_number))],
+                next_link=BASE
+                + "/api/v2/jobs/?afk_run_id={}&page={}".format(
+                    RUN_ID, page_number + 1
+                ),
+            ),
+        )
+
+    page_capped = fetch(endless)
+    assert page_capped.source_state["status"] == "failed"
+    assert "incomplete" in page_capped.source_state["detail"]
+    assert page_capped.evidence == []
+    assert len(calls) == MAX_JOB_PAGES
+
+    record_calls: List[httpx.Request] = []
+
+    def too_many_records(request: httpx.Request) -> httpx.Response:
+        record_calls.append(request)
+        return httpx.Response(
+            200,
+            json=page_payload(
+                [job("job-{}".format(index)) for index in range(MAX_JOB_RECORDS + 1)]
+            ),
+        )
+
+    record_capped = fetch(too_many_records)
+    assert record_capped.source_state["status"] == "failed"
+    assert "incomplete" in record_capped.source_state["detail"]
+    assert record_capped.evidence == []
+    assert len(record_calls) == 1
+
+
+def test_awx_client_fails_closed_when_reported_count_is_not_retrieved():
+    result = fetch(
+        lambda request: httpx.Response(
+            200, json=page_payload([job("job-101")], count=2)
+        )
+    )
+    assert result.source_state["status"] == "failed"
+    assert "incomplete" in result.source_state["detail"]
+    assert result.evidence == []
+
+
+def test_awx_client_stops_pagination_when_shared_budget_expires_between_pages():
+    now = [100.0]
+    budget = RequestBudget(10.0, clock=lambda: now[0])
+    calls: List[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        if len(calls) == 1:
+            now[0] = 111.0
+            return httpx.Response(
+                200,
+                json=page_payload([job("job-101")], next_link=page_two_url()),
+            )
+        return httpx.Response(200, json=page_payload([job("job-102")]))
+
+    client = AwxClient(
+        AwxConfig(base_url=BASE, token=TOKEN),
+        transport=httpx.MockTransport(handler),
+        now=lambda: FIXED_NOW,
+    )
+    result = client.fetch_run(RUN_ID, budget=budget)
+
+    assert len(calls) == 1
+    assert result.source_state == {
+        "source": "awx",
+        "status": "timed_out",
+        "detail": "AWX request timed out.",
+    }
+    assert result.evidence == []
+
+
+def test_awx_client_reports_timeout_on_later_page():
+    calls: List[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        if len(calls) == 2:
+            raise httpx.ReadTimeout("timed out", request=request)
+        return httpx.Response(
+            200,
+            json=page_payload([job("job-101")], next_link=page_two_url()),
+        )
+
+    result = fetch(handler)
+
+    assert len(calls) == 2
+    assert result.source_state == {
+        "source": "awx",
+        "status": "timed_out",
+        "detail": "AWX request timed out.",
+    }
+    assert result.evidence == []
+
+
+def test_awx_client_fails_closed_when_later_page_errors():
+    for status_code, detail in (
+        (500, "AWX returned HTTP 500."),
+        (404, "AWX returned HTTP 404."),
+        (401, "AWX rejected the configured credentials (HTTP 401)."),
+    ):
+        calls: List[httpx.Request] = []
+
+        def handler(
+            request: httpx.Request,
+            status_code: int = status_code,
+        ) -> httpx.Response:
+            calls.append(request)
+            if len(calls) == 2:
+                return httpx.Response(status_code, json={"detail": TOKEN})
+            return httpx.Response(
+                200,
+                json=page_payload([job("job-101")], next_link=page_two_url()),
+            )
+
+        result = fetch(handler)
+
+        assert len(calls) == 2
+        assert result.source_state == {
+            "source": "awx",
+            "status": "failed",
+            "detail": detail,
+        }, detail
+        assert result.evidence == []
+        assert TOKEN not in repr(result)
+
+
+def test_awx_client_fetch_run_async_follows_pagination():
+    seen: List[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if request.url.params.get("page") == "2":
+            return httpx.Response(
+                200, json=page_payload([job("job-102", status="failed")])
+            )
+        return httpx.Response(
+            200,
+            json=page_payload([job("job-101")], next_link=page_two_url()),
+        )
+
+    client = AwxClient(
+        AwxConfig(base_url=BASE, token=TOKEN),
+        transport=httpx.MockTransport(handler),
+        now=lambda: FIXED_NOW,
+    )
+    result = asyncio.run(client.fetch_run_async(RUN_ID))
+
+    assert len(seen) == 2
+    assert result.source_state == {"source": "awx", "status": "answered_with_match"}
+    evidence = {item["evidence_id"]: item for item in result.evidence}
+    assert set(evidence) == {"ev-awx-job-job-101", "ev-awx-job-job-102"}
+    assert evidence["ev-awx-job-job-102"]["fact_value"] == "failed"

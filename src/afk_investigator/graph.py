@@ -279,6 +279,7 @@ def _observation_key(item: Mapping[str, Any]) -> Optional[Tuple[Any, ...]]:
         return None
     return (
         source,
+        _canonical_json(item.get("source_link")),
         identity.get("afk_run_id"),
         identity.get("execution_id"),
         fact_kind,
@@ -417,6 +418,40 @@ def _normalize_bindings(
             }
         )
     return entries
+
+
+def _conflicting_established_binding_evidence_ids(
+    bindings: List[Mapping[str, Any]],
+) -> Set[str]:
+    candidates: Dict[Tuple[str, str], Set[Tuple[Any, Any]]] = {}
+    refs_by_execution: Dict[Tuple[str, str], Set[str]] = {}
+    for item in bindings:
+        if item.get("status") != "established":
+            continue
+        run_id = item.get("afk_run_id")
+        execution_id = item.get("execution_id")
+        job_id = item.get("job_id")
+        session_id = item.get("session_id")
+        if not isinstance(run_id, str) or not run_id:
+            continue
+        if not isinstance(execution_id, str) or not execution_id:
+            continue
+        if job_id is not None and (not isinstance(job_id, str) or not job_id):
+            continue
+        if session_id is not None and (
+            not isinstance(session_id, str) or not session_id
+        ):
+            continue
+        key = (run_id, execution_id)
+        candidates.setdefault(key, set()).add((job_id, session_id))
+        for ref in item.get("evidence_ids", []) or []:
+            if isinstance(ref, str) and ref:
+                refs_by_execution.setdefault(key, set()).add(ref)
+    conflicting_refs: Set[str] = set()
+    for key, distinct_candidates in candidates.items():
+        if len(distinct_candidates) > 1:
+            conflicting_refs.update(refs_by_execution.get(key, set()))
+    return conflicting_refs
 
 
 def _reconcile_inspections(
@@ -576,6 +611,9 @@ def bound_evidence(
             for ref in binding.get("evidence_ids", []) or []:
                 if isinstance(ref, str) and ref:
                     critical_ids.add(ref)
+    critical_ids.update(
+        _conflicting_established_binding_evidence_ids(normalized_bindings)
+    )
 
     if len(unique) <= MAX_EVIDENCE_ITEMS:
         kept = unique

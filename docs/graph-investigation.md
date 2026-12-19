@@ -86,6 +86,12 @@ Every supplemental inspection uses a shared result envelope containing:
 - bounded, source-linked `evidence`;
 - `warnings`.
 
+The deterministic baseline AWX job-list lookup is separate from supplemental
+inspection: it follows only validated same-origin job-list `next` links within
+the shared request budget and the `MAX_JOB_PAGES` (`10`) / `MAX_JOB_RECORDS`
+(`50`) caps, and fails closed without partial evidence if a next link is unsafe
+or pagination is incomplete or times out.
+
 The AWX adapter launches only the approved read-only template, waits within the
 remaining shared request budget and the 180-second hard deadline, reads
 structured AWX job-event JSON, and deterministically normalizes expected task
@@ -137,6 +143,9 @@ recovery execution succeeds, and a later recovery is not confused with an
 earlier failure.
 
 Identical repeated observations are deduplicated to the freshest observation.
+Observation identity includes source identity and source link, so distinct AWX
+job bindings remain distinct even when they report identical status and
+conflicting bindings fail closed instead of collapsing to a clean outcome.
 Changed status across repeated observations, contradictory observations and
 duplicate evidence IDs with different content remain explicit (conflicting
 duplicate IDs are deterministically disambiguated rather than silently
@@ -145,11 +154,11 @@ failed execution.
 
 At the 50-record cap, unique evidence is retained deterministically and
 decision-critical baseline evidence (failed, timed-out, in-progress,
-non-established, failure-stage, malformed/unsupported or uncertainty-referenced
-facts) is preserved first; if more than 50 critical records exist the result
-fails closed with an explicit uncertainty. It is never silently dropped merely
-because supplemental evidence or non-critical records consumed the available
-slots.
+non-established, failure-stage, malformed/unsupported, conflicting established
+binding or uncertainty-referenced facts) is preserved first; if more than 50
+critical records exist the result fails closed with an explicit uncertainty. It
+is never silently dropped merely because supplemental evidence or non-critical
+records consumed the available slots.
 
 ## Limits and per-request state
 
@@ -159,7 +168,7 @@ slots.
 | Evidence records | At most 50 evidence records in the response. Inspection outputs are also independently capped (for example 50 activity records or redacted pod-log lines); decision-critical baseline evidence is preserved or explicit uncertainty is reported. |
 | Deadline | The shared request budget (60-second default) is created once at request acceptance and never reset. Each supplemental inspection tool launch is bounded by the 180-second graph hard deadline, so the effective deadline is the smaller of the remaining shared request budget and 180 seconds; the investigation can finish earlier. |
 | Per-request state | In-memory only: run ID, baseline and supplemental evidence, launch/deadline/record budgets, tool status, sanitized inspection envelopes and warnings, deterministic decision fields and the final summary. There is no checkpointer, persistent store or cross-request state. |
-| Structured summary | Contract version `"1"` keeps at most 20 findings, 20 hypotheses and 20 next checks; each `text` is non-empty and at most 2000 characters. |
+| Structured summary | Contract version `"1"` keeps at most 20 findings, 20 hypotheses and 20 next checks; each `text` is non-empty and at most 2000 characters. Citation validation checks only that cited IDs exist in the capped response; claim-evidence support and factual accuracy are not verified, and content remains advisory. |
 
 ## Failure handling and no-mutation boundary
 
@@ -187,9 +196,22 @@ data, sensitive command arguments or exception text.
 
 Summary output is advisory: findings cite evidence IDs present in the capped
 response, hypotheses are explicitly `confirmed: false`, and next checks are
-read-only. The existing guardrails continue to reject unknown citations,
+read-only. Citation checking is referential only: finalization re-checks
+findings after cap handling and rejects unknown or dropped citations as
+`ungrounded_output`, and the existing guardrails continue to reject
 credentials or secrets, action claims, malformed output, decision mismatches
 and unavailable summaries with fixed sanitized failure details.
+
+The service does not verify that cited evidence actually supports, entails or
+contradicts the finding text, does not check that hypotheses or next checks
+follow from the evidence, and does not fact-check narrative claims. A
+fabricated or contradicted claim that cites a real evidence ID can therefore
+appear in an `ok` advisory summary. This limitation is intentional: summary
+output is never an input to deterministic rules, so fabricated claims cannot
+change `decision.category`, `decision.recommended_action`, `failure_stage`,
+evidence, bindings, source states or uncertainty/conflict outcomes. Operators
+should verify summary claims against the cited evidence before relying on
+them.
 
 ## API entry point and contract compatibility
 
