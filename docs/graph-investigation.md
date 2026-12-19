@@ -143,6 +143,9 @@ recovery execution succeeds, and a later recovery is not confused with an
 earlier failure.
 
 Identical repeated observations are deduplicated to the freshest observation.
+Observation identity includes source identity and source link, so distinct AWX
+job bindings remain distinct even when they report identical status and
+conflicting bindings fail closed instead of collapsing to a clean outcome.
 Changed status across repeated observations, contradictory observations and
 duplicate evidence IDs with different content remain explicit (conflicting
 duplicate IDs are deterministically disambiguated rather than silently
@@ -151,11 +154,11 @@ failed execution.
 
 At the 50-record cap, unique evidence is retained deterministically and
 decision-critical baseline evidence (failed, timed-out, in-progress,
-non-established, failure-stage, malformed/unsupported or uncertainty-referenced
-facts) is preserved first; if more than 50 critical records exist the result
-fails closed with an explicit uncertainty. It is never silently dropped merely
-because supplemental evidence or non-critical records consumed the available
-slots.
+non-established, failure-stage, malformed/unsupported, conflicting established
+binding or uncertainty-referenced facts) is preserved first; if more than 50
+critical records exist the result fails closed with an explicit uncertainty. It
+is never silently dropped merely because supplemental evidence or non-critical
+records consumed the available slots.
 
 ## Limits and per-request state
 

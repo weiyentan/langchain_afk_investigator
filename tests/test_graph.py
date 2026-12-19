@@ -1160,6 +1160,206 @@ def test_issue19_identical_repeated_observations_dedupe_to_freshest():
     assert body["decision"]["category"] == "no_failure_detected"
 
 
+def test_issue25_distinct_equal_status_awx_jobs_preserve_bindings_and_conflict():
+    gateway = FakeGateway(
+        GatewayFetchResult(
+            source_state={"source": "gateway", "status": "answered_with_match"},
+            evidence=[make_evidence("ev-gw-run", "gateway", "run_status", "succeeded")],
+        )
+    )
+    job_101 = make_evidence(
+        "ev-awx-job-job-101",
+        "awx",
+        "execution_status",
+        "succeeded",
+        execution_id="exec-1",
+    )
+    job_101["source_link"] = "https://awx.example.invalid/api/v2/jobs/job-101/"
+    job_101["observed_at"] = "2026-12-18T03:36:50Z"
+    job_202 = make_evidence(
+        "ev-awx-job-job-202",
+        "awx",
+        "execution_status",
+        "succeeded",
+        execution_id="exec-1",
+    )
+    job_202["source_link"] = "https://awx.example.invalid/api/v2/jobs/job-202/"
+    job_202["observed_at"] = "2026-12-18T03:36:59Z"
+    awx = FakeAwx(
+        AwxFetchResult(
+            source_state={"source": "awx", "status": "answered_with_match"},
+            evidence=[job_101, job_202],
+            execution_bindings=[
+                {
+                    "binding_id": "awx-binding-job-101",
+                    "afk_run_id": RUN_ID,
+                    "execution_id": "exec-1",
+                    "job_id": "job-101",
+                    "session_id": None,
+                    "status": "established",
+                    "source": "awx",
+                    "source_link": job_101["source_link"],
+                    "evidence_ids": ["ev-awx-job-job-101"],
+                },
+                {
+                    "binding_id": "awx-binding-job-202",
+                    "afk_run_id": RUN_ID,
+                    "execution_id": "exec-1",
+                    "job_id": "job-202",
+                    "session_id": None,
+                    "status": "established",
+                    "source": "awx",
+                    "source_link": job_202["source_link"],
+                    "evidence_ids": ["ev-awx-job-job-202"],
+                },
+            ],
+        )
+    )
+    response = post_investigation(
+        make_app(gateway, awx, ScriptedModel([summary_message()]))
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert validate_document(body) == "response"
+    evidence_ids = {item["evidence_id"] for item in body["evidence"]}
+    assert {
+        "ev-gw-run",
+        "ev-awx-job-job-101",
+        "ev-awx-job-job-202",
+    } <= evidence_ids
+    bindings = {item["binding_id"]: item for item in body["execution_bindings"]}
+    assert bindings["awx-binding-job-101"]["evidence_ids"] == [
+        "ev-awx-job-job-101"
+    ]
+    assert bindings["awx-binding-job-202"]["evidence_ids"] == [
+        "ev-awx-job-job-202"
+    ]
+    assert body["decision"]["category"] == "conflicting_evidence"
+    assert body["decision"]["recommended_action"] == "manual_review"
+    assert body["decision"]["rule_id"] == "conflict.fail_closed"
+    assert body["failure_stage"]["status"] == "unknown"
+
+
+def test_issue25_exact_duplicate_job_observations_still_collapse_to_freshest():
+    job_link = "https://awx.example.invalid/api/v2/jobs/job-101/"
+    old = make_evidence(
+        "ev-awx-job-job-101-old",
+        "awx",
+        "execution_status",
+        "succeeded",
+        execution_id="exec-1",
+    )
+    old["source_link"] = job_link
+    old["observed_at"] = "2026-12-18T03:36:50Z"
+    new = copy.deepcopy(old)
+    new["evidence_id"] = "ev-awx-job-job-101"
+    new["observed_at"] = "2026-12-18T03:36:59Z"
+    awx = FakeAwx(
+        AwxFetchResult(
+            source_state={"source": "awx", "status": "answered_with_match"},
+            evidence=[old, new],
+            execution_bindings=[
+                {
+                    "binding_id": "awx-binding-job-101",
+                    "afk_run_id": RUN_ID,
+                    "execution_id": "exec-1",
+                    "job_id": "job-101",
+                    "session_id": None,
+                    "status": "established",
+                    "source": "awx",
+                    "source_link": job_link,
+                    "evidence_ids": ["ev-awx-job-job-101"],
+                }
+            ],
+        )
+    )
+    response = post_investigation(
+        make_app(FakeGateway(), awx, ScriptedModel([summary_message()]))
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert validate_document(body) == "response"
+    awx_evidence = [item for item in body["evidence"] if item["source"] == "awx"]
+    assert len(awx_evidence) == 1
+    assert awx_evidence[0]["evidence_id"] == "ev-awx-job-job-101"
+    assert awx_evidence[0]["observed_at"] == "2026-12-18T03:36:59Z"
+    assert body["decision"]["category"] == "no_failure_detected"
+
+
+def test_issue25_cap_preserves_conflicting_job_bindings_and_evidence_refs():
+    filler = [
+        make_evidence(
+            "ev-awx-job-filler-{}".format(index),
+            "awx",
+            "execution_status",
+            "succeeded",
+            execution_id="exec-filler-{}".format(index),
+        )
+        for index in range(55)
+    ]
+    job_101 = make_evidence(
+        "ev-awx-job-conflict-101",
+        "awx",
+        "execution_status",
+        "succeeded",
+        execution_id="exec-conflict",
+    )
+    job_101["source_link"] = "https://awx.example.invalid/api/v2/jobs/conflict-101/"
+    job_202 = make_evidence(
+        "ev-awx-job-conflict-202",
+        "awx",
+        "execution_status",
+        "succeeded",
+        execution_id="exec-conflict",
+    )
+    job_202["source_link"] = "https://awx.example.invalid/api/v2/jobs/conflict-202/"
+    bindings = [
+        {
+            "binding_id": "awx-binding-conflict-101",
+            "afk_run_id": RUN_ID,
+            "execution_id": "exec-conflict",
+            "job_id": "conflict-101",
+            "session_id": None,
+            "status": "established",
+            "source": "awx",
+            "source_link": job_101["source_link"],
+            "evidence_ids": ["ev-awx-job-conflict-101"],
+        },
+        {
+            "binding_id": "awx-binding-conflict-202",
+            "afk_run_id": RUN_ID,
+            "execution_id": "exec-conflict",
+            "job_id": "conflict-202",
+            "session_id": None,
+            "status": "established",
+            "source": "awx",
+            "source_link": job_202["source_link"],
+            "evidence_ids": ["ev-awx-job-conflict-202"],
+        },
+    ]
+
+    kept, filtered_bindings, uncertainties = bound_evidence(
+        filler + [job_101, job_202], bindings, []
+    )
+
+    kept_ids = {item["evidence_id"] for item in kept}
+    assert len(kept) == 50
+    assert {
+        "ev-awx-job-conflict-101",
+        "ev-awx-job-conflict-202",
+    } <= kept_ids
+    by_id = {item["binding_id"]: item for item in filtered_bindings}
+    assert by_id["awx-binding-conflict-101"]["evidence_ids"] == [
+        "ev-awx-job-conflict-101"
+    ]
+    assert by_id["awx-binding-conflict-202"]["evidence_ids"] == [
+        "ev-awx-job-conflict-202"
+    ]
+    assert uncertainties == []
+
+
 def test_issue19_failed_then_recovered_execution_remains_distinct_and_failed():
     gateway_failed = make_evidence(
         "ev-gw-execution-exec-1",
