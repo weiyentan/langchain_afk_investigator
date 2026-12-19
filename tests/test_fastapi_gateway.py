@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import re
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -1033,6 +1034,211 @@ def test_fastapi_gateway_playbook_is_present_and_read_only():
                 assert module_args.get("tail_lines") == 50, task.get("name")
     assert saw_uri
     assert saw_k8s_log
+
+
+def _load_fastapi_gateway_playbook():
+    path = (
+        Path(__file__).resolve().parent.parent
+        / "playbooks"
+        / "fastapi_gateway_inspection.yml"
+    )
+    parsed = yaml.safe_load(path.read_text(encoding="utf-8"))
+    tasks = [task for play in parsed for task in play["tasks"]]
+    return parsed, tasks, {task["name"]: task for task in tasks}
+
+
+def test_fastapi_gateway_playbook_suppresses_raw_sensitive_task_output_with_no_log():
+    parsed, tasks, by_name = _load_fastapi_gateway_playbook()
+
+    final_task = by_name["fastapi_gateway"]
+    assert final_task.get("no_log") is not True
+    final_text = json.dumps(final_task)
+    for raw_reference in (
+        "gateway_metrics_response",
+        "gateway_pod_logs",
+        "gateway_log_lines",
+        "metric_matches",
+        "metric_raw",
+        ".content",
+        ".log_lines",
+    ):
+        assert raw_reference not in final_text
+    for sanitized_reference in (
+        "gateway_redacted_log_lines",
+        "gateway_metrics_summary",
+    ):
+        assert sanitized_reference in final_text
+
+    sensitive_actions = {
+        "ansible.builtin.uri",
+        "ansible.builtin.set_fact",
+        "kubernetes.core.k8s_log",
+    }
+    for task in tasks:
+        action_keys = [key for key in task if "." in key]
+        assert len(action_keys) == 1, task["name"]
+        task_text = json.dumps(task)
+        touches_raw = (
+            "gateway_metrics_response" in task_text
+            or "gateway_pod_logs" in task_text
+        )
+        if task is final_task:
+            continue
+        if action_keys[0] in sensitive_actions or touches_raw:
+            assert task.get("no_log") is True, task["name"]
+
+    for name in (
+        "Probe configured /health endpoint read-only",
+        "Probe configured /ready endpoint read-only",
+        "Fetch configured /metrics endpoint read-only",
+        "Initialize allowlisted numeric metric summary",
+        "Extract only allowlisted numeric metrics",
+        "Read bounded pod logs read-only",
+        "Redact sensitive pod-log lines and keep at most 50 lines",
+    ):
+        assert by_name[name].get("no_log") is True, name
+    assert parsed[0]["vars"]["gateway_metric_allowlist"]
+
+
+def test_fastapi_gateway_playbook_sanitizes_secrets_in_logs_and_metrics_output():
+    parsed, _tasks, by_name = _load_fastapi_gateway_playbook()
+    allowlist = parsed[0]["vars"]["gateway_metric_allowlist"]
+    redaction_task = by_name[
+        "Redact sensitive pod-log lines and keep at most 50 lines"
+    ]
+    redaction_expr = redaction_task["ansible.builtin.set_fact"][
+        "gateway_redacted_log_lines"
+    ]
+    assert "[:50]" in redaction_expr
+    match = re.search(
+        r"map\('regex_replace',\s*'([^']+)',\s*'\[REDACTED\]'\)",
+        redaction_expr,
+    )
+    assert match is not None
+    redaction_pattern = match.group(1)
+
+    log_secret = "raw-pod-log-secret-value-must-not-escape"
+    metric_label_secret = "metric-label-secret-value-must-not-escape"
+    metric_unlisted_secret = "unlisted-metric-secret-must-not-escape"
+    raw_metrics_body_secret = "raw-metrics-body-secret-must-not-escape"
+    raw_logs = [
+        "INFO request completed status=200",
+        "DEBUG authorization=Bearer {}".format(log_secret),
+        "WARN password={}".format(log_secret),
+        "INFO private_key={}".format(log_secret),
+        "INFO benign log line",
+    ]
+    redacted_logs = [
+        re.sub(redaction_pattern, "[REDACTED]", str(line))
+        for line in raw_logs
+    ][:50]
+    assert len(redacted_logs) == len(raw_logs)
+    assert any("[REDACTED]" in line for line in redacted_logs)
+
+    raw_metrics = "\n".join(
+        (
+            "# {}".format(raw_metrics_body_secret),
+            'http_requests_total{instance="prod",token="%s"} 1420'
+            % metric_label_secret,
+            'http_request_duration_seconds{path="/health"} 0.1234',
+            'secret_debug_metric{api_key="%s"} 99'
+            % metric_unlisted_secret,
+            "process_resident_memory_bytes 104857600",
+        )
+    )
+    metrics_summary: Dict[str, Any] = {}
+    for metric_name in allowlist:
+        pattern = r"^{}(?:\{{[^}}]*\}})?\s+([0-9eE.+\-]+)$".format(
+            re.escape(metric_name)
+        )
+        metric_matches = [
+            line.strip()
+            for line in raw_metrics.splitlines()
+            if re.match(pattern, line.strip())
+        ]
+        if metric_matches:
+            metric_raw = re.sub(pattern, r"\1", metric_matches[0])
+            metrics_summary[metric_name] = (
+                int(metric_raw)
+                if re.fullmatch(r"[0-9]+", metric_raw)
+                else float(metric_raw)
+            )
+    assert metrics_summary == {
+        "http_requests_total": 1420,
+        "http_request_duration_seconds": 0.1234,
+        "process_resident_memory_bytes": 104857600,
+    }
+
+    final_output = {
+        "query": "fastapi_gateway",
+        "target": {
+            "url": TARGET_URL,
+            "namespace": TARGET_NAMESPACE,
+            "pod": TARGET_POD,
+        },
+        "health": {
+            "endpoint": "/health",
+            "status_code": 200,
+            "ok": True,
+            "latency_ms": 12.5,
+        },
+        "readiness": {
+            "endpoint": "/ready",
+            "status_code": 200,
+            "ok": True,
+            "latency_ms": 2.5,
+        },
+        "pod_logs": {"pod": TARGET_POD, "lines": redacted_logs},
+        "metrics": metrics_summary,
+    }
+    captured = json.dumps(final_output)
+    for forbidden in (
+        log_secret,
+        metric_label_secret,
+        metric_unlisted_secret,
+        raw_metrics_body_secret,
+    ):
+        assert forbidden not in captured
+
+    events = {
+        "count": 1,
+        "results": [
+            {
+                "id": 82,
+                "job": 83,
+                "event": "runner_on_ok",
+                "finished": "2026-12-18T03:39:02Z",
+                "event_data": {"task": "fastapi_gateway", "res": final_output},
+            }
+        ],
+    }
+    model = ScriptedModel([tool_call(), summary_message()])
+    response = post_investigation(
+        FakeGateway(), FakeAwx(events_payload=events), model
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert validate_document(body) == "response"
+    envelope = model.inputs[1]["tool_results"][0]
+    assert envelope["status"] == "ok"
+    fact_values = " ".join(
+        item["fact_value"] for item in envelope["evidence"]
+    )
+    assert "http_requests_total=1420" in fact_values
+    assert "[REDACTED]" in fact_values
+    serialized = (
+        json.dumps(model.inputs)
+        + response.text
+        + json.dumps(body["evidence"])
+        + json.dumps(body["inspections"])
+    )
+    for forbidden in (
+        log_secret,
+        metric_label_secret,
+        metric_unlisted_secret,
+        raw_metrics_body_secret,
+    ):
+        assert forbidden not in serialized
 
 
 def test_awx_client_template_501_is_restricted_to_approved_read_only_endpoint():

@@ -303,6 +303,37 @@ whose `event_data.res` object is:
   use the shared informational/partial envelope with sanitized warnings and
   never alter baseline evidence, deterministic decisions or failure stages.
 
+### Deploying the updated FastAPI Gateway playbook to AWX
+
+The FastAPI Gateway inspection playbook (`playbooks/fastapi_gateway_inspection.yml`)
+marks its `/health`, `/ready` and `/metrics` probe tasks, raw pod-log retrieval,
+metric extraction and intermediate-fact tasks with `no_log: true`. Raw probe
+responses, `/metrics` exposition content, raw pod logs and intermediate facts
+are therefore suppressed from AWX job events; only the final `fastapi_gateway`
+task emits the sanitized, bounded probe/allowlisted-metric/redacted-log result
+contracted above.
+
+To deploy an updated playbook revision:
+
+1. Commit the updated `playbooks/fastapi_gateway_inspection.yml` to the source
+   repository configured on the AWX project used by template #501.
+2. Update/sync that AWX project (SCM update or project sync) so the template
+   runs the new revision; no template or extra-var change is required. Template
+   #501 still launches the same read-only playbook with only the fixed
+   `fastapi_gateway` query and trusted `gateway_url`, `namespace` and `pod`
+   extra vars, and the adapter allowlist/template identifier remain unchanged.
+3. Launch template #501 read-only against the configured trusted target and
+   inspect its job events. The captured events for the updated run should
+   contain the sanitized `fastapi_gateway` `runner_on_ok` result and no raw
+   `/metrics` body, raw pod-log lines, intermediate facts or sensitive values;
+   the raw probe/log tasks appear only as censored `no_log` tasks.
+4. Review retention for earlier job events created before the playbook update,
+   since those historical events may still retain unsuppressed raw output.
+
+No AWX credentials, inventory or RBAC changes are introduced by this update;
+the playbook remains GET-only and read-only, using the existing read-only
+Kubernetes pod-log access and `kubernetes.core.k8s_log` module.
+
 ## Evidence and binding mapping
 
 Source links are based only on the configured base URL:
@@ -384,6 +415,11 @@ exposed.
   results or logs.
 - Base URLs containing userinfo/query/fragment are rejected to keep credentials
   out of constructed source links.
+- The FastAPI Gateway inspection playbook suppresses raw probe responses, raw
+  `/metrics` content, raw pod logs and intermediate facts from AWX task events
+  with `no_log: true`; only its final named `fastapi_gateway` task emits
+  sanitized, bounded, allowlisted output (redacted log lines and numeric
+  allowlisted metrics). See the deployment notes above.
 - Validator output and HTTP responses remain contract-valid; raw bodies and
   stack traces are not exposed.
 
