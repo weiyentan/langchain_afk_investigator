@@ -132,6 +132,8 @@ responsibility before enabling this provider:
 
 See the upstream OpenCode Go docs at `https://opencode.ai/docs/console/go` and
 the OpenCode Terms of Use at `https://opencode.ai/legal/terms-of-service`.
+Operator enablement, secure key handling and gated live verification are in
+`docs/opencode-go-runbook.md`.
 
 ## Explanation response shape
 

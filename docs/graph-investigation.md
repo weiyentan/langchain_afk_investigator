@@ -290,7 +290,8 @@ headers and keep their existing behavior. OpenCode Go is for the subscriber's
 internal use and subject to OpenCode abuse monitoring and enforcement; see
 `docs/explanations.md#opencode-go-client-requirements-and-deployment-terms`
 for deployment terms. OAuth/browser login, Codex SDK integration and
-ChatGPT/Codex subscription auth are out of scope.
+ChatGPT/Codex subscription auth are out of scope. Operator enablement, secure
+key handling and gated live verification are in `docs/opencode-go-runbook.md`.
 
 ## Kubernetes implementation notes
 

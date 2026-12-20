@@ -201,13 +201,17 @@ AFK_OPENCODE_GO_LIVE_TEST=1 AFK_LIVE_AFK_RUN_ID="<run-id>" \
 The check builds the app from runtime configuration, sends `POST
 /v1/investigations` with the requested `afk_run_id`, expects HTTP 200, and
 validates the contract-1.1 response. It asserts schema-valid summary and
-explanation states are present and usable (`status: "ok"`, provider
-`opencode_go`), deterministic advisory fields (`advisory_only: true`,
-`authorizes_action: false`), no credential or base-URL leakage and no raw
-provider error details. It never triggers remediation or development jobs; the
-service has no mutation path, and response fields must not report
-remediation/development actions. Automated AWX job-events confirmation is
-subject to the external blockers below.
+explanation states are present and usable (`status: "ok"`; `provider:
+"opencode_go"` on the explanation state), deterministic advisory fields
+(`advisory_only: true`, `authorizes_action: false`), no remediation or
+development report fields, and no credential or base-URL leakage in the
+response text. Because the check drives the running app over HTTP, it
+validates response states rather than capturing wire-level request headers;
+required-header compliance on both model paths is covered by the offline
+transport and builder checks above. It never triggers remediation or
+development jobs; the service has no mutation path, and response fields must
+not report remediation/development actions. Automated AWX job-events
+confirmation is subject to the external blockers below.
 
 ## Verification notes and current blockers
 
@@ -224,9 +228,11 @@ Observed in this worktree on 2026-12-21 (UTC):
   remains operator-executed as documented above and is skipped by default.
 - **Gated live `POST /v1/investigations` — not executed:** no real OpenCode Go
   credentials, live Gateway/AWX runtime configuration or live AFK run ID were
-  available. This check remains operator-executed and skipped by default. Its
-  no-mutation assertion is limited to the validated read-only contract fields
-  because supplemental AWX job-events inspection is externally blocked.
+  available. This check remains operator-executed and skipped by default. It
+  validates response states and credential/base-URL non-leakage rather than
+  capturing wire-level request headers, and its no-mutation assertion is
+  limited to the validated read-only contract fields because supplemental AWX
+  job-events inspection is externally blocked.
 - **Full evidence-cited verification — BLOCKED:** external blocker states
   observed with `gh issue view` on 2026-12-21:
   - **#34 OPEN** — "Fix Gateway run lookup path and response contract mismatch
