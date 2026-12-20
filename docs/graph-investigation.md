@@ -25,9 +25,14 @@
 > the approved FastAPI Gateway allowlist; invalid values leave the tool
 > unexposed) and is never supplied by the model. All four allowlisted inspection
 > families are implemented. Responses include an optional, backward-compatible
-> `inspections` array of sanitized supplemental result envelopes. The existing
-> `POST /v1/investigations` endpoint and `{"afk_run_id": "..."}` request shape
-> remain unchanged.
+> `inspections` array of sanitized supplemental result envelopes. Issue #39
+> wires the shared provider-aware OpenCode Go transport
+> (`src/afk_investigator/transport.py`) into this LangGraph summary path so
+> OpenCode Go summary requests carry the required conversation-scoped
+> `x-opencode-session` header, fixed application User-Agent, API-key Bearer
+> auth and canonical Go base URL; OpenAI and OpenRouter summary behavior is
+> unchanged. The existing `POST /v1/investigations` endpoint and
+> `{"afk_run_id": "..."}` request shape remain unchanged.
 
 ## Boundary and verdict invariance
 
@@ -167,7 +172,7 @@ records consumed the available slots.
 | Supplemental inspection tool launches | At most 3 per investigation across the approved inspection families. Each launch counts once and is one allowlisted launch `POST`, bounded status `GET` polls up to `MAX_JOB_POLLS` (`600`) and one bounded events `GET`. |
 | Evidence records | At most 50 evidence records in the response. Inspection outputs are also independently capped (for example 50 activity records or redacted pod-log lines); decision-critical baseline evidence is preserved or explicit uncertainty is reported. |
 | Deadline | The shared request budget (60-second default) is created once at request acceptance and never reset. Each supplemental inspection tool launch is bounded by the 180-second graph hard deadline, so the effective deadline is the smaller of the remaining shared request budget and 180 seconds; the investigation can finish earlier. |
-| Per-request state | In-memory only: run ID, baseline and supplemental evidence, launch/deadline/record budgets, tool status, sanitized inspection envelopes and warnings, deterministic decision fields and the final summary. There is no checkpointer, persistent store or cross-request state. |
+| Per-request state | In-memory only: run ID, baseline and supplemental evidence, launch/deadline/record budgets, tool status, sanitized inspection envelopes and warnings, deterministic decision fields, the conversation-scoped transport session identifier (never returned or logged) and the final summary. There is no checkpointer, persistent store or cross-request state. |
 | Structured summary | Contract version `"1"` keeps at most 20 findings, 20 hypotheses and 20 next checks; each `text` is non-empty and at most 2000 characters. Citation validation checks only that cited IDs exist in the capped response; claim-evidence support and factual accuracy are not verified, and content remains advisory. |
 
 ## Failure handling and no-mutation boundary
@@ -240,6 +245,52 @@ bindings, never from model input. `create_app(...)` accepts
 `fastapi_gateway_template_id=` with the matching `AwxConfig` field.
 Offline tests use scripted models and fake Gateway/AWX clients and fixture AWX
 job-event JSON; live AWX launches are not part of normal CI.
+
+## OpenCode Go summary transport and conversation sessions
+
+OpenCode Go is an explicit opt-in provider for the bounded LangGraph summary,
+enabled independently through `AFK_INVESTIGATION_PROVIDER=opencode_go` (or the
+`opencode` alias), `AFK_INVESTIGATION_MODEL`, `OPENCODE_GO_API_KEY` and an
+optional `OPENCODE_GO_BASE_URL`. No additional configuration mechanism or
+runtime policy gate is added, and explanation variables do not enable the
+summary model. When `OPENCODE_GO_BASE_URL` is absent the summary path uses the
+documented canonical Go base URL
+`https://opencode.ai/inference/go/openai/v1`; an explicitly configured value
+keeps its override semantics for local stubs and equivalent
+OpenAI-compatible proxies. Missing or invalid model, base URL or API-key
+configuration still yields a bounded `invalid_configuration` summary result
+while the deterministic investigation is returned unchanged.
+
+The summary path reuses the shared transport helpers in
+`src/afk_investigator/transport.py` rather than reimplementing provider logic.
+For `opencode_go`, every summary Chat Completions request:
+
+- authenticates with `Authorization: Bearer <OPENCODE_GO_API_KEY>` using the
+  configured OpenCode Go API key;
+- sends `x-opencode-session` with one stable opaque session identifier
+  (32-character lowercase hexadecimal UUID4) generated once per summary
+  conversation - one bounded LangGraph investigation - and reused across all
+  model turns and retries within that investigation;
+- sends the fixed application `User-Agent`
+  `langchain-afk-investigator/<version>` derived from the installed package
+  version rather than the generic OpenAI SDK or HTTP-library User-Agent;
+- targets the canonical Go base URL above, resolving Chat Completions to
+  `/inference/go/openai/v1/chat/completions` unless `OPENCODE_GO_BASE_URL`
+  overrides it.
+
+Summary and explanation conversations for the same investigation receive
+distinct session IDs, separate investigations never share an ID, and the ID is
+never a global constant. Session IDs are opaque and contain no credentials or
+personal data. API keys, base URLs, raw provider errors and session values are
+never returned in responses or written to logs; provider failures and timeouts
+map to fixed sanitized summary failures, and summary output that echoes a
+configured credential or the conversation session is rejected as a policy
+violation. OpenAI and OpenRouter summary requests receive no OpenCode Go
+headers and keep their existing behavior. OpenCode Go is for the subscriber's
+internal use and subject to OpenCode abuse monitoring and enforcement; see
+`docs/explanations.md#opencode-go-client-requirements-and-deployment-terms`
+for deployment terms. OAuth/browser login, Codex SDK integration and
+ChatGPT/Codex subscription auth are out of scope.
 
 ## Kubernetes implementation notes
 
@@ -372,5 +423,12 @@ The implementation must add or update offline API-level graph tests covering:
   launch `POST`, bounded status polls up to `MAX_JOB_POLLS` and one bounded
   events `GET`), 180-second hard deadline, shared request budget and
   50-record cap, plus tool failures and partial/informational status;
+- OpenCode Go summary transport through the local OpenAI-compatible stub:
+  `x-opencode-session`, fixed application User-Agent, API-key Bearer auth,
+  canonical Go base URL default and override semantics, one stable opaque
+  session across summary turns/retries, distinct summary/explanation/
+  investigation sessions, unchanged OpenAI/OpenRouter headers, redaction of
+  keys/base URLs/raw provider errors/session values on failures and timeouts,
+  and echoed credential/session guardrail rejection;
 - the unchanged request entry point, read-only allowlist and absence of any
   remediation or mutation path.
