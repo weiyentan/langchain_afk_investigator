@@ -7,7 +7,7 @@ read-only AWX job template #219 using a trusted configured database path and a
 proven session binding for the requested AFK run, the OpenCode runner
 tmux/process inspection through read-only AWX job template #303 using the same
 proven session binding, and the FastAPI Gateway inspection through read-only
-AWX job template #501 using configured trusted target URL, namespace and pod
+AWX job template #507 using configured trusted target URL, namespace and pod
 values (probing `/health` and `/ready`, bounded redacted pod logs and
 allowlisted numeric `/metrics` summaries).  The model may name an
 allowlisted tool and optionally repeat its fixed query name; templates, URLs,
@@ -267,7 +267,7 @@ def available_tool_specs(
                 "name": FASTAPI_GATEWAY_TOOL_NAME,
                 "description": (
                     "Run the fixed read-only FastAPI Gateway inspection through "
-                    "approved AWX job template #501 against the configured target "
+                    "approved AWX job template #507 against the configured target "
                     "URL, namespace and pod. Probes /health and /ready, returns "
                     "up to 50 redacted pod-log lines and numeric summaries for "
                     "allowlisted /metrics names only. No target, template, URL, "
@@ -1191,7 +1191,7 @@ def normalize_fastapi_gateway_events(
     payload: Any,
     now: Callable[[], str],
 ) -> Tuple[List[Dict[str, Any]], str, List[str], bool, bool]:
-    """Normalize bounded AWX job-event JSON for template #501 gateway facts.
+    """Normalize bounded AWX job-event JSON for template #507 gateway facts.
 
     Returns ``(evidence, observed_at, warnings, partial_or_malformed, matched)``.
     Only health/readiness probes on the configured endpoints, allowlisted
