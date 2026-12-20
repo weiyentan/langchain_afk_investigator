@@ -40,7 +40,7 @@ suppressed while the model is called).
 | `AFK_EXPLANATION_MODEL` | Model identifier supplied at runtime. Required when a provider is selected. |
 | `OPENAI_BASE_URL` | OpenAI-compatible API base URL (`http`/`https`, no userinfo, query or fragment). Required for `openai`. |
 | `OPENAI_API_KEY` | OpenAI runtime API key. Never committed, returned or logged. |
-| `OPENCODE_GO_BASE_URL` | OpenCode Go API base URL. Required for `opencode_go`. |
+| `OPENCODE_GO_BASE_URL` | OpenCode Go API base URL. Optional: defaults to the canonical Go base URL `https://opencode.ai/inference/go/openai/v1`; an explicit value overrides it for local stubs or equivalent OpenAI-compatible proxies. |
 | `OPENCODE_GO_API_KEY` | OpenCode Go runtime API key. Never committed, returned or logged. |
 | `OPENROUTER_BASE_URL` | OpenRouter API base URL. Required for `openrouter`. |
 | `OPENROUTER_API_KEY` | OpenRouter runtime API key. Never committed, returned or logged. |
@@ -66,6 +66,63 @@ provider (`docs/graph-investigation.md`). Supplying any explanation variable
 enables provider resolution: an explicit `none`, a missing provider or missing
 model/base URL/API key produces a structured `unknown`/`failed` explanation
 state rather than failing the investigation.
+
+## OpenCode Go client requirements and deployment terms
+
+OpenCode Go is an explicit opt-in provider: it is selected only through the
+existing `AFK_EXPLANATION_PROVIDER=opencode_go` (or the `opencode` alias)
+runtime setting. No additional configuration mechanism or runtime policy gate
+is added. The shared provider-aware transport helpers live in
+`src/afk_investigator/transport.py` so the LangGraph summary path can reuse
+them in issue #39; only the explanation path is wired to them in this slice.
+
+When `opencode_go` is selected, every explanation Chat Completions request:
+
+- authenticates with `Authorization: Bearer <OPENCODE_GO_API_KEY>` using the
+  configured OpenCode Go API key;
+- sends `x-opencode-session` with a fresh, opaque, random session identifier
+  (a 32-character lowercase hexadecimal UUID4 value) generated once per
+  explanation conversation (one investigation request). Retries within that
+  conversation reuse the same value, separate conversations never share it,
+  and the value contains no credentials or personal data; it is never returned
+  in responses or written to logs;
+- sends the fixed application `User-Agent`
+  `langchain-afk-investigator/<version>` derived from the installed package
+  version, rather than the generic OpenAI SDK or HTTP-library User-Agent;
+- targets the canonical Go OpenAI-compatible base URL
+  `https://opencode.ai/inference/go/openai/v1`, resolving Chat Completions to
+  `https://opencode.ai/inference/go/openai/v1/chat/completions`.
+  `OPENCODE_GO_BASE_URL` keeps its override semantics for local stubs and
+  equivalent OpenAI-compatible proxies, and missing base URL configuration
+  defaults to the canonical Go URL. Missing or invalid model, base URL or API
+  key configuration still produces a bounded, schema-valid structured
+  explanation failure, and provider failures/timeouts keep their fixed
+  sanitized details with API keys, base URLs, raw provider errors and session
+  values redacted from responses and logs.
+
+OpenAI and OpenRouter explanation requests are unchanged: they receive no
+`x-opencode-session` header and keep their existing SDK/HTTP headers and
+behavior.
+
+OpenCode Go's terms and client contract are the deployment owner's
+responsibility before enabling this provider:
+
+- OpenCode Go is for the subscriber's internal use; the owner should confirm
+  the deployment's traffic qualifies before routing investigations through it.
+- OpenCode applies abuse monitoring to OpenCode Go traffic and may enforce
+  limits or suspend accounts for non-compliant or abusive client behavior;
+  requests therefore carry the required per-conversation session header and
+  application User-Agent above.
+- Sharing OpenCode Go accounts, API keys or credentials with third parties
+  without OpenCode's written approval is prohibited. Credentials remain
+  runtime-only environment configuration and are never committed, returned or
+  logged.
+- Only the documented API-key plus required-header client contract is
+  implemented here; OAuth/browser login, ChatGPT/Codex subscription auth and
+  Codex SDK integration are out of scope.
+
+See the upstream OpenCode Go docs at `https://opencode.ai/docs/console/go` and
+the OpenCode Terms of Use at `https://opencode.ai/legal/terms-of-service`.
 
 ## Explanation response shape
 
@@ -128,10 +185,13 @@ Failure codes: `not_configured`, `invalid_configuration`,
    explanation is `{"status": "unknown", "failure": {"code": "deadline_exceeded", ...}}`.
 4. Otherwise `ChatOpenAI` (LangChain) is built with the configured
    `base_url`, `api_key` and `model`, no bound tools, `max_retries=0` and a
-   timeout equal to the remaining shared budget. The call is additionally
-   bounded with `asyncio.wait_for(..., timeout=remaining)` and cancelled on
-   timeout. Slow Gateway/AWX plus a slow model cannot extend the total request
-   time.
+   timeout equal to the remaining shared budget. For `opencode_go` the chain
+   additionally carries the conversation's `x-opencode-session` and fixed
+   application `User-Agent` headers (and the canonical Go base URL when none is
+   configured); OpenAI and OpenRouter headers are unchanged. The call is
+   additionally bounded with `asyncio.wait_for(..., timeout=remaining)` and
+   cancelled on timeout. Slow Gateway/AWX plus a slow model cannot extend the
+   total request time.
 5. Any exception, timeout, provider HTTP error, empty/malformed output or
    policy violation becomes a structured failure explanation. The deterministic
    response fields are never modified; the explanation is validated against the
@@ -201,6 +261,13 @@ model may request only allowlisted read-only supplemental AWX job templates).
 `127.0.0.1` and injected fake LangChain chain hooks, with no live credentials:
 
 - provider env/config wiring and secret redaction for OpenAI, OpenCode Go and OpenRouter;
+- OpenCode Go outgoing request headers (`x-opencode-session`, fixed
+  `langchain-afk-investigator/<version>` User-Agent, API-key Bearer auth),
+  canonical Go base URL default and Chat Completions path, fresh per-conversation
+  session IDs with retry reuse and uniqueness across conversations, and
+  redaction of session values, API keys, base URLs and raw provider errors on
+  failures and timeouts;
+- OpenAI and OpenRouter requests receive no OpenCode Go headers;
 - success through real `langchain_openai.ChatOpenAI` for all three provider
   configs with model/provider info, no tools in the request, no secret/URL in
   responses or logs, and deterministic fields identical to a baseline without
