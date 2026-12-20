@@ -62,7 +62,7 @@ command or flag. The OpenCode runner requires no additional runtime variable
 beyond the configured AWX base URL and token; template #303 defines the fixed
 read-only runner target inventory. For the FastAPI Gateway, the adapter may
 issue `POST <base>/api/v2/job_templates/<configured-template-id>/launch/` (the
-trusted configured template identifier, default approved #501) only with the
+trusted configured template identifier, default approved #507) only with the
 fixed `fastapi_gateway` query and the configured trusted `gateway_url`,
 `namespace` and `pod` extra vars (matching the
 `fastapi_gateway_inspection.yml` read-only playbook), followed by the same
@@ -71,9 +71,9 @@ host, URL, namespace, pod, command, metric name or target. The tool is exposed
 only when the AWX client, all three trusted target values and a valid trusted
 FastAPI Gateway template identifier are configured. The template identifier
 comes from trusted runtime configuration
-`AFK_AWX_FASTAPI_GATEWAY_TEMPLATE_ID` (default approved `501`; an explicitly
+`AFK_AWX_FASTAPI_GATEWAY_TEMPLATE_ID` (default approved `507`; an explicitly
 set value must be a positive integer in the FastAPI Gateway approved allowlist,
-currently `501`, otherwise the `fastapi_gateway` tool is left
+currently `507`, otherwise the `fastapi_gateway` tool is left
 unexposed/fail-closed). The template identifier and target values come only
 from trusted runtime configuration; the adapter and AWX launch use only those
 trusted configured values, and they are never supplied by the model.
@@ -87,10 +87,10 @@ trusted configured values, and they are never supplied by the model.
 | `AFK_AWX_TIMEOUT_SECONDS` | Optional positive float request timeout; defaults to 5 seconds. Invalid/non-positive values use the default. |
 | `AFK_AWX_CLUSTER_CONTEXT` | Explicit configured public-cluster context for the allowlisted Kubernetes `cluster_overview` supplemental inspection (template #500). Required to expose the `cluster_overview` model tool; never supplied by the model. |
 | `AFK_AWX_OPENCODE_DATABASE_PATH` | Trusted absolute database path pinned for the allowlisted OpenCode session-activity supplemental inspection (template #219, `session_activity.yml` playbook). Required to expose the `opencode_activity` model tool; never supplied by the model. |
-| `AFK_AWX_FASTAPI_GATEWAY_URL` | Trusted normalized `http`/`https` FastAPI Gateway target base URL with no userinfo, query or fragment, used for the allowlisted `/health`, `/ready` and `/metrics` probes (template #501, `fastapi_gateway_inspection.yml` playbook). Required (with namespace and pod) to expose the `fastapi_gateway` model tool; never supplied by the model. |
-| `AFK_AWX_FASTAPI_GATEWAY_NAMESPACE` | Trusted Kubernetes namespace for the allowlisted bounded pod-log read (template #501). Required (with URL and pod) to expose `fastapi_gateway`; never supplied by the model. |
-| `AFK_AWX_FASTAPI_GATEWAY_POD` | Trusted pod name for the allowlisted bounded pod-log read (template #501). Required (with URL and namespace) to expose `fastapi_gateway`; never supplied by the model. |
-| `AFK_AWX_FASTAPI_GATEWAY_TEMPLATE_ID` | Trusted FastAPI Gateway AWX job template identifier (template #501 is the approved default and only allowlisted value currently). Must be a positive integer in the FastAPI Gateway approved allowlist; an explicitly invalid or out-of-allowlist value leaves the `fastapi_gateway` tool unexposed; never supplied by the model. |
+| `AFK_AWX_FASTAPI_GATEWAY_URL` | Trusted normalized `http`/`https` FastAPI Gateway target base URL with no userinfo, query or fragment, used for the allowlisted `/health`, `/ready` and `/metrics` probes (template #507, `fastapi_gateway_inspection.yml` playbook). Required (with namespace and pod) to expose the `fastapi_gateway` model tool; never supplied by the model. |
+| `AFK_AWX_FASTAPI_GATEWAY_NAMESPACE` | Trusted Kubernetes namespace for the allowlisted bounded pod-log read (template #507). Required (with URL and pod) to expose `fastapi_gateway`; never supplied by the model. |
+| `AFK_AWX_FASTAPI_GATEWAY_POD` | Trusted pod name for the allowlisted bounded pod-log read (template #507). Required (with URL and namespace) to expose `fastapi_gateway`; never supplied by the model. |
+| `AFK_AWX_FASTAPI_GATEWAY_TEMPLATE_ID` | Trusted FastAPI Gateway AWX job template identifier (template #507 is the approved default and only allowlisted value currently). Must be a positive integer in the FastAPI Gateway approved allowlist; an explicitly invalid or out-of-allowlist value leaves the `fastapi_gateway` tool unexposed; never supplied by the model. |
 
 Tests and embedders can inject configuration, a client or a transport:
 
@@ -111,7 +111,7 @@ targets directly as `cluster_context=`, `opencode_database_path=`,
 `fastapi_gateway_url=`, `fastapi_gateway_namespace=`,
 `fastapi_gateway_pod=` and `fastapi_gateway_template_id=` (with matching fields
 on `AwxConfig`, including `fastapi_gateway_template_id`; an absent template
-identifier uses the approved default `501`). Invalid, incomplete or missing
+identifier uses the approved default `507`). Invalid, incomplete or missing
 trusted target values simply leave the corresponding tool unexposed; an
 explicitly invalid or out-of-allowlist FastAPI Gateway template identifier
 leaves `fastapi_gateway` unexposed/fail-closed.
@@ -237,7 +237,7 @@ A missing/blank status becomes `fact_state: not_established` with a `missing`
 
 ### FastAPI Gateway AWX job-event JSON contract
 
-The approved FastAPI Gateway template #501 (`fastapi_gateway_inspection.yml`)
+The approved FastAPI Gateway template #507 (`fastapi_gateway_inspection.yml`)
 emits one `runner_on_ok` event whose `event_data.task` is `fastapi_gateway` and
 whose `event_data.res` object is:
 
@@ -316,13 +316,13 @@ contracted above.
 To deploy an updated playbook revision:
 
 1. Commit the updated `playbooks/fastapi_gateway_inspection.yml` to the source
-   repository configured on the AWX project used by template #501.
+   repository configured on the AWX project used by template #507.
 2. Update/sync that AWX project (SCM update or project sync) so the template
    runs the new revision; no template or extra-var change is required. Template
-   #501 still launches the same read-only playbook with only the fixed
+   #507 still launches the same read-only playbook with only the fixed
    `fastapi_gateway` query and trusted `gateway_url`, `namespace` and `pod`
    extra vars, and the adapter allowlist/template identifier remain unchanged.
-3. Launch template #501 read-only against the configured trusted target and
+3. Launch template #507 read-only against the configured trusted target and
    inspect its job events. The captured events for the updated run should
    contain the sanitized `fastapi_gateway` `runner_on_ok` result and no raw
    `/metrics` body, raw pod-log lines, intermediate facts or sensitive values;
@@ -432,7 +432,7 @@ job-event fixtures for each allowlisted template:
 `job_events_cluster_overview.json` for #500,
 `job_events_opencode_activity.json` for #219,
 `job_events_opencode_runner.json` for #303 and
-`job_events_fastapi_gateway.json` for #501) and
+`job_events_fastapi_gateway.json` for #507) and
 `tests/fixtures/gateway/` (including a multi-execution fixture with matching
 sessions). Tests use local fake HTTP servers on `127.0.0.1` and injected/mocked
 transports; no live credentials are used.
@@ -461,7 +461,7 @@ transports; no live credentials are used.
   with sensitive command arguments omitted, shared limits and secret redaction
   using `tests/fixtures/awx/job_events_opencode_runner.json`.
 - `tests/test_fastapi_gateway.py` covers the allowlisted FastAPI Gateway
-  template #501 tool, configured target gating, `/health`/`/ready`, 50-line
+  template #507 tool, configured target gating, `/health`/`/ready`, 50-line
   redacted pod logs, `/metrics` allowlist numeric summaries, shared limits,
   sanitized failure envelopes, baseline/verdict invariance and secret redaction
   using `tests/fixtures/awx/job_events_fastapi_gateway.json`.
