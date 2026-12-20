@@ -460,4 +460,5 @@ bash scripts/container-smoke.sh afk-investigator:ci 18080
 - [`docs/awx-integration.md`](docs/awx-integration.md) — AWX runtime configuration, required baseline read-only job lookup, read-only supplemental inspection boundary, status mapping, execution-binding proof and conflict/missing/ambiguous handling.
 - [`docs/deadline-and-degradation.md`](docs/deadline-and-degradation.md) — shared request budget, concurrent sources, cancellation, timeout states, degradation/absence states and remaining-budget contract.
 - [`docs/explanations.md`](docs/explanations.md) — LangChain providers, configuration, response shape, failure codes, fallback flow, explanation-only guard and tests.
+- [`docs/opencode-go-runbook.md`](docs/opencode-go-runbook.md) — operator runbook for OpenCode Go opt-in provider variables, canonical Go base URL, secure API-key handling, policy restrictions, gated live verification and blocked-verification notes.
 - [`docs/container-builds.md`](docs/container-builds.md) — multi-stage image, shared reusable workflow, PR/main/release workflows, tag validation, immutability guard, digest-based `latest` promotion and local smoke checks.
