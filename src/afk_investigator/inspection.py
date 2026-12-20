@@ -1,13 +1,13 @@
 """Allowlisted, bounded, read-only supplemental AWX inspection.
 
 Four fixed inspections are approved: the Kubernetes ``cluster_overview`` query
-through read-only AWX job template #500 against an explicitly configured
+through read-only AWX job template configured template against an explicitly configured
 public-cluster context, the OpenCode session-activity inspection through
-read-only AWX job template #219 using a trusted configured database path and a
+read-only AWX job template configured template using a trusted configured database path and a
 proven session binding for the requested AFK run, the OpenCode runner
-tmux/process inspection through read-only AWX job template #303 using the same
+tmux/process inspection through read-only AWX job template configured template using the same
 proven session binding, and the FastAPI Gateway inspection through read-only
-AWX job template #501 using configured trusted target URL, namespace and pod
+AWX job template configured template using configured trusted target URL, namespace and pod
 values (probing `/health` and `/ready`, bounded redacted pod logs and
 allowlisted numeric `/metrics` summaries).  The model may name an
 allowlisted tool and optionally repeat its fixed query name; templates, URLs,
@@ -200,7 +200,7 @@ def available_tool_specs(
                 "name": CLUSTER_OVERVIEW_TOOL_NAME,
                 "description": (
                     "Run the fixed read-only Kubernetes cluster_overview inspection "
-                    "through approved AWX job template #500 against the configured "
+                    "through approved AWX job template configured template against the configured "
                     "public-cluster context. No target, template, context, command, "
                     "namespace or write options are accepted."
                 ),
@@ -222,7 +222,7 @@ def available_tool_specs(
                 "name": OPENCODE_ACTIVITY_TOOL_NAME,
                 "description": (
                     "Run the fixed read-only OpenCode session-activity inspection "
-                    "through approved AWX job template #219 using the configured "
+                    "through approved AWX job template configured template using the configured "
                     "database path and the proven session binding for the requested "
                     "AFK run. No target, template, database path, session, command or "
                     "write options are accepted."
@@ -245,7 +245,7 @@ def available_tool_specs(
                 "name": OPENCODE_RUNNER_TOOL_NAME,
                 "description": (
                     "Run the fixed read-only OpenCode runner tmux/process inspection "
-                    "through approved AWX job template #303 using the proven session "
+                    "through approved AWX job template configured template using the proven session "
                     "binding for the requested AFK run. No target, template, session, "
                     "command, flag or write options are accepted."
                 ),
@@ -267,7 +267,7 @@ def available_tool_specs(
                 "name": FASTAPI_GATEWAY_TOOL_NAME,
                 "description": (
                     "Run the fixed read-only FastAPI Gateway inspection through "
-                    "approved AWX job template #501 against the configured target "
+                    "approved AWX job template configured template against the configured target "
                     "URL, namespace and pod. Probes /health and /ready, returns "
                     "up to 50 redacted pod-log lines and numeric summaries for "
                     "allowlisted /metrics names only. No target, template, URL, "
@@ -562,7 +562,7 @@ def normalize_opencode_activity_events(
     *,
     playbook: Optional[str] = None,
 ) -> Tuple[List[Dict[str, Any]], str, List[str], bool, bool]:
-    """Normalize bounded AWX job-event JSON for template #219 activity.
+    """Normalize bounded AWX job-event JSON for template configured template activity.
 
     Returns ``(evidence, observed_at, warnings, partial_or_malformed, matched)``.
     Only an allowlisted set of activity and cost summary fields is copied; raw
@@ -851,7 +851,7 @@ def normalize_opencode_runner_events(
     *,
     playbook: Optional[str] = None,
 ) -> Tuple[List[Dict[str, Any]], str, List[str], bool, bool]:
-    """Normalize bounded AWX job-event JSON for template #303 tmux/process facts.
+    """Normalize bounded AWX job-event JSON for template configured template tmux/process facts.
 
     Returns ``(evidence, observed_at, warnings, partial_or_malformed, matched)``.
     Only an allowlisted set of bounded session and process scalar fields is
@@ -1191,7 +1191,7 @@ def normalize_fastapi_gateway_events(
     payload: Any,
     now: Callable[[], str],
 ) -> Tuple[List[Dict[str, Any]], str, List[str], bool, bool]:
-    """Normalize bounded AWX job-event JSON for template #501 gateway facts.
+    """Normalize bounded AWX job-event JSON for template configured template gateway facts.
 
     Returns ``(evidence, observed_at, warnings, partial_or_malformed, matched)``.
     Only health/readiness probes on the configured endpoints, allowlisted
@@ -1548,6 +1548,7 @@ class AwxInspectionAdapter:
     def cluster_overview_available(self) -> bool:
         return bool(
             self._client is not None
+            and bool(KUBERNETES_TEMPLATE_ID)
             and self._cluster_context is not None
             and self._base_url is not None
         )
@@ -1556,13 +1557,18 @@ class AwxInspectionAdapter:
     def opencode_activity_available(self) -> bool:
         return bool(
             self._client is not None
+            and bool(OPENCODE_ACTIVITY_TEMPLATE_ID)
             and self._opencode_database_path is not None
             and self._base_url is not None
         )
 
     @property
     def opencode_runner_available(self) -> bool:
-        return bool(self._client is not None and self._base_url is not None)
+        return bool(
+            self._client is not None
+            and self._base_url is not None
+            and OPENCODE_RUNNER_TEMPLATE_ID
+        )
 
     @property
     def fastapi_gateway_available(self) -> bool:

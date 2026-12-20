@@ -135,7 +135,7 @@ class FakeAwx:
         fastapi_gateway_url: str = TARGET_URL,
         fastapi_gateway_namespace: str = TARGET_NAMESPACE,
         fastapi_gateway_pod: str = TARGET_POD,
-        fastapi_gateway_template_id: int = 501,
+        fastapi_gateway_template_id: int = 507,
         opencode_database_path: str = "",
         cluster_context: str = "",
     ) -> None:
@@ -308,7 +308,7 @@ def test_fastapi_gateway_allowlist_entry_is_fixed():
     entry = INSPECTION_ALLOWLIST["fastapi_gateway"]
     assert entry.family == "fastapi_gateway"
     assert entry.tool_name == "fastapi_gateway"
-    assert entry.template_id == 501
+    assert entry.template_id == 507
     assert entry.query == "fastapi_gateway"
     assert entry.playbook == "fastapi_gateway_inspection.yml"
     assert set(INSPECTION_ALLOWLIST) == {
@@ -319,7 +319,7 @@ def test_fastapi_gateway_allowlist_entry_is_fixed():
     }
 
 
-def test_fastapi_gateway_uses_template_501_probes_metrics_logs_and_redacts(caplog):
+def test_fastapi_gateway_uses_template_507_probes_metrics_logs_and_redacts(caplog):
     gateway = FakeGateway()
     awx = FakeAwx()
 
@@ -350,7 +350,7 @@ def test_fastapi_gateway_uses_template_501_probes_metrics_logs_and_redacts(caplo
     assert validate_document(body) == "response"
     assert awx.launch_calls == [
         {
-            "template_id": 501,
+            "template_id": 507,
             "extra_vars": {
                 "query": "fastapi_gateway",
                 "gateway_url": TARGET_URL,
@@ -551,7 +551,7 @@ def test_fastapi_gateway_tool_unavailable_without_awx():
     "tool_name,args",
     [
         ("fetch_awx_jobs", {}),
-        ("fastapi_gateway", {"template_id": 501}),
+        ("fastapi_gateway", {"template_id": 507}),
         ("fastapi_gateway", {"playbook": "fastapi_gateway_inspection.yml"}),
         ("fastapi_gateway", {"target": "other"}),
         ("fastapi_gateway", {"host": "other-host"}),
@@ -915,7 +915,7 @@ def test_shared_three_call_limit_across_all_four_inspection_families():
     assert response.status_code == 200
     body = response.json()
     assert validate_document(body) == "response"
-    assert [item["template_id"] for item in awx.launch_calls] == [501, 303, 500]
+    assert [item["template_id"] for item in awx.launch_calls] == [507, 303, 500]
     assert len(model.inputs) == 4
     assert [item["name"] for item in model.inputs[0]["available_tools"]] == [
         "cluster_overview",
@@ -1241,7 +1241,7 @@ def test_fastapi_gateway_playbook_sanitizes_secrets_in_logs_and_metrics_output()
         assert forbidden not in serialized
 
 
-def test_awx_client_template_501_is_restricted_to_approved_read_only_endpoint():
+def test_awx_client_template_507_is_restricted_to_approved_read_only_endpoint():
     seen: List[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -1259,7 +1259,7 @@ def test_awx_client_template_501_is_restricted_to_approved_read_only_endpoint():
             fastapi_gateway_url=TARGET_URL,
             fastapi_gateway_namespace=TARGET_NAMESPACE,
             fastapi_gateway_pod=TARGET_POD,
-            fastapi_gateway_template_id=501,
+            fastapi_gateway_template_id=507,
         ),
         transport=httpx.MockTransport(handler),
         now=lambda: FIXED_NOW,
@@ -1291,25 +1291,26 @@ def test_awx_client_template_501_is_restricted_to_approved_read_only_endpoint():
     )
 
     async def exercise():
-        launch = await client.launch_approved_inspection_job(501, valid)
+        launch = await client.launch_approved_inspection_job(507, valid)
         status = await client.fetch_job_status("61")
         events = await client.fetch_job_events("61")
         rejected = []
         bad_calls = [
-            (501, {**valid, "query": "opencode_runner"}),
-            (501, {**valid, "command": "kubectl exec"}),
-            (501, {**valid, "target": "other"}),
-            (501, {**valid, "gateway_url": "https://user:pass@evil.invalid"}),
-            (501, {**valid, "gateway_url": "file:///etc/passwd"}),
+            (507, {**valid, "query": "opencode_runner"}),
+            (507, {**valid, "command": "kubectl exec"}),
+            (507, {**valid, "target": "other"}),
+            (507, {**valid, "gateway_url": "https://user:pass@evil.invalid"}),
+            (507, {**valid, "gateway_url": "file:///etc/passwd"}),
             (
-                501,
+                507,
                 {**valid, "gateway_url": "https://other-gateway.example.invalid"},
             ),
-            (501, {**valid, "namespace": "../escape"}),
-            (501, {**valid, "namespace": "other-ns"}),
-            (501, {**valid, "pod": "../escape"}),
-            (501, {**valid, "pod": "other-pod-0"}),
+            (507, {**valid, "namespace": "../escape"}),
+            (507, {**valid, "namespace": "other-ns"}),
+            (507, {**valid, "pod": "../escape"}),
+            (507, {**valid, "pod": "other-pod-0"}),
             (303, valid),
+            (501, valid),
             (500, valid),
             (999, valid),
         ]
@@ -1322,7 +1323,7 @@ def test_awx_client_template_501_is_restricted_to_approved_read_only_endpoint():
                 rejected.append(exc.code)
         invalid_rejected = None
         try:
-            await invalid_client.launch_approved_inspection_job(501, valid)
+            await invalid_client.launch_approved_inspection_job(507, valid)
         except AwxInspectionError as exc:
             invalid_rejected = exc.code
         return launch, status, events, rejected, invalid_rejected
@@ -1331,13 +1332,18 @@ def test_awx_client_template_501_is_restricted_to_approved_read_only_endpoint():
     assert launch["id"] == 61
     assert status["status"] == "successful"
     assert events["count"] == 2
-    assert rejected == ["unapproved_template"] * 13
+    assert rejected == ["unapproved_template"] * 14
     assert invalid_rejected == "unapproved_template"
     assert invalid_seen == []
     assert len(seen) == 3
     assert seen[0].method == "POST"
-    assert seen[0].url.path == "/api/v2/job_templates/501/launch/"
-    assert json.loads(seen[0].content) == {"extra_vars": valid}
+    assert seen[0].url.path == "/api/v2/job_templates/507/launch/"
+    assert json.loads(seen[0].content) == {"extra_vars": {
+        "inspection_query": "fastapi_gateway",
+        "gateway_url": TARGET_URL,
+        "target_namespace": TARGET_NAMESPACE,
+        "pod": TARGET_POD,
+    }}
     assert seen[1].method == "GET"
     assert seen[1].url.path == "/api/v2/jobs/61/"
     assert seen[2].method == "GET"
@@ -1350,12 +1356,12 @@ def test_awx_client_template_501_is_restricted_to_approved_read_only_endpoint():
 
 
 def test_fastapi_gateway_template_id_comes_from_trusted_runtime_configuration():
-    assert AwxConfig.from_env({}).fastapi_gateway_template_id == 501
+    assert AwxConfig.from_env({}).fastapi_gateway_template_id == 507
     assert (
         AwxConfig.from_env(
-            {"AFK_AWX_FASTAPI_GATEWAY_TEMPLATE_ID": "501"}
+            {"AFK_AWX_FASTAPI_GATEWAY_TEMPLATE_ID": "507"}
         ).fastapi_gateway_template_id
-        == 501
+        == 507
     )
     for invalid in ("500", "abc", "0", "-1", ""):
         assert (
@@ -1378,7 +1384,7 @@ def test_fastapi_gateway_template_id_comes_from_trusted_runtime_configuration():
     assert body["summary"]["failure"]["code"] == "tool_call_rejected"
     assert awx.launch_calls == []
 
-    valid_awx = FakeAwx(fastapi_gateway_template_id=501)
+    valid_awx = FakeAwx(fastapi_gateway_template_id=507)
     valid_model = ScriptedModel([tool_call(), summary_message()])
     valid_response = post_investigation(FakeGateway(), valid_awx, valid_model)
     assert valid_response.status_code == 200
@@ -1387,7 +1393,7 @@ def test_fastapi_gateway_template_id_comes_from_trusted_runtime_configuration():
         "opencode_runner",
         "fastapi_gateway",
     ]
-    assert [call["template_id"] for call in valid_awx.launch_calls] == [501]
+    assert [call["template_id"] for call in valid_awx.launch_calls] == [507]
 
 
 def _playbook_shaped_events(stringify_numeric: bool = False) -> Dict[str, Any]:

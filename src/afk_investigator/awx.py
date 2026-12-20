@@ -160,38 +160,63 @@ def build_job_url(base_url: str, job_id: str) -> str:
     return "{}/api/v2/jobs/{}/".format(base_url, _encode_segment(job_id))
 
 
-KUBERNETES_TEMPLATE_ID = 500
-OPENCODE_ACTIVITY_TEMPLATE_ID = 219
-OPENCODE_RUNNER_TEMPLATE_ID = 303
-FASTAPI_GATEWAY_TEMPLATE_ID = 501
+# Template IDs are deployment-specific. Read trusted process configuration
+# once at startup; missing, invalid or duplicate IDs cannot be launched.
+_TEMPLATE_ID_ENV = {
+    "kubernetes": "AFK_AWX_KUBERNETES_TEMPLATE_ID",
+    "opencode_activity": "AFK_AWX_OPENCODE_ACTIVITY_TEMPLATE_ID",
+    "opencode_runner": "AFK_AWX_OPENCODE_RUNNER_TEMPLATE_ID",
+    "fastapi_gateway": "AFK_AWX_FASTAPI_GATEWAY_TEMPLATE_ID",
+}
+
+
+def _configured_inspection_template_ids(environ: Mapping[str, str]) -> Dict[str, int]:
+    ids: Dict[str, int] = {}
+    for family, key in _TEMPLATE_ID_ENV.items():
+        raw = environ.get(key, "").strip()
+        value = int(raw) if raw.isascii() and raw.isdigit() and len(raw) <= 10 else 0
+        ids[family] = value if 0 < value <= 2147483647 else 0
+    # A single AWX ID must never authorize two different inspection contracts.
+    return {
+        family: value if value and list(ids.values()).count(value) == 1 else 0
+        for family, value in ids.items()
+    }
+
+
+_TEMPLATE_IDS = _configured_inspection_template_ids(os.environ)
+KUBERNETES_TEMPLATE_ID = _TEMPLATE_IDS["kubernetes"]
+OPENCODE_ACTIVITY_TEMPLATE_ID = _TEMPLATE_IDS["opencode_activity"]
+OPENCODE_RUNNER_TEMPLATE_ID = _TEMPLATE_IDS["opencode_runner"]
+FASTAPI_GATEWAY_TEMPLATE_ID = _TEMPLATE_IDS["fastapi_gateway"]
+
 KUBERNETES_CLUSTER_OVERVIEW_QUERY = "cluster_overview"
 OPENCODE_ACTIVITY_QUERY = "opencode_activity"
 OPENCODE_RUNNER_QUERY = "opencode_runner"
 FASTAPI_GATEWAY_QUERY = "fastapi_gateway"
-FASTAPI_GATEWAY_APPROVED_TEMPLATE_IDS = frozenset((FASTAPI_GATEWAY_TEMPLATE_ID,))
+
+# Query names and allowed input fields are fixed security contracts.
+_INSPECTION_CONTRACTS = (
+    (OPENCODE_ACTIVITY_TEMPLATE_ID, OPENCODE_ACTIVITY_QUERY,
+     frozenset(("query", "database_path", "session_id"))),
+    (OPENCODE_RUNNER_TEMPLATE_ID, OPENCODE_RUNNER_QUERY,
+     frozenset(("query", "session_id"))),
+    (KUBERNETES_TEMPLATE_ID, KUBERNETES_CLUSTER_OVERVIEW_QUERY,
+     frozenset(("query", "cluster_context"))),
+    (FASTAPI_GATEWAY_TEMPLATE_ID, FASTAPI_GATEWAY_QUERY,
+     frozenset(("query", "gateway_url", "namespace", "pod"))),
+)
 APPROVED_INSPECTION_TEMPLATE_IDS = frozenset(
-    (
-        OPENCODE_ACTIVITY_TEMPLATE_ID,
-        OPENCODE_RUNNER_TEMPLATE_ID,
-        KUBERNETES_TEMPLATE_ID,
-        FASTAPI_GATEWAY_TEMPLATE_ID,
-    )
+    template_id for template_id, _, _ in _INSPECTION_CONTRACTS if template_id
+)
+FASTAPI_GATEWAY_APPROVED_TEMPLATE_IDS = frozenset(
+    (FASTAPI_GATEWAY_TEMPLATE_ID,) if FASTAPI_GATEWAY_TEMPLATE_ID else ()
 )
 APPROVED_INSPECTION_QUERIES = {
-    OPENCODE_ACTIVITY_TEMPLATE_ID: frozenset((OPENCODE_ACTIVITY_QUERY,)),
-    OPENCODE_RUNNER_TEMPLATE_ID: frozenset((OPENCODE_RUNNER_QUERY,)),
-    KUBERNETES_TEMPLATE_ID: frozenset((KUBERNETES_CLUSTER_OVERVIEW_QUERY,)),
-    FASTAPI_GATEWAY_TEMPLATE_ID: frozenset((FASTAPI_GATEWAY_QUERY,)),
+    template_id: frozenset((query,))
+    for template_id, query, _ in _INSPECTION_CONTRACTS if template_id
 }
 APPROVED_INSPECTION_EXTRA_VARS = {
-    OPENCODE_ACTIVITY_TEMPLATE_ID: frozenset(
-        ("query", "database_path", "session_id")
-    ),
-    OPENCODE_RUNNER_TEMPLATE_ID: frozenset(("query", "session_id")),
-    KUBERNETES_TEMPLATE_ID: frozenset(("query", "cluster_context")),
-    FASTAPI_GATEWAY_TEMPLATE_ID: frozenset(
-        ("query", "gateway_url", "namespace", "pod")
-    ),
+    template_id: keys for template_id, _, keys in _INSPECTION_CONTRACTS if template_id
 }
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 _DATABASE_PATH_RE = re.compile(r"^/[A-Za-z0-9][A-Za-z0-9_.:/-]{0,255}$")
@@ -256,7 +281,7 @@ def validate_fastapi_gateway_template_id(value: Any) -> Optional[int]:
         template_id = int(text)
     else:
         return None
-    if template_id not in FASTAPI_GATEWAY_APPROVED_TEMPLATE_IDS:
+    if not template_id or template_id not in FASTAPI_GATEWAY_APPROVED_TEMPLATE_IDS:
         return None
     return template_id
 
@@ -1059,11 +1084,20 @@ class AwxClient:
         if base_url is None:
             raise AwxInspectionError("unavailable")
         url = build_template_launch_url(base_url, template_id)
+        # Translate the validated internal contract to the dedicated playbook inputs.
+        launch_vars = dict(extra_vars)
+        if template_id == FASTAPI_GATEWAY_TEMPLATE_ID:
+            launch_vars = {
+                "inspection_query": extra_vars["query"],
+                "gateway_url": extra_vars["gateway_url"],
+                "target_namespace": extra_vars["namespace"],
+                "pod": extra_vars["pod"],
+            }
         payload = await self._inspection_request_json(
             "POST",
             url,
             budget=budget,
-            json_body={"extra_vars": dict(extra_vars)},
+            json_body={"extra_vars": launch_vars},
             launch=True,
         )
         if not isinstance(payload, dict):
