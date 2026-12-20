@@ -163,7 +163,7 @@ def build_job_url(base_url: str, job_id: str) -> str:
 KUBERNETES_TEMPLATE_ID = 500
 OPENCODE_ACTIVITY_TEMPLATE_ID = 219
 OPENCODE_RUNNER_TEMPLATE_ID = 303
-FASTAPI_GATEWAY_TEMPLATE_ID = 501
+FASTAPI_GATEWAY_TEMPLATE_ID = 507
 KUBERNETES_CLUSTER_OVERVIEW_QUERY = "cluster_overview"
 OPENCODE_ACTIVITY_QUERY = "opencode_activity"
 OPENCODE_RUNNER_QUERY = "opencode_runner"
@@ -1059,11 +1059,20 @@ class AwxClient:
         if base_url is None:
             raise AwxInspectionError("unavailable")
         url = build_template_launch_url(base_url, template_id)
+        # Translate the validated internal contract to the dedicated playbook inputs.
+        launch_vars = dict(extra_vars)
+        if template_id == FASTAPI_GATEWAY_TEMPLATE_ID:
+            launch_vars = {
+                "inspection_query": extra_vars["query"],
+                "gateway_url": extra_vars["gateway_url"],
+                "target_namespace": extra_vars["namespace"],
+                "pod": extra_vars["pod"],
+            }
         payload = await self._inspection_request_json(
             "POST",
             url,
             budget=budget,
-            json_body={"extra_vars": dict(extra_vars)},
+            json_body={"extra_vars": launch_vars},
             launch=True,
         )
         if not isinstance(payload, dict):
