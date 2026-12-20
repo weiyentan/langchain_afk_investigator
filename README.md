@@ -239,8 +239,8 @@ The Gateway per-source timeout defaults to 5 seconds (`GatewayConfig.timeout_sec
 | `AFK_AWX_TIMEOUT_SECONDS` | Optional positive float per-source timeout; defaults to `5`. Invalid or non-positive values use the default. |
 | `AFK_AWX_CLUSTER_CONTEXT` | Explicit configured public-cluster context exposing `cluster_overview` (template #500); never model-supplied. |
 | `AFK_AWX_OPENCODE_DATABASE_PATH` | Trusted absolute database path for `opencode_activity` (template #219); required to expose `opencode_activity`; never model-supplied. |
-| `AFK_AWX_FASTAPI_GATEWAY_URL`, `AFK_AWX_FASTAPI_GATEWAY_NAMESPACE`, `AFK_AWX_FASTAPI_GATEWAY_POD` | Trusted FastAPI Gateway target values for `fastapi_gateway` (template #501); all three required to expose the tool; never model-supplied. |
-| `AFK_AWX_FASTAPI_GATEWAY_TEMPLATE_ID` | Trusted approved template identifier for the fixed FastAPI Gateway inspection (default approved `501`, validated to the approved allowlist; invalid leaves the tool unexposed; never model-supplied). |
+| `AFK_AWX_FASTAPI_GATEWAY_URL`, `AFK_AWX_FASTAPI_GATEWAY_NAMESPACE`, `AFK_AWX_FASTAPI_GATEWAY_POD` | Trusted FastAPI Gateway target values for `fastapi_gateway` (template #507); all three required to expose the tool; never model-supplied. |
+| `AFK_AWX_FASTAPI_GATEWAY_TEMPLATE_ID` | Trusted approved template identifier for the fixed FastAPI Gateway inspection (default approved `507`, validated to the approved allowlist; invalid leaves the tool unexposed; never model-supplied). |
 
 If neither `AFK_AWX_BASE_URL` nor `AFK_AWX_TOKEN` is set, AWX is not queried and no `awx` entry is added to `source_states`. Partial or invalid AWX configuration (for example, a base URL without a token) is treated as an explicit `failed` AWX source state rather than silently omitted.
 
