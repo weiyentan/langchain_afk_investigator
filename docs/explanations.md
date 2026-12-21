@@ -55,9 +55,11 @@ provider `*_BASE_URL`/`*_API_KEY` runtime variables, shared provider-aware
 transport (`src/afk_investigator/transport.py`), OpenCode Go request headers
 and conversation-session semantics, and transport-log suppression, but is
 enabled independently by `AFK_INVESTIGATION_PROVIDER` and
-`AFK_INVESTIGATION_MODEL` (see `docs/graph-investigation.md`). Explanation
-variables do not enable the graph model, and investigation variables do not
-enable explanation generation.
+`AFK_INVESTIGATION_MODEL` (see `docs/graph-investigation.md`). Both model paths
+build their `ChatOpenAI` client through the shared transport request builder,
+and the shared provider resolver owns provider validation and the canonical
+OpenCode Go base URL default. Explanation variables do not enable the graph
+model, and investigation variables do not enable explanation generation.
 
 When none of the explanation environment variables are present and no
 explanation config/generator is supplied, no explanation model or provider call
@@ -110,14 +112,16 @@ Completions request:
   session values redacted from responses and logs.
 
 OpenAI and OpenRouter explanation and summary requests are unchanged: they
-receive no `x-opencode-session` header and keep their existing SDK/HTTP headers
-and behavior.
+receive no `x-opencode-session` header, no conversation session identifier is
+minted for them (or for summary models without a valid OpenCode Go
+configuration), and they keep their existing SDK/HTTP headers and behavior.
 
 OpenCode Go's terms and client contract are the deployment owner's
 responsibility before enabling this provider:
 
-- OpenCode Go is for the subscriber's internal use; the owner should confirm
-  the deployment's traffic qualifies before routing investigations through it.
+- OpenCode Go is for the subscriber's internal use only; resale and
+  sublicensing are not permitted. The owner should confirm the deployment's
+  traffic qualifies before routing investigations through it.
 - OpenCode applies abuse monitoring to OpenCode Go traffic and may enforce
   limits or suspend accounts for non-compliant or abusive client behavior;
   requests therefore carry the required per-conversation session header and
@@ -131,7 +135,8 @@ responsibility before enabling this provider:
   Codex SDK integration are out of scope.
 
 See the upstream OpenCode Go docs at `https://opencode.ai/docs/console/go` and
-the OpenCode Terms of Use at `https://opencode.ai/legal/terms-of-service`.
+the OpenCode Terms of Use at `https://opencode.ai/legal/terms-of-service`
+(upstream links verified 2026-12-21).
 Operator enablement, secure key handling and gated live verification are in
 `docs/opencode-go-runbook.md`.
 
@@ -284,8 +289,13 @@ model may request only allowlisted read-only supplemental AWX job templates).
 - LangGraph summary session stability across turns, distinct summary/explanation
   sessions for one investigation, distinct sessions across investigations,
   provider isolation, echoed-session/key guardrail rejection and deterministic
-  field invariance (`tests/test_graph.py`);
+  field invariance (`tests/test_graph.py`), including no session minted for
+  OpenAI, OpenRouter or summary paths without a valid OpenCode Go configuration;
 - OpenAI and OpenRouter requests receive no OpenCode Go headers;
+- shared transport request-builder contract and debug-only invalid-session
+  fallback signalling (`tests/test_transport.py`);
+- shared provider resolver single-owner canonical base URL defaulting;
+- API, package and build metadata single-source version consistency;
 - success through real `langchain_openai.ChatOpenAI` for all three provider
   configs with model/provider info, no tools in the request, no secret/URL in
   responses or logs, and deterministic fields identical to a baseline without

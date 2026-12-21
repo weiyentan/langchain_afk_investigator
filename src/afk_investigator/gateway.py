@@ -188,7 +188,7 @@ def _failure(status: str, detail: str) -> GatewayFetchResult:
     )
 
 
-def _valid_token(token: Any) -> bool:
+def valid_token(token: Any) -> bool:
     # Bearer tokens must be non-empty visible ASCII without control characters.
     return (
         isinstance(token, str)
@@ -497,7 +497,7 @@ class GatewayClient:
             return _failure(
                 "failed", "Gateway base URL is not configured or invalid."
             )
-        if not _valid_token(self.config.token):
+        if not valid_token(self.config.token):
             logger.warning("Gateway request skipped: credentials are not configured")
             return _failure("failed", "Gateway credentials are not configured.")
 
@@ -556,7 +556,7 @@ class GatewayClient:
             return _failure(
                 "failed", "Gateway base URL is not configured or invalid."
             )
-        if not _valid_token(self.config.token):
+        if not valid_token(self.config.token):
             logger.warning("Gateway request skipped: credentials are not configured")
             return _failure("failed", "Gateway credentials are not configured.")
 

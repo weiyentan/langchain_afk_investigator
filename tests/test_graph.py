@@ -15,6 +15,7 @@ import pytest
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage
 
+from afk_investigator import graph as graph_module
 from afk_investigator.api import create_app
 from afk_investigator.awx import AwxConfig, AwxFetchResult
 from afk_investigator.budget import RequestBudget
@@ -22,14 +23,15 @@ from afk_investigator.explanations import (
     EXPLANATION_ENV_VARS,
     PROVIDER_ENV_NAMES,
     ExplanationConfig,
+    resolve_provider_config,
 )
 from afk_investigator.gateway import GatewayConfig, GatewayFetchResult
 from afk_investigator.graph import (
     GraphInvestigator,
     LangChainInvestigationModel,
     MAX_TOOL_CALLS,
-    _investigation_config_from_env,
     bound_evidence,
+    investigation_config_from_env,
     ok_summary,
 )
 from afk_investigator.transport import (
@@ -2001,16 +2003,23 @@ def test_opencode_go_summary_headers_go_path_and_redaction(monkeypatch, caplog):
         assert model_stub.base_url not in response.text
         assert model_stub.base_url not in caplog.text
 
-    canonical_config = _investigation_config_from_env(
+    canonical_config = investigation_config_from_env(
         {
             "AFK_INVESTIGATION_PROVIDER": "opencode_go",
             "AFK_INVESTIGATION_MODEL": MODEL_NAME,
             "OPENCODE_GO_API_KEY": MODEL_KEY,
         }
     )
-    assert canonical_config.base_url == OPENCODE_GO_CANONICAL_BASE_URL
+    assert canonical_config.base_url is None
+    resolved_canonical, canonical_provider, _, canonical_failure = (
+        resolve_provider_config(canonical_config)
+    )
+    assert canonical_failure is None
+    assert canonical_provider == "opencode_go"
+    assert resolved_canonical is not None
+    assert resolved_canonical.base_url == OPENCODE_GO_CANONICAL_BASE_URL
     override_url = "http://127.0.0.1:9/v1"
-    override_config = _investigation_config_from_env(
+    override_config = investigation_config_from_env(
         {
             "AFK_INVESTIGATION_PROVIDER": "opencode_go",
             "AFK_INVESTIGATION_MODEL": MODEL_NAME,
@@ -2019,6 +2028,12 @@ def test_opencode_go_summary_headers_go_path_and_redaction(monkeypatch, caplog):
         }
     )
     assert override_config.base_url == override_url
+    resolved_override, _, _, override_failure = resolve_provider_config(
+        override_config
+    )
+    assert override_failure is None
+    assert resolved_override is not None
+    assert resolved_override.base_url == override_url
 
 
 def test_langchain_investigation_model_opencode_go_defaults_to_canonical_base_url():
@@ -2027,15 +2042,129 @@ def test_langchain_investigation_model_opencode_go_defaults_to_canonical_base_ur
             provider="opencode_go", model=MODEL_NAME, api_key=MODEL_KEY
         )
     )
+    assert model.provider == "opencode_go"
+    assert model.uses_opencode_go_transport is True
     assert model._failure is None
     assert model._resolved is not None
     assert model._resolved.base_url == OPENCODE_GO_CANONICAL_BASE_URL
+
+    alias_model = LangChainInvestigationModel(
+        ExplanationConfig(
+            provider="opencode", model=MODEL_NAME, api_key=MODEL_KEY
+        )
+    )
+    assert alias_model.provider == "opencode_go"
+    assert alias_model.uses_opencode_go_transport is True
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        ExplanationConfig(
+            provider="opencode_go", model=None, api_key=MODEL_KEY
+        ),
+        ExplanationConfig(provider="opencode_go", model=MODEL_NAME),
+        ExplanationConfig(
+            provider="opencode_go",
+            model="invalid model name",
+            api_key=MODEL_KEY,
+        ),
+        ExplanationConfig(
+            provider="opencode_go",
+            model=MODEL_NAME,
+            base_url="not-a-valid-base-url",
+            api_key=MODEL_KEY,
+        ),
+    ],
+)
+def test_invalid_opencode_go_config_does_not_use_go_transport(config):
+    model = LangChainInvestigationModel(config)
+    assert model.provider == "opencode_go"
+    assert model.uses_opencode_go_transport is False
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        ExplanationConfig(
+            provider="openai",
+            model=MODEL_NAME,
+            base_url="https://openai.example.invalid/v1",
+            api_key=MODEL_KEY,
+        ),
+        ExplanationConfig(
+            provider="openrouter",
+            model=MODEL_NAME,
+            base_url="https://openrouter.example.invalid/v1",
+            api_key=MODEL_KEY,
+        ),
+        ExplanationConfig(provider="none"),
+    ],
+)
+def test_non_opencode_go_model_does_not_use_go_transport(config):
+    model = LangChainInvestigationModel(config)
+    assert model.uses_opencode_go_transport is False
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {
+            "AFK_INVESTIGATION_PROVIDER": "opencode_go",
+            "AFK_INVESTIGATION_MODEL": MODEL_NAME,
+        },
+        {"AFK_INVESTIGATION_PROVIDER": "opencode_go"},
+        {
+            "AFK_INVESTIGATION_PROVIDER": "opencode_go",
+            "AFK_INVESTIGATION_MODEL": "invalid model name",
+            "OPENCODE_GO_API_KEY": MODEL_KEY,
+        },
+        {
+            "AFK_INVESTIGATION_PROVIDER": "opencode_go",
+            "AFK_INVESTIGATION_MODEL": MODEL_NAME,
+            "OPENCODE_GO_BASE_URL": "not-a-valid-base-url",
+            "OPENCODE_GO_API_KEY": MODEL_KEY,
+        },
+    ],
+)
+def test_invalid_opencode_go_summary_config_does_not_mint_session(
+    monkeypatch, overrides
+):
+    clear_model_env(monkeypatch)
+    for name, value in overrides.items():
+        monkeypatch.setenv(name, value)
+
+    def unexpected_session() -> str:
+        raise AssertionError(
+            "invalid OpenCode Go summary config must not mint a session"
+        )
+
+    monkeypatch.setattr(
+        graph_module, "new_conversation_session_id", unexpected_session
+    )
+    response = post_investigation(make_app(FakeGateway(), FakeAwx()))
+    body = response.json()
+    assert response.status_code == 200
+    assert validate_document(body) == "response"
+    assert body["summary"]["status"] == "unavailable"
+    assert body["summary"]["failure"]["code"] == "invalid_configuration"
 
 
 def test_opencode_go_summary_session_stable_across_turns_and_distinct_per_investigation(
     monkeypatch, caplog
 ):
     clear_model_env(monkeypatch)
+    minted_sessions: List[str] = []
+    real_new_session = graph_module.new_conversation_session_id
+
+    def counting_new_session() -> str:
+        value = real_new_session()
+        minted_sessions.append(value)
+        return value
+
+    monkeypatch.setattr(
+        graph_module, "new_conversation_session_id", counting_new_session
+    )
     calls = {"count": 0}
 
     def model_respond(record: Dict[str, Any]) -> Any:
@@ -2075,6 +2204,9 @@ def test_opencode_go_summary_session_stable_across_turns_and_distinct_per_invest
         # Separate investigations never share a summary session.
         assert sessions[0] != sessions[2]
         assert len(set(sessions)) == 2
+        # Exactly one fresh summary session is minted per investigation.
+        assert len(minted_sessions) == 2
+        assert set(minted_sessions) == set(sessions)
         for request in model_stub.requests:
             headers = request["headers"]
             assert headers["authorization"] == "Bearer {}".format(MODEL_KEY)
@@ -2163,11 +2295,114 @@ def test_opencode_go_summary_and_explanation_sessions_are_distinct(
             assert secret not in caplog.text
 
 
+class _CapturingStateGraph:
+    def __init__(self, captured: Dict[str, Any]) -> None:
+        self.captured = captured
+
+    async def ainvoke(self, initial: Dict[str, Any]) -> Dict[str, Any]:
+        self.captured.update(initial)
+        return {}
+
+
+def test_summary_conversation_session_state_is_only_set_for_opencode_go(
+    monkeypatch,
+):
+    minted: List[str] = []
+    real_new_session = graph_module.new_conversation_session_id
+
+    def counting_new_session() -> str:
+        value = real_new_session()
+        minted.append(value)
+        return value
+
+    monkeypatch.setattr(
+        graph_module, "new_conversation_session_id", counting_new_session
+    )
+
+    def capture_initial(model: Any) -> Dict[str, Any]:
+        captured: Dict[str, Any] = {}
+        investigator = GraphInvestigator(FakeGateway(), FakeAwx(), model=model)
+        monkeypatch.setattr(
+            investigator,
+            "_build_graph",
+            lambda: _CapturingStateGraph(captured),
+        )
+        asyncio.run(investigator.investigate(RUN_ID, RequestBudget(30.0)))
+        return captured
+
+    captured = capture_initial(None)
+    assert captured["conversation_session_id"] is None
+    assert minted == []
+
+    for provider in ("openai", "openrouter"):
+        model = LangChainInvestigationModel(
+            ExplanationConfig(
+                provider=provider,
+                model=MODEL_NAME,
+                base_url="https://{}.example.invalid/v1".format(provider),
+                api_key=MODEL_KEY,
+            )
+        )
+        assert model.provider == provider
+        captured = capture_initial(model)
+        assert captured["conversation_session_id"] is None
+        assert minted == []
+
+    go_model = LangChainInvestigationModel(
+        ExplanationConfig(
+            provider="opencode_go", model=MODEL_NAME, api_key=MODEL_KEY
+        )
+    )
+    assert go_model.provider == "opencode_go"
+    captured = capture_initial(go_model)
+    assert_opaque_session(captured["conversation_session_id"])
+    assert minted == [captured["conversation_session_id"]]
+
+
+def test_non_opencode_go_summary_paths_do_not_mint_sessions(monkeypatch):
+    def unexpected_session() -> str:
+        raise AssertionError(
+            "conversation session must only be minted for OpenCode Go"
+        )
+
+    monkeypatch.setattr(
+        graph_module, "new_conversation_session_id", unexpected_session
+    )
+    clear_model_env(monkeypatch)
+
+    response = post_investigation(make_app(FakeGateway(), FakeAwx()))
+    body = response.json()
+    assert response.status_code == 200
+    assert validate_document(body) == "response"
+    assert body["summary"]["status"] == "unavailable"
+
+    class CustomModel:
+        async def ainvoke(self, payload: Dict[str, Any]) -> Any:
+            return summary_message()
+
+    response = post_investigation(
+        make_app(FakeGateway(), FakeAwx(), model=CustomModel())
+    )
+    body = response.json()
+    assert response.status_code == 200
+    assert validate_document(body) == "response"
+    assert body["summary"]["status"] == "ok"
+
+
 @pytest.mark.parametrize("provider", ["openai", "openrouter"])
 def test_openai_and_openrouter_summary_requests_keep_unchanged_headers(
     monkeypatch, provider
 ):
     clear_model_env(monkeypatch)
+
+    def unexpected_session() -> str:
+        raise AssertionError(
+            "conversation session must only be minted for OpenCode Go"
+        )
+
+    monkeypatch.setattr(
+        graph_module, "new_conversation_session_id", unexpected_session
+    )
 
     def model_respond(record: Dict[str, Any]) -> Any:
         return 200, chat_completion(SUMMARY_OK_CONTENT)

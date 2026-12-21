@@ -172,7 +172,7 @@ records consumed the available slots.
 | Supplemental inspection tool launches | At most 3 per investigation across the approved inspection families. Each launch counts once and is one allowlisted launch `POST`, bounded status `GET` polls up to `MAX_JOB_POLLS` (`600`) and one bounded events `GET`. |
 | Evidence records | At most 50 evidence records in the response. Inspection outputs are also independently capped (for example 50 activity records or redacted pod-log lines); decision-critical baseline evidence is preserved or explicit uncertainty is reported. |
 | Deadline | The shared request budget (60-second default) is created once at request acceptance and never reset. Each supplemental inspection tool launch is bounded by the 180-second graph hard deadline, so the effective deadline is the smaller of the remaining shared request budget and 180 seconds; the investigation can finish earlier. |
-| Per-request state | In-memory only: run ID, baseline and supplemental evidence, launch/deadline/record budgets, tool status, sanitized inspection envelopes and warnings, deterministic decision fields, the conversation-scoped transport session identifier (never returned or logged) and the final summary. There is no checkpointer, persistent store or cross-request state. |
+| Per-request state | In-memory only: run ID, baseline and supplemental evidence, launch/deadline/record budgets, tool status, sanitized inspection envelopes and warnings, deterministic decision fields, the OpenCode Go conversation-scoped transport session identifier when OpenCode Go is the summary provider (never returned or logged) and the final summary. There is no checkpointer, persistent store or cross-request state. |
 | Structured summary | Contract version `"1"` keeps at most 20 findings, 20 hypotheses and 20 next checks; each `text` is non-empty and at most 2000 characters. Citation validation checks only that cited IDs exist in the capped response; claim-evidence support and factual accuracy are not verified, and content remains advisory. |
 
 ## Failure handling and no-mutation boundary
@@ -261,9 +261,11 @@ OpenAI-compatible proxies. Missing or invalid model, base URL or API-key
 configuration still yields a bounded `invalid_configuration` summary result
 while the deterministic investigation is returned unchanged.
 
-The summary path reuses the shared transport helpers in
-`src/afk_investigator/transport.py` rather than reimplementing provider logic.
-For `opencode_go`, every summary Chat Completions request:
+The summary path reuses the shared transport request builder and helpers in
+`src/afk_investigator/transport.py` rather than reimplementing provider logic;
+the shared provider resolver owns provider validation and the canonical Go base
+URL default for both model paths. For `opencode_go`, every summary Chat
+Completions request:
 
 - authenticates with `Authorization: Bearer <OPENCODE_GO_API_KEY>` using the
   configured OpenCode Go API key;
@@ -286,8 +288,11 @@ never returned in responses or written to logs; provider failures and timeouts
 map to fixed sanitized summary failures, and summary output that echoes a
 configured credential or the conversation session is rejected as a policy
 violation. OpenAI and OpenRouter summary requests receive no OpenCode Go
-headers and keep their existing behavior. OpenCode Go is for the subscriber's
-internal use and subject to OpenCode abuse monitoring and enforcement; see
+headers and keep their existing behavior; no conversation session identifier is
+minted for them or for a summary model without a valid OpenCode Go
+configuration. OpenCode Go is for the
+subscriber's internal use and subject to OpenCode abuse monitoring and
+enforcement; see
 `docs/explanations.md#opencode-go-client-requirements-and-deployment-terms`
 for deployment terms. OAuth/browser login, Codex SDK integration and
 ChatGPT/Codex subscription auth are out of scope. Operator enablement, secure
@@ -428,7 +433,9 @@ The implementation must add or update offline API-level graph tests covering:
   `x-opencode-session`, fixed application User-Agent, API-key Bearer auth,
   canonical Go base URL default and override semantics, one stable opaque
   session across summary turns/retries, distinct summary/explanation/
-  investigation sessions, unchanged OpenAI/OpenRouter headers, redaction of
+  investigation sessions, unchanged OpenAI/OpenRouter headers with no session
+  minted for non-Go or summary paths without a valid OpenCode Go configuration,
+  redaction of
   keys/base URLs/raw provider errors/session values on failures and timeouts,
   and echoed credential/session guardrail rejection;
 - the unchanged request entry point, read-only allowlist and absence of any

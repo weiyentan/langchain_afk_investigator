@@ -11,8 +11,9 @@ deploying it still requires the deployment owner's policy decision.
 Before enabling OpenCode Go, the deployment owner must confirm the deployment's
 traffic qualifies and record that policy decision:
 
-- OpenCode Go is for the subscriber's internal use. Confirm the deployment's
-  traffic qualifies before routing investigations through it.
+- OpenCode Go is for the subscriber's internal use only; resale and
+  sublicensing are not permitted. Confirm the deployment's traffic qualifies
+  before routing investigations through it.
 - OpenCode applies abuse monitoring to OpenCode Go traffic and may enforce
   limits or suspend accounts for non-compliant or abusive client behavior.
   Requests therefore carry the required per-conversation `x-opencode-session`
@@ -29,8 +30,14 @@ traffic qualifies and record that policy decision:
   jobs.
 
 See the upstream [OpenCode Go documentation](https://opencode.ai/docs/console/go)
-and [OpenCode Terms of Use](https://opencode.ai/legal/terms-of-service). Related
-implementation details are in [`docs/explanations.md`](explanations.md) and
+and [OpenCode Terms of Use](https://opencode.ai/legal/terms-of-service).
+Upstream links verified 2026-12-21: the Go API is hosted at
+`https://opencode.ai/inference/go` with OpenAI-compatible paths under
+`/openai/v1`, clients must identify with their own application `User-Agent` and
+send a stable `x-opencode-session` per conversation, and use is limited to the
+subscriber's internal use with no resale, sublicensing or credential sharing
+and subject to abuse monitoring. Related implementation details are in
+[`docs/explanations.md`](explanations.md) and
 [`docs/graph-investigation.md`](graph-investigation.md).
 
 ## Exact opt-in provider variables
@@ -112,12 +119,15 @@ and send every Chat Completions request with:
 
 `OPENCODE_GO_BASE_URL` keeps its override semantics for local stubs and
 equivalent OpenAI-compatible proxies; missing base URL configuration defaults to
-the canonical Go URL. OpenAI and OpenRouter explanation and summary requests are
-unchanged and receive no OpenCode Go headers. All requests remain bounded by the
-shared request deadline. Provider failures and timeouts map to fixed sanitized
-failure codes/details; API keys, base URLs, raw provider errors and session
-values are redacted from responses and logs, and third-party HTTP client
-logging is suppressed during model calls.
+the canonical Go URL through the shared provider resolver. OpenAI and OpenRouter
+explanation and summary requests are unchanged, receive no OpenCode Go headers
+and do not mint conversation session identifiers; summary paths without a valid
+OpenCode Go configuration also mint no session. All requests remain bounded by
+the shared request
+deadline. Provider failures and timeouts map to fixed sanitized failure
+codes/details; API keys, base URLs, raw provider errors and session values are
+redacted from responses and logs, and third-party HTTP client logging is
+suppressed during model calls.
 
 ## Secure API-key storage and handling
 
@@ -150,8 +160,11 @@ python3 -m pytest -q tests/test_explanations.py tests/test_graph.py
 python3 -m pytest -q
 ```
 
-The offline suite covers both model paths' required headers, conversation
-session semantics, canonical Go base URL and override handling, secret/error
+The offline suite covers both model paths' shared request builder and required
+headers, conversation session semantics (including no session identifier minted
+for OpenAI, OpenRouter or summary paths without a valid OpenCode Go
+configuration), the shared provider
+resolver's canonical Go base URL default and override handling, secret/error
 redaction, deterministic decision invariance and the gated checks' request
 builder and skip-path helpers. All live checks are skipped by default and no
 live credentials are required for normal CI.

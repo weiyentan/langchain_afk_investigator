@@ -25,11 +25,12 @@ from fastapi.testclient import TestClient
 from afk_investigator.api import create_app
 from afk_investigator.explanations import (
     ExplanationConfig,
-    _resolve_explanation_config,
+    resolve_provider_config,
 )
-from afk_investigator.gateway import GatewayConfig, _valid_token, normalize_base_url
-from afk_investigator.graph import _investigation_config_from_env
+from afk_investigator.gateway import GatewayConfig, normalize_base_url, valid_token
+from afk_investigator.graph import investigation_config_from_env
 from afk_investigator.transport import (
+    OPENCODE_GO_CANONICAL_BASE_URL,
     PROVIDER_OPENCODE_GO,
     application_user_agent,
     new_conversation_session_id,
@@ -40,7 +41,6 @@ from afk_investigator.validate import validate_document
 
 LIVE_TEST_ENABLE_ENV = "AFK_OPENCODE_GO_LIVE_TEST"
 LIVE_RUN_ID_ENV = "AFK_LIVE_AFK_RUN_ID"
-OPENCODE_GO_CANONICAL_BASE_URL = "https://opencode.ai/inference/go/openai/v1"
 LIVE_REQUEST_TIMEOUT_SECONDS = 30.0
 MAX_LIVE_RESPONSE_BYTES = 1_000_000
 MAX_RUN_ID_CHARS = 256
@@ -61,7 +61,7 @@ _LIVE_INVESTIGATION_SKIP_REASON = (
 
 
 def _resolved_opencode_go(config: ExplanationConfig) -> Optional[ExplanationConfig]:
-    resolved, provider, _model, failure = _resolve_explanation_config(config)
+    resolved, provider, _model, failure = resolve_provider_config(config)
     if failure is not None or resolved is None or provider != PROVIDER_OPENCODE_GO:
         return None
     return resolved
@@ -76,7 +76,7 @@ def _live_opencode_go_request_config(
     resolved = _resolved_opencode_go(ExplanationConfig.from_env(env))
     if resolved is not None:
         return resolved
-    return _resolved_opencode_go(_investigation_config_from_env(env))
+    return _resolved_opencode_go(investigation_config_from_env(env))
 
 
 def _live_opencode_go_request_enabled(
@@ -101,10 +101,10 @@ def _live_opencode_go_investigation_enabled(
         return False
     if _resolved_opencode_go(ExplanationConfig.from_env(env)) is None:
         return False
-    if _resolved_opencode_go(_investigation_config_from_env(env)) is None:
+    if _resolved_opencode_go(investigation_config_from_env(env)) is None:
         return False
     gateway = GatewayConfig.from_env(env)
-    if normalize_base_url(gateway.base_url) is None or not _valid_token(gateway.token):
+    if normalize_base_url(gateway.base_url) is None or not valid_token(gateway.token):
         return False
     return _valid_live_run_id(env.get(LIVE_RUN_ID_ENV))
 
@@ -540,7 +540,7 @@ def test_live_opencode_go_post_investigation():
     run_id = os.environ.get(LIVE_RUN_ID_ENV, "").strip()
     request_config = _resolved_opencode_go(ExplanationConfig.from_env())
     investigation_config = _resolved_opencode_go(
-        _investigation_config_from_env()
+        investigation_config_from_env()
     )
     assert request_config is not None and investigation_config is not None
     app = create_app()

@@ -10,6 +10,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from . import __version__
 from .admission import AdmissionConfig, RequestAdmissionGuard
 from .awx import AwxClient, AwxConfig
 from .budget import (
@@ -292,7 +293,7 @@ def create_app(
     )
     app = FastAPI(
         title="AFK Investigator",
-        version="0.1.0",
+        version=__version__,
         docs_url=None,
         redoc_url=None,
         openapi_url=None,

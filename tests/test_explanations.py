@@ -17,6 +17,8 @@ import pytest
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage
 
+from afk_investigator import __version__ as package_version
+from afk_investigator import explanations as explanations_module
 from afk_investigator.api import create_app
 from afk_investigator.awx import AwxConfig
 from afk_investigator.budget import RequestBudget
@@ -33,8 +35,10 @@ from afk_investigator.explanations import (
     fallback_explanation,
     live_provider_configured,
     normalize_provider,
+    resolve_provider_config,
 )
 from afk_investigator.gateway import GatewayConfig
+from afk_investigator.transport import OPENCODE_GO_CANONICAL_BASE_URL
 from afk_investigator.validate import validate_document, validation_errors
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
@@ -308,6 +312,23 @@ def test_explanation_config_loads_all_provider_envs_and_hides_secret():
     assert ExplanationConfig.from_env(
         {"AFK_EXPLANATION_PROVIDER": "mystery"}
     ).provider == "invalid"
+
+
+def test_normalize_provider_edge_cases():
+    assert normalize_provider(None) is None
+    assert normalize_provider(123) is None
+    assert normalize_provider(["opencode_go"]) is None
+    assert normalize_provider("") == "none"
+    assert normalize_provider("   \t") == "none"
+    assert normalize_provider(" none ") == "none"
+    assert normalize_provider("disabled") == "none"
+    assert normalize_provider(" OFF ") == "none"
+    assert normalize_provider("opencode") == "opencode_go"
+    assert normalize_provider(" OpenCode-Go ") == "opencode_go"
+    assert normalize_provider("OPENCODE GO") == "opencode_go"
+    assert normalize_provider("OPENAI") == "openai"
+    assert normalize_provider("openrouter") == "openrouter"
+    assert normalize_provider("mystery") == "invalid"
 
 
 def test_provider_contract_all_three_providers_success_with_local_stub(monkeypatch, caplog):
@@ -2273,12 +2294,7 @@ def expected_package_version() -> str:
 
         return metadata.version("afk-investigator")
     except Exception:
-        pyproject = (Path(__file__).resolve().parents[1] / "pyproject.toml").read_text(
-            encoding="utf-8"
-        )
-        match = re.search(r'(?m)^version\s*=\s*"([^"]+)"', pyproject)
-        assert match is not None
-        return match.group(1)
+        return package_version
 
 
 def expected_user_agent() -> str:
@@ -2291,7 +2307,42 @@ def assert_opaque_session(session: Any) -> None:
     assert MODEL_KEY not in session
 
 
-OPENCODE_GO_CANONICAL_BASE_URL = "https://opencode.ai/inference/go/openai/v1"
+def test_provider_resolver_owns_opencode_go_base_url_default(monkeypatch):
+    env = {
+        "AFK_EXPLANATION_PROVIDER": "opencode_go",
+        "AFK_EXPLANATION_MODEL": MODEL_NAME,
+        "OPENCODE_GO_API_KEY": MODEL_KEY,
+    }
+    config = ExplanationConfig.from_env(env)
+    assert config.base_url is None
+    calls: List[Tuple[Any, Any]] = []
+    real_resolve_base_url = explanations_module.resolve_provider_base_url
+
+    def spy(provider: Any, base_url: Any) -> Any:
+        calls.append((provider, base_url))
+        return real_resolve_base_url(provider, base_url)
+
+    monkeypatch.setattr(explanations_module, "resolve_provider_base_url", spy)
+    resolved, provider, model, failure = resolve_provider_config(config)
+    assert failure is None
+    assert provider == "opencode_go"
+    assert model == MODEL_NAME
+    assert resolved is not None
+    assert resolved.base_url == OPENCODE_GO_CANONICAL_BASE_URL
+    assert calls == [("opencode_go", None)]
+
+    override_url = "http://127.0.0.1:9/v1"
+    override_config = ExplanationConfig.from_env(
+        dict(env, OPENCODE_GO_BASE_URL=override_url)
+    )
+    assert override_config.base_url == override_url
+    override_resolved, _, _, override_failure = resolve_provider_config(
+        override_config
+    )
+    assert override_failure is None
+    assert override_resolved is not None
+    assert override_resolved.base_url == override_url
+    assert calls[-1] == ("opencode_go", override_url)
 
 
 def test_opencode_go_explanation_headers_go_path_and_canonical_default_base_url(
@@ -2347,7 +2398,16 @@ def test_opencode_go_explanation_headers_go_path_and_canonical_default_base_url(
         "OPENCODE_GO_API_KEY": MODEL_KEY,
     }
     config = ExplanationConfig.from_env(env)
-    assert config.base_url == canonical
+    # Env builders return raw configured values; the shared provider resolver
+    # owns the canonical OpenCode Go base URL default.
+    assert config.base_url is None
+    resolved_config, resolved_provider, _, resolved_failure = resolve_provider_config(
+        config
+    )
+    assert resolved_failure is None
+    assert resolved_provider == "opencode_go"
+    assert resolved_config is not None
+    assert resolved_config.base_url == canonical
     base_response = fixture(
         ROOT_FIXTURES / "valid", "response_failure_detected.json"
     )
