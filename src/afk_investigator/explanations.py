@@ -18,7 +18,7 @@ import logging
 import os
 import re
 import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Tuple
 
 from langchain_core.prompts import ChatPromptTemplate
@@ -26,15 +26,22 @@ from langchain_openai import ChatOpenAI
 import langchain_openai
 
 from .budget import RequestBudget
-from .gateway import _valid_token, normalize_base_url
+from .gateway import normalize_base_url, valid_token
 from .rules import DECISION_CATEGORIES, FAILURE_STAGES, RECOMMENDED_ACTIONS
+from .transport import (
+    PROVIDER_OPENCODE_GO,
+    build_chat_openai_client,
+    new_conversation_session_id,
+    normalize_provider_name,
+    resolve_provider_base_url,
+)
 
 _ORIGINAL_CHAT_OPENAI = ChatOpenAI
+ChainFactory = Callable[..., Any]
 
 logger = logging.getLogger(__name__)
 
 PROVIDER_OPENAI = "openai"
-PROVIDER_OPENCODE_GO = "opencode_go"
 PROVIDER_OPENROUTER = "openrouter"
 PROVIDER_NONE = "none"
 PROVIDER_INVALID = "invalid"
@@ -119,11 +126,9 @@ def normalize_provider(value: Any) -> Optional[str]:
     """Normalize a provider selector to a canonical name, ``none`` or invalid."""
     if not isinstance(value, str):
         return None
-    normalized = value.strip().lower().replace("-", "_").replace(" ", "_")
-    if normalized in ("", "none", "disabled", "off"):
+    normalized = normalize_provider_name(value)
+    if normalized is None or normalized in ("none", "disabled", "off"):
         return PROVIDER_NONE
-    if normalized == "opencode":
-        return PROVIDER_OPENCODE_GO
     if normalized in SUPPORTED_PROVIDERS:
         return normalized
     return PROVIDER_INVALID
@@ -172,7 +177,7 @@ class ExplanationConfig:
 
 
 def _valid_model_name(value: Any) -> bool:
-    return _valid_token(value)
+    return valid_token(value)
 
 
 def _resolve_config(
@@ -213,7 +218,7 @@ def _resolve_config(
             "invalid_configuration",
             "The explanation provider base URL is not configured or is invalid.",
         )
-    if not _valid_token(config.api_key):
+    if not valid_token(config.api_key):
         return None, provider, model_info, (
             "failed",
             "invalid_configuration",
@@ -226,6 +231,20 @@ def _resolve_config(
         api_key=config.api_key,
     )
     return resolved, provider, model_info, None
+
+
+def resolve_provider_config(
+    config: ExplanationConfig,
+) -> Tuple[Optional[ExplanationConfig], Optional[str], Optional[str], Optional[Tuple[str, str, str]]]:
+    """Resolve and validate provider configuration for model paths.
+
+    Applies the canonical OpenCode Go base URL default before shared
+    validation.  Used by the explanation path, the LangGraph summary path and
+    live-provider checks.
+    """
+    provider = normalize_provider(config.provider)
+    base_url = resolve_provider_base_url(provider, config.base_url)
+    return _resolve_config(replace(config, base_url=base_url))
 
 
 def fallback_explanation(
@@ -277,7 +296,10 @@ def _suppress_provider_transport_logs() -> Iterator[None]:
 
 
 def _default_chain_factory(
-    config: ExplanationConfig, timeout_seconds: float
+    config: ExplanationConfig,
+    timeout_seconds: float,
+    *,
+    session_id: Optional[str] = None,
 ) -> Any:
     prompt = ChatPromptTemplate.from_messages(
         [("system", SYSTEM_PROMPT), ("human", HUMAN_TEMPLATE)]
@@ -287,20 +309,45 @@ def _default_chain_factory(
     llm_cls = ChatOpenAI
     if llm_cls is _ORIGINAL_CHAT_OPENAI:
         llm_cls = getattr(langchain_openai, "ChatOpenAI", ChatOpenAI)
-    # No tools are bound and no retries are allowed, so the model cannot write
-    # to AFK/AWX or extend the shared request budget.
-    llm = llm_cls(
+    # Only OpenCode Go adds provider-specific headers; OpenAI and OpenRouter
+    # keep their existing request headers and behavior.  No tools are bound
+    # and no retries are allowed, so the model cannot write to AFK/AWX or
+    # extend the shared request budget.
+    llm = build_chat_openai_client(
+        llm_cls,
+        provider=config.provider,
         model=config.model,
         api_key=config.api_key,
         base_url=config.base_url,
-        temperature=0,
-        max_retries=0,
-        timeout=timeout_seconds,
+        timeout_seconds=timeout_seconds,
+        session_id=session_id,
     )
     try:
         return prompt | llm
     except TypeError:
         return llm
+
+
+def _invoke_chain_factory(
+    factory: Callable[..., Any],
+    config: ExplanationConfig,
+    timeout_seconds: float,
+    session_id: Optional[str],
+) -> Any:
+    """Call a chain factory, passing session_id only if it accepts one."""
+    if session_id is None:
+        return factory(config, timeout_seconds)
+    try:
+        parameters = inspect.signature(factory).parameters
+    except (TypeError, ValueError):
+        return factory(config, timeout_seconds)
+    accepts_session = "session_id" in parameters or any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters.values()
+    )
+    if accepts_session:
+        return factory(config, timeout_seconds, session_id=session_id)
+    return factory(config, timeout_seconds)
 
 
 async def _run_in_daemon_thread(func: Callable[[], Any]) -> Any:
@@ -1812,15 +1859,23 @@ class ExplanationGenerator:
         self,
         config: Optional[ExplanationConfig] = None,
         *,
-        chain_factory: Optional[Callable[[ExplanationConfig, float], Any]] = None,
+        chain_factory: Optional[ChainFactory] = None,
     ) -> None:
+        """Initialize the generator.
+
+        ``chain_factory`` is called with ``(config, timeout_seconds)`` and may
+        also accept an optional ``session_id`` keyword argument, which is passed
+        only when the factory supports it.
+        """
         self.config = config if config is not None else ExplanationConfig()
         self._chain_factory = chain_factory if chain_factory is not None else _default_chain_factory
 
     async def generate(
         self, response: Mapping[str, Any], budget: RequestBudget
     ) -> Dict[str, Any]:
-        resolved, provider, model, config_failure = _resolve_config(self.config)
+        resolved, provider, model, config_failure = resolve_provider_config(
+            self.config
+        )
         if config_failure is not None:
             status, code, detail = config_failure
             return fallback_explanation(
@@ -1840,9 +1895,19 @@ class ExplanationGenerator:
                 model=model,
             )
         prompt_payload = _build_prompt_payload(response)
+        # One fresh opaque session per explanation conversation; it is baked
+        # into the chain's OpenCode Go headers and reused by retries within
+        # this conversation.
+        session_id = (
+            new_conversation_session_id()
+            if provider == PROVIDER_OPENCODE_GO
+            else None
+        )
         try:
             with _suppress_provider_transport_logs():
-                chain = self._chain_factory(resolved, remaining)
+                chain = _invoke_chain_factory(
+                    self._chain_factory, resolved, remaining, session_id
+                )
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -1912,5 +1977,5 @@ class ExplanationGenerator:
 def live_provider_configured(environ: Optional[Mapping[str, str]] = None) -> bool:
     """Whether an optional live-provider test has valid runtime credentials."""
     config = ExplanationConfig.from_env(environ)
-    resolved, _, _, failure = _resolve_config(config)
+    resolved, _, _, failure = resolve_provider_config(config)
     return resolved is not None and failure is None

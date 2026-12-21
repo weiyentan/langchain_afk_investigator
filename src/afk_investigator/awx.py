@@ -28,7 +28,7 @@ from .gateway import (
     _is_valid_timestamp,
     _optional_identifier,
     _safe_now,
-    _valid_token,
+    valid_token,
     normalize_base_url,
     normalize_max_response_bytes,
     read_bounded_response_bytes,
@@ -745,7 +745,7 @@ class AwxClient:
         if base_url is None:
             logger.warning("AWX request skipped: base URL is not configured or invalid")
             return _failure("failed", "AWX base URL is not configured or invalid.")
-        if not _valid_token(self.config.token):
+        if not valid_token(self.config.token):
             logger.warning("AWX request skipped: credentials are not configured")
             return _failure("failed", "AWX credentials are not configured.")
 
@@ -827,7 +827,7 @@ class AwxClient:
         if base_url is None:
             logger.warning("AWX request skipped: base URL is not configured or invalid")
             return _failure("failed", "AWX base URL is not configured or invalid.")
-        if not _valid_token(self.config.token):
+        if not valid_token(self.config.token):
             logger.warning("AWX request skipped: credentials are not configured")
             return _failure("failed", "AWX credentials are not configured.")
 
@@ -916,7 +916,7 @@ class AwxClient:
         base_url = normalize_base_url(self.config.base_url)
         if base_url is None:
             raise AwxInspectionError("unavailable")
-        if not _valid_token(self.config.token):
+        if not valid_token(self.config.token):
             raise AwxInspectionError("unauthorized")
         timeout_seconds = resolve_timeout(self._timeout_seconds, budget)
         if timeout_seconds is None:

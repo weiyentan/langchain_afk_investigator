@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "afk-investigator"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Versioned JSON contract and deterministic rules for read-only AFK run investigations"
 requires-python = ">=3.9"
 dependencies = [
@@ -23,6 +23,9 @@ afk-investigator-api = "afk_investigator.api:main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}
+
+[tool.setuptools.dynamic]
+version = {attr = "afk_investigator.__version__"}
 
 [tool.setuptools.packages.find]
 where = ["src"]

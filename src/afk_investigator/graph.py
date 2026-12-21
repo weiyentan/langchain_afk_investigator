@@ -39,9 +39,9 @@ from .explanations import (
     ExplanationConfig,
     _action_claim,
     _map_provider_exception,
-    _resolve_config,
     _suppress_provider_transport_logs,
     normalize_provider,
+    resolve_provider_config,
 )
 from .gateway import GatewayFetchResult, utc_now_iso
 from .inspection import (
@@ -54,6 +54,11 @@ from .inspection import (
     AwxInspectionAdapter,
     InspectionEnvelope,
     validate_tool_arguments,
+)
+from .transport import (
+    PROVIDER_OPENCODE_GO,
+    build_chat_openai_client,
+    new_conversation_session_id,
 )
 
 logger = logging.getLogger(__name__)
@@ -133,7 +138,7 @@ def investigation_env_present(environ: Optional[Mapping[str, str]] = None) -> bo
     )
 
 
-def _investigation_config_from_env(
+def investigation_config_from_env(
     environ: Optional[Mapping[str, str]] = None,
 ) -> ExplanationConfig:
     env = os.environ if environ is None else environ
@@ -159,14 +164,32 @@ class LangChainInvestigationModel:
 
     def __init__(self, config: ExplanationConfig) -> None:
         self.config = config
-        resolved, provider, model, failure = _resolve_config(config)
+        resolved, provider, model, failure = resolve_provider_config(config)
         self._resolved = resolved
         self._provider = provider
         self._model = model
         self._failure = failure
 
+    @property
+    def provider(self) -> Optional[str]:
+        """Return the normalized provider selected for this model."""
+        return self._provider
+
+    @property
+    def uses_opencode_go_transport(self) -> bool:
+        """Whether this model has a valid OpenCode Go request configuration."""
+        return (
+            self._provider == PROVIDER_OPENCODE_GO
+            and self._resolved is not None
+            and self._failure is None
+        )
+
     async def ainvoke(
-        self, payload: Mapping[str, Any], *, timeout_seconds: Optional[float] = None
+        self,
+        payload: Mapping[str, Any],
+        *,
+        timeout_seconds: Optional[float] = None,
+        session_id: Optional[str] = None,
     ) -> Any:
         if self._failure is not None:
             _, code, _ = self._failure
@@ -175,13 +198,16 @@ class LangChainInvestigationModel:
         if resolved is None:
             raise InvestigationModelError("invalid_configuration")
         timeout = float(timeout_seconds) if timeout_seconds and timeout_seconds > 0 else 1.0
-        llm = ChatOpenAI(
+        # Only OpenCode Go adds provider-specific headers; OpenAI and
+        # OpenRouter keep their existing request headers and behavior.
+        llm = build_chat_openai_client(
+            ChatOpenAI,
+            provider=self._provider,
             model=resolved.model,
             api_key=resolved.api_key,
             base_url=resolved.base_url,
-            temperature=0,
-            max_retries=0,
-            timeout=timeout,
+            timeout_seconds=timeout,
+            session_id=session_id,
         )
         tool_specs = []
         for item in payload.get("available_tools", []) or []:
@@ -213,7 +239,7 @@ def investigation_model_from_env(
 ) -> Optional[Any]:
     if not investigation_env_present(environ):
         return None
-    return LangChainInvestigationModel(_investigation_config_from_env(environ))
+    return LangChainInvestigationModel(investigation_config_from_env(environ))
 
 
 def unavailable_summary(
@@ -953,6 +979,7 @@ class InvestigationState(TypedDict, total=False):
     afk_run_id: str
     budget: RequestBudget
     graph_deadline_at: float
+    conversation_session_id: Optional[str]
     evidence: List[Dict[str, Any]]
     execution_bindings: List[Dict[str, Any]]
     source_states: List[Dict[str, Any]]
@@ -1253,13 +1280,22 @@ class GraphInvestigator:
             },
         }
 
-    async def _invoke_model(self, payload: Mapping[str, Any], timeout: float) -> Any:
+    async def _invoke_model(
+        self,
+        payload: Mapping[str, Any],
+        timeout: float,
+        *,
+        session_id: Optional[str] = None,
+    ) -> Any:
         model = self._model
         if model is None:
             raise InvestigationModelError("not_configured")
         if isinstance(model, LangChainInvestigationModel):
             return await asyncio.wait_for(
-                model.ainvoke(payload, timeout_seconds=timeout), timeout=timeout
+                model.ainvoke(
+                    payload, timeout_seconds=timeout, session_id=session_id
+                ),
+                timeout=timeout,
             )
         ainvoke = getattr(model, "ainvoke", None)
         if callable(ainvoke):
@@ -1310,7 +1346,11 @@ class GraphInvestigator:
             return self._model_failure(state, "deadline_exceeded")
         payload = self._model_payload(state)
         try:
-            result = await self._invoke_model(payload, remaining)
+            result = await self._invoke_model(
+                payload,
+                remaining,
+                session_id=state.get("conversation_session_id"),
+            )
         except asyncio.TimeoutError:
             return self._model_failure(state, "timed_out")
         except InvestigationModelError as exc:
@@ -1355,7 +1395,15 @@ class GraphInvestigator:
             for item in state.get("evidence", [])
             if isinstance(item, dict) and isinstance(item.get("evidence_id"), str)
         }
-        summary, failure_code = _parse_summary(content, known_ids, self._secrets)
+        secrets = list(self._secrets)
+        session_id = state.get("conversation_session_id")
+        if (
+            isinstance(session_id, str)
+            and session_id
+            and session_id not in secrets
+        ):
+            secrets.append(session_id)
+        summary, failure_code = _parse_summary(content, known_ids, secrets)
         if failure_code is not None or summary is None:
             return self._model_failure(state, failure_code or "malformed_output")
         return {
@@ -1550,14 +1598,30 @@ class GraphInvestigator:
         # No checkpointer: state lives only for this request invocation.
         return builder.compile()
 
+    def _summary_uses_opencode_go(self) -> bool:
+        model = self._model
+        if not isinstance(model, LangChainInvestigationModel):
+            return False
+        return model.uses_opencode_go_transport
+
     async def investigate(
         self, afk_run_id: str, budget: RequestBudget
     ) -> GraphInvestigationResult:
         graph = self._build_graph()
+        # OpenCode Go summary conversations with a valid Go configuration get
+        # one fresh opaque session reused across model turns and retries within
+        # this investigation only.  Other providers, invalid configurations and
+        # custom/mock models receive no session identifier.
+        conversation_session_id = (
+            new_conversation_session_id()
+            if self._summary_uses_opencode_go()
+            else None
+        )
         initial: InvestigationState = {
             "afk_run_id": afk_run_id,
             "budget": budget,
             "graph_deadline_at": budget.now() + self._graph_deadline_seconds,
+            "conversation_session_id": conversation_session_id,
             "evidence": [],
             "execution_bindings": [],
             "source_states": [],

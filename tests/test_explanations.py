@@ -6,6 +6,7 @@ import inspect
 import json
 import logging
 import os
+import re
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -16,6 +17,8 @@ import pytest
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage
 
+from afk_investigator import __version__ as package_version
+from afk_investigator import explanations as explanations_module
 from afk_investigator.api import create_app
 from afk_investigator.awx import AwxConfig
 from afk_investigator.budget import RequestBudget
@@ -26,13 +29,16 @@ from afk_investigator.explanations import (
     ExplanationConfig,
     ExplanationGenerator,
     _action_claim,
+    _default_chain_factory,
     _extract_text,
     explanation_env_present,
     fallback_explanation,
     live_provider_configured,
     normalize_provider,
+    resolve_provider_config,
 )
 from afk_investigator.gateway import GatewayConfig
+from afk_investigator.transport import OPENCODE_GO_CANONICAL_BASE_URL
 from afk_investigator.validate import validate_document, validation_errors
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
@@ -308,6 +314,23 @@ def test_explanation_config_loads_all_provider_envs_and_hides_secret():
     ).provider == "invalid"
 
 
+def test_normalize_provider_edge_cases():
+    assert normalize_provider(None) is None
+    assert normalize_provider(123) is None
+    assert normalize_provider(["opencode_go"]) is None
+    assert normalize_provider("") == "none"
+    assert normalize_provider("   \t") == "none"
+    assert normalize_provider(" none ") == "none"
+    assert normalize_provider("disabled") == "none"
+    assert normalize_provider(" OFF ") == "none"
+    assert normalize_provider("opencode") == "opencode_go"
+    assert normalize_provider(" OpenCode-Go ") == "opencode_go"
+    assert normalize_provider("OPENCODE GO") == "opencode_go"
+    assert normalize_provider("OPENAI") == "openai"
+    assert normalize_provider("openrouter") == "openrouter"
+    assert normalize_provider("mystery") == "invalid"
+
+
 def test_provider_contract_all_three_providers_success_with_local_stub(monkeypatch, caplog):
     for provider in SUPPORTED_PROVIDERS:
         clear_explanation_env(monkeypatch)
@@ -355,6 +378,17 @@ def test_provider_contract_all_three_providers_success_with_local_stub(monkeypat
                     assert request["headers"]["authorization"] == "Bearer {}".format(
                         MODEL_KEY
                     )
+                    user_agent = request["headers"].get("user-agent", "")
+                    if provider == "opencode_go":
+                        assert_opaque_session(
+                            request["headers"].get("x-opencode-session")
+                        )
+                        assert user_agent == expected_user_agent()
+                        assert "OpenAI/Python" not in user_agent
+                        assert "httpx" not in user_agent.lower()
+                    else:
+                        assert "x-opencode-session" not in request["headers"]
+                        assert user_agent != expected_user_agent()
                     request_json = json.loads(request["body"].decode("utf-8"))
                     assert request_json["model"] == MODEL_NAME
                     assert "tools" not in request_json
@@ -2252,6 +2286,374 @@ def test_negated_clause_action_claim_runs_in_bounded_time():
         f"_action_claim took {elapsed:.3f}s on {len(text)} bytes of repeated "
         "negated clauses"
     )
+
+
+def expected_package_version() -> str:
+    try:
+        from importlib import metadata
+
+        return metadata.version("afk-investigator")
+    except Exception:
+        return package_version
+
+
+def expected_user_agent() -> str:
+    return "langchain-afk-investigator/{}".format(expected_package_version())
+
+
+def assert_opaque_session(session: Any) -> None:
+    assert isinstance(session, str)
+    assert re.fullmatch(r"[0-9a-f]{32}", session) is not None
+    assert MODEL_KEY not in session
+
+
+def test_provider_resolver_owns_opencode_go_base_url_default(monkeypatch):
+    env = {
+        "AFK_EXPLANATION_PROVIDER": "opencode_go",
+        "AFK_EXPLANATION_MODEL": MODEL_NAME,
+        "OPENCODE_GO_API_KEY": MODEL_KEY,
+    }
+    config = ExplanationConfig.from_env(env)
+    assert config.base_url is None
+    calls: List[Tuple[Any, Any]] = []
+    real_resolve_base_url = explanations_module.resolve_provider_base_url
+
+    def spy(provider: Any, base_url: Any) -> Any:
+        calls.append((provider, base_url))
+        return real_resolve_base_url(provider, base_url)
+
+    monkeypatch.setattr(explanations_module, "resolve_provider_base_url", spy)
+    resolved, provider, model, failure = resolve_provider_config(config)
+    assert failure is None
+    assert provider == "opencode_go"
+    assert model == MODEL_NAME
+    assert resolved is not None
+    assert resolved.base_url == OPENCODE_GO_CANONICAL_BASE_URL
+    assert calls == [("opencode_go", None)]
+
+    override_url = "http://127.0.0.1:9/v1"
+    override_config = ExplanationConfig.from_env(
+        dict(env, OPENCODE_GO_BASE_URL=override_url)
+    )
+    assert override_config.base_url == override_url
+    override_resolved, _, _, override_failure = resolve_provider_config(
+        override_config
+    )
+    assert override_failure is None
+    assert override_resolved is not None
+    assert override_resolved.base_url == override_url
+    assert calls[-1] == ("opencode_go", override_url)
+
+
+def test_opencode_go_explanation_headers_go_path_and_canonical_default_base_url(
+    monkeypatch, caplog
+):
+    clear_explanation_env(monkeypatch)
+    with StubServer(gateway_responder()) as gw:
+        with StubServer(awx_responder()) as awx:
+            def model_respond(record: Dict[str, Any]) -> Tuple[Any, ...]:
+                body = json.loads(record["body"].decode("utf-8"))
+                return 200, chat_completion(
+                    FAILURE_TEXT, body.get("model", MODEL_NAME)
+                )
+
+            with StubServer(model_respond) as model_stub:
+                configure_explanation_env(
+                    monkeypatch,
+                    "opencode_go",
+                    model_stub.base_url + "/inference/go/openai/v1",
+                )
+                with caplog.at_level(logging.DEBUG):
+                    response, _ = post_investigation(make_app(gw, awx))
+                assert response.status_code == 200
+                body = response.json()
+                assert validate_document(body) == "response"
+                assert body["explanation"]["status"] == "ok"
+                assert len(model_stub.requests) == 1
+                request = model_stub.requests[0]
+                assert request["path"] == "/inference/go/openai/v1/chat/completions"
+                assert request["headers"]["authorization"] == "Bearer {}".format(
+                    MODEL_KEY
+                )
+                session = request["headers"].get("x-opencode-session")
+                assert_opaque_session(session)
+                user_agent = request["headers"].get("user-agent", "")
+                assert user_agent == expected_user_agent()
+                assert user_agent.startswith("langchain-afk-investigator/")
+                assert "OpenAI/Python" not in user_agent
+                assert "httpx" not in user_agent.lower()
+                assert session not in response.text
+                assert session not in caplog.text
+                assert MODEL_KEY not in response.text
+                assert MODEL_KEY not in caplog.text
+                assert model_stub.base_url not in response.text
+                assert model_stub.base_url not in caplog.text
+
+    # The canonical Go base URL is documented and is the default when the
+    # OpenCode Go base URL environment variable is absent.
+    canonical = OPENCODE_GO_CANONICAL_BASE_URL
+    env = {
+        "AFK_EXPLANATION_PROVIDER": "opencode_go",
+        "AFK_EXPLANATION_MODEL": MODEL_NAME,
+        "OPENCODE_GO_API_KEY": MODEL_KEY,
+    }
+    config = ExplanationConfig.from_env(env)
+    # Env builders return raw configured values; the shared provider resolver
+    # owns the canonical OpenCode Go base URL default.
+    assert config.base_url is None
+    resolved_config, resolved_provider, _, resolved_failure = resolve_provider_config(
+        config
+    )
+    assert resolved_failure is None
+    assert resolved_provider == "opencode_go"
+    assert resolved_config is not None
+    assert resolved_config.base_url == canonical
+    base_response = fixture(
+        ROOT_FIXTURES / "valid", "response_failure_detected.json"
+    )
+    for candidate in (
+        config,
+        ExplanationConfig(
+            provider="opencode_go", model=MODEL_NAME, api_key=MODEL_KEY
+        ),
+    ):
+        captured: List[ExplanationConfig] = []
+        generator = ExplanationGenerator(
+            candidate,
+            chain_factory=lambda resolved, timeout: captured.append(resolved)
+            or FakeChain(
+                result=AIMessage(
+                    content=(
+                        "The deterministic decision is failure_detected with "
+                        "recommended action inspect_failure. No action has been taken."
+                    )
+                )
+            ),
+        )
+        explanation = asyncio.run(
+            generator.generate(copy.deepcopy(base_response), RequestBudget(30.0))
+        )
+        assert explanation["status"] == "ok"
+        assert len(captured) == 1
+        assert captured[0].base_url == canonical
+
+
+def test_opencode_go_session_unique_per_conversation_and_reused_within_retry(
+    monkeypatch, caplog
+):
+    clear_explanation_env(monkeypatch)
+    with StubServer(gateway_responder()) as gw:
+        with StubServer(awx_responder()) as awx:
+            def model_respond(record: Dict[str, Any]) -> Tuple[Any, ...]:
+                body = json.loads(record["body"].decode("utf-8"))
+                return 200, chat_completion(
+                    FAILURE_TEXT, body.get("model", MODEL_NAME)
+                )
+
+            with StubServer(model_respond) as model_stub:
+                configure_explanation_env(
+                    monkeypatch, "opencode_go", model_stub.base_url + "/v1"
+                )
+                app = make_app(gw, awx)
+                with TestClient(app) as client:
+                    with caplog.at_level(logging.DEBUG):
+                        first = client.post(
+                            "/v1/investigations", json={"afk_run_id": RUN_ID}
+                        )
+                        second = client.post(
+                            "/v1/investigations", json={"afk_run_id": RUN_ID}
+                        )
+                assert first.status_code == 200
+                assert second.status_code == 200
+                assert validate_document(first.json()) == "response"
+                assert validate_document(second.json()) == "response"
+                assert first.json()["explanation"]["status"] == "ok"
+                assert second.json()["explanation"]["status"] == "ok"
+                assert len(model_stub.requests) == 2
+                sessions = [
+                    request["headers"].get("x-opencode-session")
+                    for request in model_stub.requests
+                ]
+                for session in sessions:
+                    assert_opaque_session(session)
+                assert sessions[0] != sessions[1]
+                for session in sessions:
+                    assert session not in first.text
+                    assert session not in second.text
+                    assert session not in caplog.text
+                assert MODEL_KEY not in caplog.text
+
+            # A retry within one explanation conversation reuses its session.
+            state = {"calls": 0}
+
+            def retry_model(record: Dict[str, Any]) -> Tuple[Any, ...]:
+                state["calls"] += 1
+                if state["calls"] == 1:
+                    return 500, {
+                        "error": {
+                            "message": "transient {}".format(MODEL_KEY),
+                            "type": "server_error",
+                        }
+                    }
+                body = json.loads(record["body"].decode("utf-8"))
+                return 200, chat_completion(
+                    FAILURE_TEXT, body.get("model", MODEL_NAME)
+                )
+
+            with StubServer(retry_model) as retry_stub:
+                configure_explanation_env(
+                    monkeypatch, "opencode_go", retry_stub.base_url + "/v1"
+                )
+                real_factory = _default_chain_factory
+
+                class RetryChain:
+                    def __init__(self, inner: Any) -> None:
+                        self.inner = inner
+
+                    async def ainvoke(self, inputs: Dict[str, Any]) -> Any:
+                        try:
+                            return await self.inner.ainvoke(inputs)
+                        except Exception:
+                            return await self.inner.ainvoke(inputs)
+
+                def factory(
+                    config: ExplanationConfig,
+                    timeout_seconds: float,
+                    session_id: str = None,
+                ) -> Any:
+                    return RetryChain(
+                        real_factory(
+                            config, timeout_seconds, session_id=session_id
+                        )
+                    )
+
+                generator = ExplanationGenerator(
+                    ExplanationConfig.from_env(), chain_factory=factory
+                )
+                with caplog.at_level(logging.DEBUG):
+                    response, _ = post_investigation(
+                        make_app(gw, awx, explanation_generator=generator)
+                    )
+                body = response.json()
+                assert response.status_code == 200
+                assert validate_document(body) == "response"
+                assert body["explanation"]["status"] == "ok"
+                assert len(retry_stub.requests) == 2
+                retry_sessions = [
+                    request["headers"].get("x-opencode-session")
+                    for request in retry_stub.requests
+                ]
+                assert_opaque_session(retry_sessions[0])
+                assert retry_sessions[0] == retry_sessions[1]
+                assert retry_sessions[0] not in response.text
+                assert retry_sessions[0] not in caplog.text
+                assert MODEL_KEY not in response.text
+                assert MODEL_KEY not in caplog.text
+
+
+def test_opencode_go_failure_timeout_redaction_and_invalid_config(
+    monkeypatch, caplog
+):
+    clear_explanation_env(monkeypatch)
+    with StubServer(gateway_responder()) as gw:
+        with StubServer(awx_responder()) as awx:
+            baseline = post_investigation(make_app(gw, awx))[0].json()
+
+            def error_model(record: Dict[str, Any]) -> Tuple[Any, ...]:
+                session = record["headers"].get("x-opencode-session", "")
+                message = "bad key {} path {} session {}".format(
+                    MODEL_KEY, record.get("path"), session
+                )
+                return 401, {
+                    "error": {"message": message, "type": "invalid_request_error"}
+                }
+
+            with StubServer(error_model) as model_stub:
+                configure_explanation_env(
+                    monkeypatch, "opencode_go", model_stub.base_url + "/v1"
+                )
+                with caplog.at_level(logging.DEBUG):
+                    response, _ = post_investigation(make_app(gw, awx))
+                body = response.json()
+                assert response.status_code == 200
+                assert validate_document(body) == "response"
+                assert deterministic_only(body) == deterministic_only(baseline)
+                assert body["explanation"]["status"] == "failed"
+                assert body["explanation"]["failure"]["code"] == "credential_rejected"
+                assert body["explanation"]["provider"] == "opencode_go"
+                assert len(model_stub.requests) == 1
+                session = model_stub.requests[0]["headers"].get(
+                    "x-opencode-session"
+                )
+                assert_opaque_session(session)
+                assert session not in response.text
+                assert session not in caplog.text
+                assert MODEL_KEY not in response.text
+                assert MODEL_KEY not in caplog.text
+                assert model_stub.base_url not in response.text
+                assert model_stub.base_url not in caplog.text
+                assert "bad key" not in response.text
+                assert "bad key" not in caplog.text
+
+            def slow_model(record: Dict[str, Any]) -> Tuple[Any, ...]:
+                return 200, chat_completion(FAILURE_TEXT), 2.0
+
+            with StubServer(slow_model) as model_stub:
+                configure_explanation_env(
+                    monkeypatch, "opencode_go", model_stub.base_url + "/v1"
+                )
+                with caplog.at_level(logging.DEBUG):
+                    response, elapsed = post_investigation(
+                        make_app(gw, awx, deadline_seconds=0.4)
+                    )
+                assert elapsed < 0.4 + 0.55, elapsed
+                body = response.json()
+                assert validate_document(body) == "response"
+                assert deterministic_only(body) == deterministic_only(baseline)
+                assert body["explanation"]["status"] == "failed"
+                assert body["explanation"]["failure"]["code"] == "timed_out"
+                assert len(model_stub.requests) == 1
+                session = model_stub.requests[0]["headers"].get(
+                    "x-opencode-session"
+                )
+                assert_opaque_session(session)
+                assert session not in response.text
+                assert session not in caplog.text
+                assert MODEL_KEY not in response.text
+                assert MODEL_KEY not in caplog.text
+                assert model_stub.base_url not in response.text
+
+            for config in (
+                ExplanationConfig(provider="opencode_go", model=MODEL_NAME),
+                ExplanationConfig(
+                    provider="opencode_go",
+                    model=MODEL_NAME,
+                    base_url="not a url",
+                    api_key=MODEL_KEY,
+                ),
+            ):
+                calls: List[Any] = []
+                generator = ExplanationGenerator(
+                    config,
+                    chain_factory=lambda resolved, timeout: calls.append(
+                        resolved
+                    )
+                    or FakeChain(result=AIMessage(content=FAILURE_TEXT)),
+                )
+                response, _ = post_investigation(
+                    make_app(gw, awx, explanation_generator=generator)
+                )
+                body = response.json()
+                assert response.status_code == 200
+                assert validate_document(body) == "response"
+                assert deterministic_only(body) == deterministic_only(baseline)
+                assert body["explanation"]["status"] == "failed"
+                assert (
+                    body["explanation"]["failure"]["code"]
+                    == "invalid_configuration"
+                )
+                assert body["explanation"]["provider"] == "opencode_go"
+                assert calls == []
 
 
 def _live_provider_enabled() -> bool:

@@ -4,6 +4,8 @@ import asyncio
 import copy
 import json
 import logging
+import re
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
@@ -13,15 +15,28 @@ import pytest
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage
 
+from afk_investigator import graph as graph_module
 from afk_investigator.api import create_app
 from afk_investigator.awx import AwxConfig, AwxFetchResult
 from afk_investigator.budget import RequestBudget
+from afk_investigator.explanations import (
+    EXPLANATION_ENV_VARS,
+    PROVIDER_ENV_NAMES,
+    ExplanationConfig,
+    resolve_provider_config,
+)
 from afk_investigator.gateway import GatewayConfig, GatewayFetchResult
 from afk_investigator.graph import (
     GraphInvestigator,
+    LangChainInvestigationModel,
     MAX_TOOL_CALLS,
     bound_evidence,
+    investigation_config_from_env,
     ok_summary,
+)
+from afk_investigator.transport import (
+    OPENCODE_GO_CANONICAL_BASE_URL,
+    application_user_agent,
 )
 from afk_investigator.validate import validate_document, validation_errors
 
@@ -1748,3 +1763,794 @@ def test_graph_mixed_unknown_citation_rejects_summary_as_ungrounded():
     assert body["summary"]["next_checks"] == []
     assert body["decision"]["category"] == "failure_detected"
     assert body["failure_stage"]["value"] == "execution"
+
+
+MODEL_NAME = "test-model"
+MODEL_KEY = "test-summary-model-key-not-live-credential"
+SUMMARY_OK_CONTENT = json.dumps(
+    {
+        "findings": [
+            {
+                "text": "The AWX job for execution exec-1 failed.",
+                "evidence_ids": ["ev-awx-job-101"],
+            }
+        ],
+        "hypotheses": [],
+        "next_checks": [],
+    }
+)
+EXPLANATION_OK_TEXT = (
+    "The deterministic decision is failure_detected with recommended action "
+    "inspect_failure. Evidence ev-awx-job-101 is linked to the failed "
+    "execution. No action has been taken."
+)
+
+
+class _ModelStubHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+class ModelStubServer:
+    """Local offline OpenAI-compatible endpoint for summary/explanation tests."""
+
+    def __init__(self, responder: Any) -> None:
+        self.responder = responder
+        self.requests: List[Dict[str, Any]] = []
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def _handle(self) -> None:
+                length = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(length) if length else b""
+                record = {
+                    "method": self.command,
+                    "path": self.path,
+                    "headers": {k.lower(): v for k, v in self.headers.items()},
+                    "body": body,
+                }
+                outer.requests.append(record)
+                response = outer.responder(record)
+                status, payload = response[0], response[1]
+                delay = response[2] if len(response) > 2 else 0.0
+                if delay:
+                    time.sleep(float(delay))
+                encoded = (
+                    json.dumps(payload).encode("utf-8")
+                    if isinstance(payload, (dict, list))
+                    else str(payload).encode("utf-8")
+                )
+                try:
+                    self.send_response(int(status))
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(encoded)))
+                    self.end_headers()
+                    self.wfile.write(encoded)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+
+            do_POST = _handle
+
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+        self._server = _ModelStubHTTPServer(("127.0.0.1", 0), Handler)
+        self._thread = threading.Thread(
+            target=self._server.serve_forever, name="graph-model-stub", daemon=True
+        )
+
+    @property
+    def base_url(self) -> str:
+        return "http://127.0.0.1:{}".format(self._server.server_address[1])
+
+    def __enter__(self) -> "ModelStubServer":
+        self._thread.start()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=5)
+
+
+def chat_completion(content: Any, model: str = MODEL_NAME) -> Dict[str, Any]:
+    return {
+        "id": "chatcmpl-test",
+        "object": "chat.completion",
+        "created": 1766000000,
+        "model": model,
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": content},
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+    }
+
+
+def tool_call_completion(
+    name: str = "opencode_runner", arguments: str = "{}"
+) -> Dict[str, Any]:
+    return {
+        "id": "chatcmpl-test",
+        "object": "chat.completion",
+        "created": 1766000000,
+        "model": MODEL_NAME,
+        "choices": [
+            {
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "call-1",
+                            "type": "function",
+                            "function": {"name": name, "arguments": arguments},
+                        }
+                    ],
+                },
+                "finish_reason": "tool_calls",
+            }
+        ],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+    }
+
+
+def clear_model_env(monkeypatch: Any) -> None:
+    names = (
+        "AFK_INVESTIGATION_PROVIDER",
+        "AFK_INVESTIGATION_MODEL",
+    ) + tuple(EXPLANATION_ENV_VARS)
+    for name in names:
+        monkeypatch.delenv(name, raising=False)
+
+
+def configure_investigation_env(
+    monkeypatch: Any,
+    provider: str,
+    base_url: Optional[str],
+    *,
+    model: str = MODEL_NAME,
+    api_key: str = MODEL_KEY,
+) -> None:
+    clear_model_env(monkeypatch)
+    monkeypatch.setenv("AFK_INVESTIGATION_PROVIDER", provider)
+    monkeypatch.setenv("AFK_INVESTIGATION_MODEL", model)
+    base_var, key_var = PROVIDER_ENV_NAMES[provider]
+    if base_url is not None:
+        monkeypatch.setenv(base_var, base_url)
+    monkeypatch.setenv(key_var, api_key)
+
+
+def configure_explanation_env(
+    monkeypatch: Any,
+    provider: str,
+    base_url: Optional[str],
+    *,
+    model: str = MODEL_NAME,
+    api_key: str = MODEL_KEY,
+) -> None:
+    monkeypatch.setenv("AFK_EXPLANATION_PROVIDER", provider)
+    monkeypatch.setenv("AFK_EXPLANATION_MODEL", model)
+    base_var, key_var = PROVIDER_ENV_NAMES[provider]
+    if base_url is not None:
+        monkeypatch.setenv(base_var, base_url)
+    monkeypatch.setenv(key_var, api_key)
+
+
+def is_explanation_request(record: Dict[str, Any]) -> bool:
+    payload = json.loads(record["body"].decode("utf-8"))
+    messages = payload.get("messages", [])
+    text = "\n".join(
+        str(item.get("content", "")) for item in messages if isinstance(item, dict)
+    )
+    return "deterministic investigation result" in text
+
+
+def assert_opaque_session(session: Any) -> None:
+    assert isinstance(session, str)
+    assert re.fullmatch(r"[0-9a-f]{32}", session) is not None
+    assert MODEL_KEY not in session
+
+
+def test_opencode_go_summary_headers_go_path_and_redaction(monkeypatch, caplog):
+    clear_model_env(monkeypatch)
+    baseline = post_investigation(make_app(FakeGateway(), FakeAwx())).json()
+    assert baseline["summary"]["failure"]["code"] == "not_configured"
+
+    def model_respond(record: Dict[str, Any]) -> Any:
+        return 200, chat_completion(SUMMARY_OK_CONTENT)
+
+    with ModelStubServer(model_respond) as model_stub:
+        configure_investigation_env(
+            monkeypatch,
+            "opencode_go",
+            model_stub.base_url + "/inference/go/openai/v1",
+        )
+        with caplog.at_level(logging.DEBUG):
+            response = post_investigation(make_app(FakeGateway(), FakeAwx()))
+        body = response.json()
+        assert response.status_code == 200
+        assert validate_document(body) == "response"
+        assert body["summary"]["status"] == "ok"
+        for field in (
+            "decision",
+            "failure_stage",
+            "evidence",
+            "execution_bindings",
+            "source_states",
+            "uncertainties",
+        ):
+            assert body[field] == baseline[field]
+        assert len(model_stub.requests) == 1
+        request = model_stub.requests[0]
+        assert request["path"] == "/inference/go/openai/v1/chat/completions"
+        assert request["headers"]["authorization"] == "Bearer {}".format(MODEL_KEY)
+        session = request["headers"].get("x-opencode-session")
+        assert_opaque_session(session)
+        user_agent = request["headers"].get("user-agent", "")
+        assert user_agent == application_user_agent()
+        assert user_agent.startswith("langchain-afk-investigator/")
+        assert "OpenAI/Python" not in user_agent
+        assert "httpx" not in user_agent.lower()
+        assert session not in response.text
+        assert session not in caplog.text
+        assert MODEL_KEY not in response.text
+        assert MODEL_KEY not in caplog.text
+        assert model_stub.base_url not in response.text
+        assert model_stub.base_url not in caplog.text
+
+    canonical_config = investigation_config_from_env(
+        {
+            "AFK_INVESTIGATION_PROVIDER": "opencode_go",
+            "AFK_INVESTIGATION_MODEL": MODEL_NAME,
+            "OPENCODE_GO_API_KEY": MODEL_KEY,
+        }
+    )
+    assert canonical_config.base_url is None
+    resolved_canonical, canonical_provider, _, canonical_failure = (
+        resolve_provider_config(canonical_config)
+    )
+    assert canonical_failure is None
+    assert canonical_provider == "opencode_go"
+    assert resolved_canonical is not None
+    assert resolved_canonical.base_url == OPENCODE_GO_CANONICAL_BASE_URL
+    override_url = "http://127.0.0.1:9/v1"
+    override_config = investigation_config_from_env(
+        {
+            "AFK_INVESTIGATION_PROVIDER": "opencode_go",
+            "AFK_INVESTIGATION_MODEL": MODEL_NAME,
+            "OPENCODE_GO_BASE_URL": override_url,
+            "OPENCODE_GO_API_KEY": MODEL_KEY,
+        }
+    )
+    assert override_config.base_url == override_url
+    resolved_override, _, _, override_failure = resolve_provider_config(
+        override_config
+    )
+    assert override_failure is None
+    assert resolved_override is not None
+    assert resolved_override.base_url == override_url
+
+
+def test_langchain_investigation_model_opencode_go_defaults_to_canonical_base_url():
+    model = LangChainInvestigationModel(
+        ExplanationConfig(
+            provider="opencode_go", model=MODEL_NAME, api_key=MODEL_KEY
+        )
+    )
+    assert model.provider == "opencode_go"
+    assert model.uses_opencode_go_transport is True
+    assert model._failure is None
+    assert model._resolved is not None
+    assert model._resolved.base_url == OPENCODE_GO_CANONICAL_BASE_URL
+
+    alias_model = LangChainInvestigationModel(
+        ExplanationConfig(
+            provider="opencode", model=MODEL_NAME, api_key=MODEL_KEY
+        )
+    )
+    assert alias_model.provider == "opencode_go"
+    assert alias_model.uses_opencode_go_transport is True
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        ExplanationConfig(
+            provider="opencode_go", model=None, api_key=MODEL_KEY
+        ),
+        ExplanationConfig(provider="opencode_go", model=MODEL_NAME),
+        ExplanationConfig(
+            provider="opencode_go",
+            model="invalid model name",
+            api_key=MODEL_KEY,
+        ),
+        ExplanationConfig(
+            provider="opencode_go",
+            model=MODEL_NAME,
+            base_url="not-a-valid-base-url",
+            api_key=MODEL_KEY,
+        ),
+    ],
+)
+def test_invalid_opencode_go_config_does_not_use_go_transport(config):
+    model = LangChainInvestigationModel(config)
+    assert model.provider == "opencode_go"
+    assert model.uses_opencode_go_transport is False
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        ExplanationConfig(
+            provider="openai",
+            model=MODEL_NAME,
+            base_url="https://openai.example.invalid/v1",
+            api_key=MODEL_KEY,
+        ),
+        ExplanationConfig(
+            provider="openrouter",
+            model=MODEL_NAME,
+            base_url="https://openrouter.example.invalid/v1",
+            api_key=MODEL_KEY,
+        ),
+        ExplanationConfig(provider="none"),
+    ],
+)
+def test_non_opencode_go_model_does_not_use_go_transport(config):
+    model = LangChainInvestigationModel(config)
+    assert model.uses_opencode_go_transport is False
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {
+            "AFK_INVESTIGATION_PROVIDER": "opencode_go",
+            "AFK_INVESTIGATION_MODEL": MODEL_NAME,
+        },
+        {"AFK_INVESTIGATION_PROVIDER": "opencode_go"},
+        {
+            "AFK_INVESTIGATION_PROVIDER": "opencode_go",
+            "AFK_INVESTIGATION_MODEL": "invalid model name",
+            "OPENCODE_GO_API_KEY": MODEL_KEY,
+        },
+        {
+            "AFK_INVESTIGATION_PROVIDER": "opencode_go",
+            "AFK_INVESTIGATION_MODEL": MODEL_NAME,
+            "OPENCODE_GO_BASE_URL": "not-a-valid-base-url",
+            "OPENCODE_GO_API_KEY": MODEL_KEY,
+        },
+    ],
+)
+def test_invalid_opencode_go_summary_config_does_not_mint_session(
+    monkeypatch, overrides
+):
+    clear_model_env(monkeypatch)
+    for name, value in overrides.items():
+        monkeypatch.setenv(name, value)
+
+    def unexpected_session() -> str:
+        raise AssertionError(
+            "invalid OpenCode Go summary config must not mint a session"
+        )
+
+    monkeypatch.setattr(
+        graph_module, "new_conversation_session_id", unexpected_session
+    )
+    response = post_investigation(make_app(FakeGateway(), FakeAwx()))
+    body = response.json()
+    assert response.status_code == 200
+    assert validate_document(body) == "response"
+    assert body["summary"]["status"] == "unavailable"
+    assert body["summary"]["failure"]["code"] == "invalid_configuration"
+
+
+def test_opencode_go_summary_session_stable_across_turns_and_distinct_per_investigation(
+    monkeypatch, caplog
+):
+    clear_model_env(monkeypatch)
+    minted_sessions: List[str] = []
+    real_new_session = graph_module.new_conversation_session_id
+
+    def counting_new_session() -> str:
+        value = real_new_session()
+        minted_sessions.append(value)
+        return value
+
+    monkeypatch.setattr(
+        graph_module, "new_conversation_session_id", counting_new_session
+    )
+    calls = {"count": 0}
+
+    def model_respond(record: Dict[str, Any]) -> Any:
+        calls["count"] += 1
+        if calls["count"] % 2 == 1:
+            return 200, tool_call_completion()
+        return 200, chat_completion(SUMMARY_OK_CONTENT)
+
+    with ModelStubServer(model_respond) as model_stub:
+        configure_investigation_env(
+            monkeypatch, "opencode_go", model_stub.base_url + "/v1"
+        )
+        app = make_app(FakeGateway(), FakeAwx())
+        with caplog.at_level(logging.DEBUG), TestClient(app) as client:
+            first = client.post("/v1/investigations", json={"afk_run_id": RUN_ID})
+            second = client.post("/v1/investigations", json={"afk_run_id": RUN_ID})
+        first_body = first.json()
+        second_body = second.json()
+        assert first.status_code == 200
+        assert second.status_code == 200
+        assert validate_document(first_body) == "response"
+        assert validate_document(second_body) == "response"
+        assert first_body["summary"]["status"] == "ok"
+        assert second_body["summary"]["status"] == "ok"
+        assert len(first_body["inspections"]) == 1
+        assert len(second_body["inspections"]) == 1
+        assert len(model_stub.requests) == 4
+        sessions = [
+            request["headers"].get("x-opencode-session")
+            for request in model_stub.requests
+        ]
+        for session in sessions:
+            assert_opaque_session(session)
+        # Multiple model turns within one summary conversation share a session.
+        assert sessions[0] == sessions[1]
+        assert sessions[2] == sessions[3]
+        # Separate investigations never share a summary session.
+        assert sessions[0] != sessions[2]
+        assert len(set(sessions)) == 2
+        # Exactly one fresh summary session is minted per investigation.
+        assert len(minted_sessions) == 2
+        assert set(minted_sessions) == set(sessions)
+        for request in model_stub.requests:
+            headers = request["headers"]
+            assert headers["authorization"] == "Bearer {}".format(MODEL_KEY)
+            user_agent = headers.get("user-agent", "")
+            assert user_agent == application_user_agent()
+            assert user_agent.startswith("langchain-afk-investigator/")
+            assert "OpenAI/Python" not in user_agent
+        for session in sessions:
+            assert session not in first.text
+            assert session not in second.text
+            assert session not in caplog.text
+        assert MODEL_KEY not in first.text
+        assert MODEL_KEY not in second.text
+        assert MODEL_KEY not in caplog.text
+        assert model_stub.base_url not in first.text
+        assert model_stub.base_url not in second.text
+        assert model_stub.base_url not in caplog.text
+
+
+def test_opencode_go_summary_and_explanation_sessions_are_distinct(
+    monkeypatch, caplog
+):
+    clear_model_env(monkeypatch)
+
+    def model_respond(record: Dict[str, Any]) -> Any:
+        if is_explanation_request(record):
+            return 200, chat_completion(EXPLANATION_OK_TEXT)
+        return 200, chat_completion(SUMMARY_OK_CONTENT)
+
+    with ModelStubServer(model_respond) as model_stub:
+        base_url = model_stub.base_url + "/inference/go/openai/v1"
+        configure_investigation_env(monkeypatch, "opencode_go", base_url)
+        configure_explanation_env(monkeypatch, "opencode_go", base_url)
+        app = make_app(FakeGateway(), FakeAwx())
+        with caplog.at_level(logging.DEBUG), TestClient(app) as client:
+            first = client.post("/v1/investigations", json={"afk_run_id": RUN_ID})
+            second = client.post("/v1/investigations", json={"afk_run_id": RUN_ID})
+        first_body = first.json()
+        second_body = second.json()
+        assert first.status_code == 200
+        assert second.status_code == 200
+        assert validate_document(first_body) == "response"
+        assert validate_document(second_body) == "response"
+        assert first_body["summary"]["status"] == "ok"
+        assert second_body["summary"]["status"] == "ok"
+        assert first_body["explanation"]["status"] == "ok"
+        assert second_body["explanation"]["status"] == "ok"
+        assert len(model_stub.requests) == 4
+        summary_requests = [
+            request
+            for request in model_stub.requests
+            if not is_explanation_request(request)
+        ]
+        explanation_requests = [
+            request for request in model_stub.requests if is_explanation_request(request)
+        ]
+        assert len(summary_requests) == 2
+        assert len(explanation_requests) == 2
+        for request in model_stub.requests:
+            assert request["path"] == "/inference/go/openai/v1/chat/completions"
+            headers = request["headers"]
+            assert headers["authorization"] == "Bearer {}".format(MODEL_KEY)
+            assert_opaque_session(headers.get("x-opencode-session"))
+            assert headers.get("user-agent") == application_user_agent()
+        summary_sessions = [
+            request["headers"].get("x-opencode-session")
+            for request in summary_requests
+        ]
+        explanation_sessions = [
+            request["headers"].get("x-opencode-session")
+            for request in explanation_requests
+        ]
+        assert summary_sessions[0] != summary_sessions[1]
+        assert explanation_sessions[0] != explanation_sessions[1]
+        assert summary_sessions[0] != explanation_sessions[0]
+        assert summary_sessions[1] != explanation_sessions[1]
+        all_sessions = set(summary_sessions) | set(explanation_sessions)
+        assert len(all_sessions) == 4
+        for session in all_sessions:
+            assert session not in first.text
+            assert session not in second.text
+            assert session not in caplog.text
+        for secret in (MODEL_KEY, model_stub.base_url):
+            assert secret not in first.text
+            assert secret not in second.text
+            assert secret not in caplog.text
+
+
+class _CapturingStateGraph:
+    def __init__(self, captured: Dict[str, Any]) -> None:
+        self.captured = captured
+
+    async def ainvoke(self, initial: Dict[str, Any]) -> Dict[str, Any]:
+        self.captured.update(initial)
+        return {}
+
+
+def test_summary_conversation_session_state_is_only_set_for_opencode_go(
+    monkeypatch,
+):
+    minted: List[str] = []
+    real_new_session = graph_module.new_conversation_session_id
+
+    def counting_new_session() -> str:
+        value = real_new_session()
+        minted.append(value)
+        return value
+
+    monkeypatch.setattr(
+        graph_module, "new_conversation_session_id", counting_new_session
+    )
+
+    def capture_initial(model: Any) -> Dict[str, Any]:
+        captured: Dict[str, Any] = {}
+        investigator = GraphInvestigator(FakeGateway(), FakeAwx(), model=model)
+        monkeypatch.setattr(
+            investigator,
+            "_build_graph",
+            lambda: _CapturingStateGraph(captured),
+        )
+        asyncio.run(investigator.investigate(RUN_ID, RequestBudget(30.0)))
+        return captured
+
+    captured = capture_initial(None)
+    assert captured["conversation_session_id"] is None
+    assert minted == []
+
+    for provider in ("openai", "openrouter"):
+        model = LangChainInvestigationModel(
+            ExplanationConfig(
+                provider=provider,
+                model=MODEL_NAME,
+                base_url="https://{}.example.invalid/v1".format(provider),
+                api_key=MODEL_KEY,
+            )
+        )
+        assert model.provider == provider
+        captured = capture_initial(model)
+        assert captured["conversation_session_id"] is None
+        assert minted == []
+
+    go_model = LangChainInvestigationModel(
+        ExplanationConfig(
+            provider="opencode_go", model=MODEL_NAME, api_key=MODEL_KEY
+        )
+    )
+    assert go_model.provider == "opencode_go"
+    captured = capture_initial(go_model)
+    assert_opaque_session(captured["conversation_session_id"])
+    assert minted == [captured["conversation_session_id"]]
+
+
+def test_non_opencode_go_summary_paths_do_not_mint_sessions(monkeypatch):
+    def unexpected_session() -> str:
+        raise AssertionError(
+            "conversation session must only be minted for OpenCode Go"
+        )
+
+    monkeypatch.setattr(
+        graph_module, "new_conversation_session_id", unexpected_session
+    )
+    clear_model_env(monkeypatch)
+
+    response = post_investigation(make_app(FakeGateway(), FakeAwx()))
+    body = response.json()
+    assert response.status_code == 200
+    assert validate_document(body) == "response"
+    assert body["summary"]["status"] == "unavailable"
+
+    class CustomModel:
+        async def ainvoke(self, payload: Dict[str, Any]) -> Any:
+            return summary_message()
+
+    response = post_investigation(
+        make_app(FakeGateway(), FakeAwx(), model=CustomModel())
+    )
+    body = response.json()
+    assert response.status_code == 200
+    assert validate_document(body) == "response"
+    assert body["summary"]["status"] == "ok"
+
+
+@pytest.mark.parametrize("provider", ["openai", "openrouter"])
+def test_openai_and_openrouter_summary_requests_keep_unchanged_headers(
+    monkeypatch, provider
+):
+    clear_model_env(monkeypatch)
+
+    def unexpected_session() -> str:
+        raise AssertionError(
+            "conversation session must only be minted for OpenCode Go"
+        )
+
+    monkeypatch.setattr(
+        graph_module, "new_conversation_session_id", unexpected_session
+    )
+
+    def model_respond(record: Dict[str, Any]) -> Any:
+        return 200, chat_completion(SUMMARY_OK_CONTENT)
+
+    with ModelStubServer(model_respond) as model_stub:
+        configure_investigation_env(
+            monkeypatch, provider, model_stub.base_url + "/v1"
+        )
+        response = post_investigation(make_app(FakeGateway(), FakeAwx()))
+        body = response.json()
+        assert response.status_code == 200
+        assert validate_document(body) == "response"
+        assert body["summary"]["status"] == "ok"
+        assert len(model_stub.requests) == 1
+        request = model_stub.requests[0]
+        assert request["path"] == "/v1/chat/completions"
+        assert request["headers"]["authorization"] == "Bearer {}".format(MODEL_KEY)
+        assert "x-opencode-session" not in request["headers"]
+        user_agent = request["headers"].get("user-agent", "")
+        assert not user_agent.startswith("langchain-afk-investigator/")
+
+
+def test_opencode_go_summary_failure_timeout_and_redaction(monkeypatch, caplog):
+    clear_model_env(monkeypatch)
+    baseline = post_investigation(make_app(FakeGateway(), FakeAwx())).json()
+
+    def error_model(record: Dict[str, Any]) -> Any:
+        session = record["headers"].get("x-opencode-session", "")
+        message = "bad key {} path {} session {}".format(
+            MODEL_KEY, record.get("path"), session
+        )
+        return 401, {
+            "error": {"message": message, "type": "invalid_request_error"}
+        }
+
+    with ModelStubServer(error_model) as model_stub:
+        configure_investigation_env(
+            monkeypatch, "opencode_go", model_stub.base_url + "/v1"
+        )
+        with caplog.at_level(logging.DEBUG):
+            response = post_investigation(make_app(FakeGateway(), FakeAwx()))
+        body = response.json()
+        assert response.status_code == 200
+        assert validate_document(body) == "response"
+        for field in (
+            "decision",
+            "failure_stage",
+            "evidence",
+            "execution_bindings",
+            "source_states",
+            "uncertainties",
+        ):
+            assert body[field] == baseline[field]
+        assert body["summary"]["status"] == "unavailable"
+        assert body["summary"]["failure"]["code"] == "credential_rejected"
+        assert body["summary"]["findings"] == []
+        assert len(model_stub.requests) == 1
+        session = model_stub.requests[0]["headers"].get("x-opencode-session")
+        assert_opaque_session(session)
+        for leaked in (session, MODEL_KEY, model_stub.base_url, "bad key"):
+            assert leaked not in response.text
+            assert leaked not in caplog.text
+
+    def slow_model(record: Dict[str, Any]) -> Any:
+        return 200, chat_completion(SUMMARY_OK_CONTENT), 2.0
+
+    with ModelStubServer(slow_model) as model_stub:
+        configure_investigation_env(
+            monkeypatch, "opencode_go", model_stub.base_url + "/v1"
+        )
+        with caplog.at_level(logging.DEBUG):
+            response, elapsed = post_investigation_timed(
+                make_app(FakeGateway(), FakeAwx(), deadline_seconds=0.4)
+            )
+        assert elapsed < 0.4 + 0.6, elapsed
+        body = response.json()
+        assert response.status_code == 200
+        assert validate_document(body) == "response"
+        for field in (
+            "decision",
+            "failure_stage",
+            "evidence",
+            "execution_bindings",
+            "source_states",
+            "uncertainties",
+        ):
+            assert body[field] == baseline[field]
+        assert body["summary"]["status"] == "unavailable"
+        assert body["summary"]["failure"]["code"] in (
+            "timed_out",
+            "deadline_exceeded",
+        )
+        assert len(model_stub.requests) == 1
+        session = model_stub.requests[0]["headers"].get("x-opencode-session")
+        assert_opaque_session(session)
+        for leaked in (session, MODEL_KEY, model_stub.base_url):
+            assert leaked not in response.text
+            assert leaked not in caplog.text
+
+
+@pytest.mark.parametrize("leak_kind", ["api_key", "session"])
+def test_opencode_go_summary_guardrail_rejects_echoed_key_and_session(
+    monkeypatch, caplog, leak_kind
+):
+    clear_model_env(monkeypatch)
+    baseline = post_investigation(make_app(FakeGateway(), FakeAwx())).json()
+
+    def echo_model(record: Dict[str, Any]) -> Any:
+        session = record["headers"].get("x-opencode-session", "")
+        leaked = MODEL_KEY if leak_kind == "api_key" else session
+        content = json.dumps(
+            {
+                "findings": [
+                    {
+                        "text": "Echoed value {} in summary text.".format(leaked),
+                        "evidence_ids": ["ev-awx-job-101"],
+                    }
+                ],
+                "hypotheses": [],
+                "next_checks": [],
+            }
+        )
+        return 200, chat_completion(content)
+
+    with ModelStubServer(echo_model) as model_stub:
+        configure_investigation_env(
+            monkeypatch, "opencode_go", model_stub.base_url + "/v1"
+        )
+        with caplog.at_level(logging.DEBUG):
+            response = post_investigation(make_app(FakeGateway(), FakeAwx()))
+        body = response.json()
+        assert response.status_code == 200
+        assert validate_document(body) == "response"
+        for field in (
+            "decision",
+            "failure_stage",
+            "evidence",
+            "execution_bindings",
+            "source_states",
+            "uncertainties",
+        ):
+            assert body[field] == baseline[field]
+        assert body["summary"]["status"] == "unavailable"
+        assert body["summary"]["failure"]["code"] == "policy_violation"
+        assert body["summary"]["findings"] == []
+        assert len(model_stub.requests) == 1
+        session = model_stub.requests[0]["headers"].get("x-opencode-session")
+        assert_opaque_session(session)
+        for leaked in (session, MODEL_KEY, model_stub.base_url):
+            assert leaked not in response.text
+            assert leaked not in caplog.text
