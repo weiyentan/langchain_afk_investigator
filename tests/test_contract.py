@@ -518,6 +518,73 @@ def test_explanation_slot_is_optional_and_cannot_change_deterministic_fields():
         validate_document(with_invalid_explanation)
 
 
+def test_legacy_run_status_evidence_remains_accepted():
+    healthy = make_response(
+        [
+            ev("ev-gw-run", source="gateway", kind="run_status", value="succeeded", execution_id=None),
+            ev("ev-awx-1", kind="execution_status", value="succeeded"),
+        ],
+        [binding()],
+        both_match(),
+        [],
+    )
+    assert validate_document(healthy) == "response"
+    assert healthy["decision"]["category"] == "no_failure_detected"
+    assert healthy["failure_stage"]["value"] == "none"
+
+    failed = make_response(
+        [ev("ev-gw-run", source="gateway", kind="run_status", value="failed", execution_id=None)],
+        [],
+        both_match(),
+        [],
+    )
+    assert validate_document(failed) == "response"
+    assert failed["decision"]["category"] == "failure_detected"
+    assert failed["failure_stage"]["value"] == "afk_run"
+
+    current = load_json(VALID_DIR / "response_summary_1_1.json")
+    legacy_current = copy.deepcopy(current)
+    run_evidence = legacy_current["evidence"][0]
+    run_evidence["fact_kind"] = "run_status"
+    run_evidence["fact_value"] = "succeeded"
+    assert validate_document(legacy_current) == "response"
+    assert legacy_current["decision"]["category"] == "no_failure_detected"
+
+
+def _load_fixture_generator():
+    import importlib.util
+
+    script = REPO_ROOT / "scripts" / "generate_fixtures.py"
+    spec = importlib.util.spec_from_file_location("generate_fixtures", script)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_fixture_generator_is_current_and_uses_run_outcome():
+    generator = _load_fixture_generator()
+    valid_documents, invalid_documents = generator.build_documents()
+    for directory, documents in (
+        (VALID_DIR, valid_documents),
+        (INVALID_DIR, invalid_documents),
+    ):
+        for name, expected in documents.items():
+            assert load_json(directory / name) == expected, name
+
+    response_documents = [
+        load_json(path)
+        for directory in (VALID_DIR, INVALID_DIR)
+        for path in sorted(directory.glob("response_*.json"))
+    ]
+    fact_kinds = {
+        item["fact_kind"]
+        for document in response_documents
+        for item in document.get("evidence", [])
+    }
+    assert "run_outcome" in fact_kinds
+    assert "run_status" not in fact_kinds
+
+
 def test_all_valid_fixtures_validate_and_cover_categories_and_actions():
     valid_files = sorted(VALID_DIR.glob("*.json"))
     assert valid_files

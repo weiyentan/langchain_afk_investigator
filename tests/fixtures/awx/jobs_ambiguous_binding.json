@@ -4,8 +4,8 @@
     {
       "id": "job-301",
       "status": "successful",
-      "afk_run_id": "run-2026-001",
-      "session_id": "session-301",
+      "job_template": 999,
+      "extra_vars": "{\"afk_run_id\": \"run-2026-001\", \"source_event_id\": \"event-301\"}",
       "started": "2026-12-18T03:36:40Z",
       "finished": "2026-12-18T03:36:59Z"
     }

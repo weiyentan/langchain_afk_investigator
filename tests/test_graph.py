@@ -17,7 +17,7 @@ from langchain_core.messages import AIMessage
 
 from afk_investigator import graph as graph_module
 from afk_investigator.api import create_app
-from afk_investigator.awx import AwxConfig, AwxFetchResult
+from afk_investigator.awx import AwxConfig, AwxFetchResult, MAX_JOB_RECORDS
 from afk_investigator.budget import RequestBudget
 from afk_investigator.explanations import (
     EXPLANATION_ENV_VARS,
@@ -768,6 +768,85 @@ def test_node_finalize_missing_summary_sets_matching_failure_code():
     assert updates["summary"]["status"] == "unavailable"
     assert updates["summary"]["failure"]["code"] == "unexpected_error"
     assert updates["failure_code"] == updates["summary"]["failure"]["code"]
+
+
+def test_graph_fails_closed_before_awx_when_gateway_bindings_exceed_cap():
+    evidence = []
+    bindings = []
+    for index in range(MAX_JOB_RECORDS + 1):
+        binding_id = "exec-{}".format(index)
+        evidence_id = "ev-gw-execution-{}".format(binding_id)
+        evidence.append(
+            make_evidence(
+                evidence_id,
+                "gateway",
+                "execution_status",
+                "succeeded",
+                execution_id=binding_id,
+            )
+        )
+        bindings.append(
+            {
+                "binding_id": binding_id,
+                "afk_run_id": RUN_ID,
+                "execution_id": binding_id,
+                "job_id": "job-{}".format(index),
+                "session_id": None,
+                "status": "established",
+                "source": "gateway",
+                "source_link": (
+                    "https://gateway.example.invalid/api/v1/afk/"
+                    "executions/runs/{}/binding-{}".format(RUN_ID, binding_id)
+                ),
+                "evidence_ids": [evidence_id],
+            }
+        )
+    gateway = FakeGateway(
+        GatewayFetchResult(
+            source_state={"source": "gateway", "status": "answered_with_match"},
+            evidence=evidence,
+            execution_bindings=bindings,
+        )
+    )
+    awx = FakeAwx()
+    response = post_investigation(make_app(gateway, awx))
+
+    assert response.status_code == 200
+    body = response.json()
+    assert validate_document(body) == "response"
+    assert validation_errors(body) == []
+    assert gateway.calls == 1
+    assert awx.calls == 0
+    assert body["source_states"] == [
+        {"source": "gateway", "status": "answered_with_match"},
+        {
+            "source": "awx",
+            "status": "failed",
+            "detail": (
+                "AWX bound job lookup exceeded the record limit; "
+                "evidence is incomplete."
+            ),
+        },
+    ]
+    assert body["decision"]["category"] == "insufficient_evidence"
+    assert body["decision"]["recommended_action"] == "collect_missing_evidence"
+    assert body["decision"]["rule_id"] == "source.unavailable"
+    assert body["failure_stage"] == {
+        "status": "unknown",
+        "value": None,
+        "evidence_ids": [],
+    }
+    assert all(item["source"] != "awx" for item in body["evidence"])
+    assert all(
+        binding["source"] != "awx" for binding in body["execution_bindings"]
+    )
+    assert any(
+        item["topic"] == "execution_binding"
+        and item["state"] == "missing"
+        and "more than {} bound AWX job bindings".format(MAX_JOB_RECORDS)
+        in item.get("detail", "")
+        for item in body["uncertainties"]
+    )
 
 
 def test_graph_caps_evidence_fairly_and_retains_awx_when_gateway_exceeds_cap():

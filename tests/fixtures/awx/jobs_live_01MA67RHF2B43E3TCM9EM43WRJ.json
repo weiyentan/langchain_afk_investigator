@@ -1,0 +1,37 @@
+{
+  "count": 4,
+  "results": [
+    {
+      "id": 18040,
+      "status": "successful",
+      "job_template": 132,
+      "extra_vars": "{\"afk_run_id\": \"01MA67RHF2B43E3TCM9EM43WRJ\", \"source_event_id\": \"event-18040\"}",
+      "started": "2026-12-18T03:36:40Z",
+      "finished": "2026-12-18T03:38:30Z"
+    },
+    {
+      "id": 18041,
+      "status": "successful",
+      "job_template": 133,
+      "extra_vars": "{\"afk_run_id\": \"01MA67RHF2B43E3TCM9EM43WRJ\", \"source_event_id\": \"event-18041\"}",
+      "started": "2026-12-18T03:36:41Z",
+      "finished": "2026-12-18T03:38:31Z"
+    },
+    {
+      "id": 18042,
+      "status": "successful",
+      "job_template": 222,
+      "extra_vars": "{\"afk_run_id\": \"01MA67RHF2B43E3TCM9EM43WRJ\", \"source_event_id\": \"event-18042\"}",
+      "started": "2026-12-18T03:38:40Z",
+      "finished": "2026-12-18T03:39:45Z"
+    },
+    {
+      "id": 18043,
+      "status": "successful",
+      "job_template": 223,
+      "extra_vars": "{\"afk_run_id\": \"01MA67RHF2B43E3TCM9EM43WRJ\", \"source_event_id\": \"event-18043\"}",
+      "started": "2026-12-18T03:38:41Z",
+      "finished": "2026-12-18T03:39:46Z"
+    }
+  ]
+}

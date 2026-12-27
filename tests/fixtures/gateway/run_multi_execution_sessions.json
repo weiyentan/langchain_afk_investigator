@@ -1,33 +1,31 @@
 {
-  "run": {
-    "afk_run_id": "run-2026-001",
-    "status": "succeeded",
-    "observed_at": "2026-12-18T03:40:00Z"
-  },
-  "executions": [
-    {
-      "execution_id": "exec-1",
-      "status": "failed",
-      "observed_at": "2026-12-18T03:38:30Z"
+  "status": "ok",
+  "data": {
+    "run": {
+      "afk_run_id": "run-2026-001",
+      "provider": "opencode",
+      "title": "Multi-execution run",
+      "started_at": "2026-12-18T03:36:40Z",
+      "finished_at": "2026-12-18T03:40:00Z",
+      "outcome_status": "merged",
+      "first_seen_at": "2026-12-18T03:36:39Z",
+      "last_seen_at": "2026-12-18T03:40:00Z",
+      "repository": "example/repository",
+      "trigger_type": "issue",
+      "logical_target": "issue:34",
+      "actor": "tester",
+      "runner": "runner-1",
+      "recovered_from_afk_run_id": null,
+      "change_request": "https://example.invalid/pr/3"
     },
-    {
-      "execution_id": "exec-2",
-      "status": "succeeded",
-      "observed_at": "2026-12-18T03:39:45Z"
-    }
-  ],
-  "execution_bindings": [
-    {
-      "binding_id": "binding-1",
-      "execution_id": "exec-1",
-      "job_id": "job-101",
-      "session_id": "session-101"
-    },
-    {
-      "binding_id": "binding-2",
-      "execution_id": "exec-2",
-      "job_id": "job-102",
-      "session_id": "session-102"
-    }
-  ]
+    "outcome": {"status": "merged"},
+    "issues": [],
+    "change_requests": [],
+    "reviews": [],
+    "commits": [],
+    "merge_events": [],
+    "sessions": [],
+    "agents": [],
+    "usage": {}
+  }
 }

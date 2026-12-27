@@ -2,10 +2,10 @@
   "count": 1,
   "results": [
     {
-      "id": "job-302",
+      "id": "job-101",
       "status": "successful",
-      "execution_id": "exec-1",
-      "session_id": "session-302",
+      "job_template": 501,
+      "extra_vars": "{\"source_event_id\": \"event-302\"}",
       "started": "2026-12-18T03:36:40Z",
       "finished": "2026-12-18T03:36:59Z"
     }

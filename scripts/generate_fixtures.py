@@ -97,9 +97,9 @@ def build_documents():
             evidence(
                 "ev-gw-run",
                 "gateway",
-                "run_status",
-                "succeeded",
-                link="https://gateway.example.invalid/api/v1/afk-runs/{}".format(RUN_ID),
+                "run_outcome",
+                "merged",
+                link="https://gateway.example.invalid/api/v1/afk/runs/{}".format(RUN_ID),
             ),
             evidence(
                 "ev-awx-exec-1",
@@ -120,9 +120,9 @@ def build_documents():
             evidence(
                 "ev-gw-run",
                 "gateway",
-                "run_status",
-                "succeeded",
-                link="https://gateway.example.invalid/api/v1/afk-runs/{}".format(RUN_ID),
+                "run_outcome",
+                "merged",
+                link="https://gateway.example.invalid/api/v1/afk/runs/{}".format(RUN_ID),
             ),
             evidence(
                 "ev-awx-exec-1",
@@ -173,9 +173,9 @@ def build_documents():
             evidence(
                 "ev-gw-run",
                 "gateway",
-                "run_status",
-                "running",
-                link="https://gateway.example.invalid/api/v1/afk-runs/{}".format(RUN_ID),
+                "run_outcome",
+                "open",
+                link="https://gateway.example.invalid/api/v1/afk/runs/{}".format(RUN_ID),
             ),
             evidence(
                 "ev-awx-exec-1",
@@ -196,9 +196,9 @@ def build_documents():
             evidence(
                 "ev-gw-run",
                 "gateway",
-                "run_status",
-                "succeeded",
-                link="https://gateway.example.invalid/api/v1/afk-runs/{}".format(RUN_ID),
+                "run_outcome",
+                "merged",
+                link="https://gateway.example.invalid/api/v1/afk/runs/{}".format(RUN_ID),
             )
         ],
         [],
@@ -214,9 +214,9 @@ def build_documents():
             evidence(
                 "ev-gw-run",
                 "gateway",
-                "run_status",
-                "succeeded",
-                link="https://gateway.example.invalid/api/v1/afk-runs/{}".format(RUN_ID),
+                "run_outcome",
+                "merged",
+                link="https://gateway.example.invalid/api/v1/afk/runs/{}".format(RUN_ID),
             )
         ],
         [],

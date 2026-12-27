@@ -65,9 +65,24 @@ def split_chunks(body: bytes, size: int = 16):
 def gateway_payload(padding_len: int = 200) -> bytes:
     return json.dumps(
         {
-            "run": {"afk_run_id": RUN_ID, "status": "succeeded"},
-            "executions": [],
-            "execution_bindings": [],
+            "status": "ok",
+            "data": {
+                "run": {
+                    "afk_run_id": RUN_ID,
+                    "outcome_status": "merged",
+                    "finished_at": "2026-12-18T03:36:58Z",
+                },
+                "padding": TOKEN + "x" * padding_len,
+            },
+        }
+    ).encode()
+
+
+def gateway_bindings_payload(padding_len: int = 200) -> bytes:
+    return json.dumps(
+        {
+            "status": "ok",
+            "data": [],
             "padding": TOKEN + "x" * padding_len,
         }
     ).encode()
@@ -80,14 +95,18 @@ def awx_payload(padding_len: int = 200) -> bytes:
             "results": [
                 {
                     "id": "job-1",
-                    "afk_run_id": RUN_ID,
-                    "execution_id": "exec-1",
                     "status": "successful",
+                    "extra_vars": json.dumps({"afk_run_id": RUN_ID}),
                 }
             ],
             "padding": TOKEN + "x" * padding_len,
         }
     ).encode()
+
+
+AWX_BINDINGS = [
+    {"binding_id": "exec-1", "job_id": "job-1", "session_id": None}
+]
 
 
 def inspection_payload() -> bytes:
@@ -157,8 +176,11 @@ def test_response_byte_limit_config_defaults_and_environment():
 
 def test_gateway_normal_responses_within_limit_succeed_sync_and_async():
     body = gateway_payload(0)
+    bindings_body = gateway_bindings_payload(0)
 
     def handler(request):
+        if "/api/v1/afk/executions/runs/" in request.url.path:
+            return httpx.Response(200, content=bindings_body)
         return httpx.Response(200, content=body)
 
     sync_client = GatewayClient(
@@ -168,7 +190,8 @@ def test_gateway_normal_responses_within_limit_succeed_sync_and_async():
     )
     sync_result = sync_client.fetch_run(RUN_ID)
     assert sync_result.source_state["status"] == "answered_with_match"
-    assert sync_result.evidence[0]["fact_value"] == "succeeded"
+    assert sync_result.evidence[0]["fact_kind"] == "run_outcome"
+    assert sync_result.evidence[0]["fact_value"] == "merged"
 
     async_client = GatewayClient(
         GatewayConfig(base_url=BASE, token=TOKEN, max_response_bytes=4096),
@@ -177,7 +200,8 @@ def test_gateway_normal_responses_within_limit_succeed_sync_and_async():
     )
     async_result = asyncio.run(async_client.fetch_run_async(RUN_ID))
     assert async_result.source_state["status"] == "answered_with_match"
-    assert async_result.evidence[0]["fact_value"] == "succeeded"
+    assert async_result.evidence[0]["fact_kind"] == "run_outcome"
+    assert async_result.evidence[0]["fact_value"] == "merged"
 
 
 def test_gateway_declared_oversized_response_is_rejected_without_reading_body():
@@ -275,7 +299,7 @@ def test_awx_baseline_declared_oversized_response_is_rejected_without_reading_bo
         transport=httpx.MockTransport(handler),
         now=lambda: FIXED_NOW,
     )
-    result = client.fetch_run(RUN_ID)
+    result = client.fetch_run(RUN_ID, bindings=AWX_BINDINGS)
 
     assert stream.yielded == 0
     assert result.source_state == {
@@ -302,7 +326,7 @@ def test_awx_baseline_chunked_oversized_response_aborts_stream_and_fails_closed(
         transport=httpx.MockTransport(handler),
         now=lambda: FIXED_NOW,
     )
-    result = client.fetch_run(RUN_ID)
+    result = client.fetch_run(RUN_ID, bindings=AWX_BINDINGS)
 
     assert 0 < stream.yielded < len(chunks)
     assert result.source_state["status"] == "failed"
@@ -324,7 +348,9 @@ def test_awx_async_chunked_oversized_response_aborts_stream_and_fails_closed():
         transport=httpx.MockTransport(handler),
         now=lambda: FIXED_NOW,
     )
-    result = asyncio.run(client.fetch_run_async(RUN_ID))
+    result = asyncio.run(
+        client.fetch_run_async(RUN_ID, bindings=AWX_BINDINGS)
+    )
 
     assert 0 < stream.yielded < len(chunks)
     assert result.source_state["status"] == "failed"

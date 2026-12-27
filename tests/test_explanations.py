@@ -177,10 +177,23 @@ def configure_explanation_env(
     monkeypatch.setenv(key_var, api_key)
 
 
+GATEWAY_BINDINGS = {
+    "run_success.json": "bindings_success.json",
+    "run_multi_execution_sessions.json": "bindings_multi_execution_sessions.json",
+    "run_failure_recovery.json": "bindings_failure_recovery.json",
+    "run_empty_evidence.json": "bindings_empty.json",
+}
+
+
 def gateway_responder(payload_name: str = "run_multi_execution_sessions.json", delay: float = 0.0):
-    payload = fixture(GATEWAY_FIXTURES, payload_name)
+    run_payload = fixture(GATEWAY_FIXTURES, payload_name)
+    bindings_payload = fixture(GATEWAY_FIXTURES, GATEWAY_BINDINGS[payload_name])
 
     def respond(record: Dict[str, Any]) -> Tuple[Any, ...]:
+        if "/api/v1/afk/executions/runs/" in record["path"]:
+            payload = bindings_payload
+        else:
+            payload = run_payload
         if delay:
             return 200, payload, delay
         return 200, payload

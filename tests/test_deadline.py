@@ -31,8 +31,30 @@ GATEWAY_TOKEN = "test-gateway-token-not-a-live-credential"
 AWX_TOKEN = "test-awx-token-not-a-live-credential"
 
 
+GATEWAY_BINDINGS = {
+    "run_success.json": "bindings_success.json",
+    "run_empty_evidence.json": "bindings_empty.json",
+}
+
+
 def fixture(directory: Path, name: str) -> Any:
     return json.loads((directory / name).read_text(encoding="utf-8"))
+
+
+def gateway_responder(run_name: str = "run_success.json", delay: float = 0.0):
+    run_payload = fixture(GATEWAY_FIXTURES, run_name)
+    bindings_payload = fixture(GATEWAY_FIXTURES, GATEWAY_BINDINGS[run_name])
+
+    def respond(record: Dict[str, Any]) -> Tuple[Any, ...]:
+        if "/api/v1/afk/executions/runs/" in record["path"]:
+            payload = bindings_payload
+        else:
+            payload = run_payload
+        if delay:
+            return 200, payload, delay
+        return 200, payload
+
+    return respond
 
 
 class _StubServer(ThreadingHTTPServer):
@@ -169,7 +191,7 @@ def test_request_budget_defaults_env_and_injected_monotonic_clock():
     assert RequestBudget(-5.0).deadline_seconds == 60.0
 
 
-def test_gateway_failure_retains_awx_evidence_and_reports_structured_failure(caplog):
+def test_gateway_failure_reports_structured_failure_and_skips_awx(caplog):
     echoed = {
         "error": "bad gateway {}".format(GATEWAY_TOKEN),
         "trace": "Traceback: rejected token {}".format(GATEWAY_TOKEN),
@@ -187,11 +209,18 @@ def test_gateway_failure_retains_awx_evidence_and_reports_structured_failure(cap
     assert validate_document(body) == "response"
     assert body["source_states"] == [
         {"source": "gateway", "status": "failed", "detail": "Gateway returned HTTP 502."},
-        {"source": "awx", "status": "answered_with_match"},
+        {
+            "source": "awx",
+            "status": "failed",
+            "detail": (
+                "AWX lookup skipped because the Gateway "
+                "lookup failed."
+            ),
+        },
     ]
-    awx_evidence = [item for item in body["evidence"] if item["source"] == "awx"]
-    assert [item["evidence_id"] for item in awx_evidence] == ["ev-awx-job-job-101"]
+    assert [item for item in body["evidence"] if item["source"] == "awx"] == []
     assert [item for item in body["evidence"] if item["source"] == "gateway"] == []
+    assert awx.requests == []
     assert body["decision"]["category"] == "insufficient_evidence"
     assert body["decision"]["recommended_action"] == "collect_missing_evidence"
     assert body["decision"]["rule_id"] == "source.unavailable"
@@ -204,13 +233,140 @@ def test_gateway_failure_retains_awx_evidence_and_reports_structured_failure(cap
     assert_redacted(response, caplog.text)
 
 
+def test_gateway_bindings_failure_preserves_run_evidence_and_fails_closed():
+    run_payload = fixture(GATEWAY_FIXTURES, "run_success.json")
+
+    def responder(record):
+        if "/api/v1/afk/executions/runs/" in record["path"]:
+            return 502, {"status": "error"}
+        return 200, run_payload
+
+    with StubSource(responder) as gw:
+        with StubSource(
+            lambda r: (200, fixture(AWX_FIXTURES, "jobs_success.json"))
+        ) as awx:
+            response, _ = post_investigation(make_app(gw, awx))
+
+    assert response.status_code == 200
+    body = response.json()
+    assert validation_errors(body) == []
+    assert validate_document(body) == "response"
+    assert body["source_states"] == [
+        {"source": "gateway", "status": "failed", "detail": "Gateway returned HTTP 502."},
+        {
+            "source": "awx",
+            "status": "failed",
+            "detail": (
+                "AWX lookup skipped because the Gateway "
+                "lookup failed."
+            ),
+        },
+    ]
+    gateway_evidence = [
+        item for item in body["evidence"] if item["source"] == "gateway"
+    ]
+    assert [(item["evidence_id"], item["fact_kind"], item["fact_value"]) for item in gateway_evidence] == [
+        ("ev-gw-run", "run_outcome", "merged")
+    ]
+    assert [item for item in body["evidence"] if item["source"] == "awx"] == []
+    assert awx.requests == []
+    assert body["execution_bindings"] == []
+    uncertainties = {
+        (item["topic"], item["state"], item.get("detail")) for item in body["uncertainties"]
+    }
+    assert (
+        "execution_binding",
+        "missing",
+        "Gateway execution-binding lookup failed: Gateway returned HTTP 502.",
+    ) in uncertainties
+    assert body["decision"]["category"] == "insufficient_evidence"
+    assert body["decision"]["recommended_action"] == "collect_missing_evidence"
+    assert body["decision"]["rule_id"] == "source.unavailable"
+    assert body["failure_stage"]["status"] == "unknown"
+    assert_redacted(response)
+
+
+def test_gateway_timeout_before_deadline_skips_awx_with_timed_out_state():
+    with StubSource(
+        gateway_responder("run_success.json", delay=2.0)
+    ) as gw:
+        with StubSource(
+            lambda r: (200, fixture(AWX_FIXTURES, "jobs_success.json"))
+        ) as awx:
+            response, _ = post_investigation(
+                create_app(
+                    config=GatewayConfig(
+                        base_url=gw.base_url,
+                        token=GATEWAY_TOKEN,
+                        timeout_seconds=0.1,
+                    ),
+                    awx_config=AwxConfig(base_url=awx.base_url, token=AWX_TOKEN),
+                    clock=lambda: FIXED_NOW,
+                    deadline_seconds=5.0,
+                )
+            )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert validate_document(body) == "response"
+    assert body["source_states"] == [
+        {
+            "source": "gateway",
+            "status": "timed_out",
+            "detail": "Gateway request timed out.",
+        },
+        {
+            "source": "awx",
+            "status": "timed_out",
+            "detail": (
+                "AWX lookup skipped because the Gateway "
+                "lookup timed out."
+            ),
+        },
+    ]
+    assert awx.requests == []
+    assert body["evidence"] == []
+    assert body["decision"]["category"] == "insufficient_evidence"
+    assert body["decision"]["rule_id"] == "source.unavailable"
+
+
+def test_gateway_answered_no_match_still_maps_to_awx_answered_no_match():
+    with StubSource(lambda r: (404, {"detail": "not found"})) as gw:
+        with StubSource(
+            lambda r: (200, fixture(AWX_FIXTURES, "jobs_success.json"))
+        ) as awx:
+            response, _ = post_investigation(make_app(gw, awx))
+
+    assert response.status_code == 200
+    body = response.json()
+    assert validate_document(body) == "response"
+    assert body["source_states"] == [
+        {
+            "source": "gateway",
+            "status": "answered_no_match",
+            "detail": (
+                "Gateway reported that the AFK run was not found (HTTP 404)."
+            ),
+        },
+        {
+            "source": "awx",
+            "status": "answered_no_match",
+            "detail": "AWX returned no job evidence matching the AFK run.",
+        },
+    ]
+    assert awx.requests == []
+    assert body["evidence"] == []
+    assert body["decision"]["category"] == "insufficient_evidence"
+    assert body["decision"]["rule_id"] == "source.no_match"
+
+
 def test_awx_failure_retains_gateway_evidence_and_reports_structured_failure(caplog):
     echoed = {
         "detail": "rejected token {} and {}".format(AWX_TOKEN, GATEWAY_TOKEN),
         "trace": "Traceback rejected token",
     }
     with StubSource(
-        lambda r: (200, fixture(GATEWAY_FIXTURES, "run_success.json"))
+        gateway_responder("run_success.json")
     ) as gw:
         with StubSource(lambda r: (401, echoed)) as awx:
             with caplog.at_level(logging.DEBUG):
@@ -239,14 +395,10 @@ def test_awx_failure_retains_gateway_evidence_and_reports_structured_failure(cap
     assert_redacted(response, caplog.text)
 
 
-def test_gateway_delay_past_deadline_returns_awx_evidence_within_budget(caplog):
+def test_gateway_delay_past_deadline_reports_both_sources_timed_out_within_budget(caplog):
     deadline = 0.35
     with StubSource(
-        lambda r: (
-            200,
-            fixture(GATEWAY_FIXTURES, "run_success.json"),
-            2.0,
-        )
+        gateway_responder("run_success.json", delay=2.0)
     ) as gw:
         with StubSource(
             lambda r: (200, fixture(AWX_FIXTURES, "jobs_success.json"))
@@ -267,11 +419,13 @@ def test_gateway_delay_past_deadline_returns_awx_evidence_within_budget(caplog):
     }
     assert body["source_states"][1] == {
         "source": "awx",
-        "status": "answered_with_match",
+        "status": "timed_out",
+        "detail": (
+            "AWX lookup skipped because the Gateway "
+            "lookup timed out."
+        ),
     }
-    assert [item["evidence_id"] for item in body["evidence"]] == [
-        "ev-awx-job-job-101"
-    ]
+    assert body["evidence"] == []
     assert body["decision"]["category"] == "insufficient_evidence"
     assert body["decision"]["rule_id"] == "source.unavailable"
     assert ("evidence", "not_established") in {
@@ -283,7 +437,7 @@ def test_gateway_delay_past_deadline_returns_awx_evidence_within_budget(caplog):
 def test_awx_delay_past_deadline_returns_gateway_evidence_within_budget(caplog):
     deadline = 0.35
     with StubSource(
-        lambda r: (200, fixture(GATEWAY_FIXTURES, "run_success.json"))
+        gateway_responder("run_success.json")
     ) as gw:
         with StubSource(
             lambda r: (200, fixture(AWX_FIXTURES, "jobs_success.json"), 2.0)
@@ -310,7 +464,7 @@ def test_awx_delay_past_deadline_returns_gateway_evidence_within_budget(caplog):
 def test_both_sources_delayed_share_one_deadline_and_report_both_failures(caplog):
     deadline = 0.5
     with StubSource(
-        lambda r: (200, fixture(GATEWAY_FIXTURES, "run_success.json"), 3.0)
+        gateway_responder("run_success.json", delay=3.0)
     ) as gw:
         with StubSource(
             lambda r: (200, fixture(AWX_FIXTURES, "jobs_success.json"), 3.0)
@@ -327,7 +481,14 @@ def test_both_sources_delayed_share_one_deadline_and_report_both_failures(caplog
     assert body["evidence"] == []
     assert body["source_states"] == [
         {"source": "gateway", "status": "timed_out", "detail": "Gateway request timed out."},
-        {"source": "awx", "status": "timed_out", "detail": "AWX request timed out."},
+        {
+            "source": "awx",
+            "status": "timed_out",
+            "detail": (
+                "AWX lookup skipped because the Gateway "
+                "lookup timed out."
+            ),
+        },
     ]
     assert body["failure_stage"] == {
         "status": "unknown",
@@ -361,7 +522,11 @@ def test_both_failing_and_empty_responses_stay_contract_valid_and_distinct(caplo
     failed = failed_response.json()
     assert validate_document(failed) == "response"
     assert failed["evidence"] == []
-    assert [state["status"] for state in failed["source_states"]] == ["failed", "failed"]
+    assert [state["status"] for state in failed["source_states"]] == [
+        "failed",
+        "failed",
+    ]
+    assert awx.requests == []
     assert failed["decision"]["category"] == "insufficient_evidence"
     assert failed["decision"]["recommended_action"] == "collect_missing_evidence"
     assert failed["decision"]["rule_id"] == "source.unavailable"
@@ -374,9 +539,7 @@ def test_both_failing_and_empty_responses_stay_contract_valid_and_distinct(caplo
     }
     assert_redacted(failed_response, caplog.text)
 
-    with StubSource(
-        lambda r: (200, fixture(GATEWAY_FIXTURES, "run_empty_evidence.json"))
-    ) as gw:
+    with StubSource(gateway_responder("run_empty_evidence.json")) as gw:
         with StubSource(lambda r: (200, fixture(AWX_FIXTURES, "jobs_empty.json"))) as awx:
             empty_response, _ = post_investigation(make_app(gw, awx))
     empty = empty_response.json()
@@ -385,6 +548,7 @@ def test_both_failing_and_empty_responses_stay_contract_valid_and_distinct(caplo
         "answered_with_match",
         "answered_no_match",
     ]
+    assert awx.requests == []
     assert len(empty["evidence"]) == 1
     assert empty["evidence"][0]["fact_state"] == "not_established"
     assert empty["evidence"][0]["fact_value"] is None
@@ -418,18 +582,21 @@ def test_credential_rejection_is_structured_and_redacted_while_other_source_succ
     }
     assert body["source_states"][1] == {
         "source": "awx",
-        "status": "answered_with_match",
+        "status": "failed",
+        "detail": (
+            "AWX lookup skipped because the Gateway "
+            "lookup failed."
+        ),
     }
-    assert [item["evidence_id"] for item in body["evidence"]] == [
-        "ev-awx-job-job-101"
-    ]
+    assert awx.requests == []
+    assert body["evidence"] == []
     assert body["decision"]["rule_id"] == "source.unavailable"
     assert_redacted(response, caplog.text)
 
 
 def test_create_app_reads_deadline_from_runtime_environment(monkeypatch):
     monkeypatch.setenv("AFK_INVESTIGATION_DEADLINE_SECONDS", "0.4")
-    with StubSource(lambda r: (200, fixture(GATEWAY_FIXTURES, "run_success.json"))) as gw:
+    with StubSource(gateway_responder("run_success.json")) as gw:
         app = create_app(
             config=GatewayConfig(base_url=gw.base_url, token=GATEWAY_TOKEN),
             clock=lambda: FIXED_NOW,
@@ -439,7 +606,7 @@ def test_create_app_reads_deadline_from_runtime_environment(monkeypatch):
 
 def test_service_exposes_remaining_shared_budget_for_later_optional_step():
     with StubSource(
-        lambda r: (200, fixture(GATEWAY_FIXTURES, "run_success.json"))
+        gateway_responder("run_success.json")
     ) as gw:
         with StubSource(
             lambda r: (200, fixture(AWX_FIXTURES, "jobs_success.json"))

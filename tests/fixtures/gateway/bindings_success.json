@@ -1,0 +1,23 @@
+{
+  "status": "ok",
+  "data": [
+    {
+      "binding_id": "exec-1",
+      "afk_run_id": "run-2026-001",
+      "awx_job": {"job_id": "job-101", "job_template_id": 501},
+      "external_session_id": null,
+      "external_session_ids": [],
+      "outcome": "completed",
+      "stage": "develop_loop",
+      "trigger_type": "issue",
+      "source_event_id": "event-1",
+      "resource": "issue:34",
+      "started_at": "2026-12-18T03:36:40Z",
+      "finished_at": "2026-12-18T03:36:59Z",
+      "failure_reason": null,
+      "failure_summary": null,
+      "branch": "afk/issue-34",
+      "title": "Implement fix"
+    }
+  ]
+}

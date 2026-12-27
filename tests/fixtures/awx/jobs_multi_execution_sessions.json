@@ -4,18 +4,16 @@
     {
       "id": "job-101",
       "status": "failed",
-      "afk_run_id": "run-2026-001",
-      "execution_id": "exec-1",
-      "session_id": "session-101",
+      "job_template": 501,
+      "extra_vars": "{\"afk_run_id\": \"run-2026-001\", \"source_event_id\": \"event-1\"}",
       "started": "2026-12-18T03:38:00Z",
       "finished": "2026-12-18T03:38:30Z"
     },
     {
       "id": "job-102",
       "status": "successful",
-      "afk_run_id": "run-2026-001",
-      "execution_id": "exec-2",
-      "session_id": "session-102",
+      "job_template": 502,
+      "extra_vars": "{\"afk_run_id\": \"run-2026-001\", \"source_event_id\": \"event-2\"}",
       "started": "2026-12-18T03:39:00Z",
       "finished": "2026-12-18T03:39:45Z"
     }

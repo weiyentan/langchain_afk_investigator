@@ -50,6 +50,7 @@
         "fact_kind": {
           "enum": [
             "run_status",
+            "run_outcome",
             "execution_status",
             "failure_stage",
             "inspection_result"
@@ -94,6 +95,24 @@
                         "running",
                         "pending",
                         "cancelled"
+                      ]
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "properties": {"fact_kind": {"const": "run_outcome"}},
+                  "required": ["fact_kind"]
+                },
+                "then": {
+                  "properties": {
+                    "fact_value": {
+                      "enum": [
+                        "merged",
+                        "closed",
+                        "abandoned",
+                        "open"
                       ]
                     }
                   }
@@ -188,6 +207,21 @@
               }
             }
           }
+        },
+        {
+          "if": {
+            "properties": {"fact_kind": {"const": "run_outcome"}},
+            "required": ["fact_kind"]
+          },
+          "then": {
+            "properties": {
+              "identity": {
+                "properties": {
+                  "execution_id": {"type": "null"}
+                }
+              }
+            }
+          }
         }
       ]
     },
@@ -235,6 +269,41 @@
           "type": "array",
           "uniqueItems": true,
           "items": {"type": "string", "minLength": 1}
+        },
+        "stage": {
+          "enum": ["develop_loop", "mr_reviewer", "mr_developer", null]
+        },
+        "outcome": {
+          "enum": ["succeeded", "failed", "running", "cancelled", null]
+        },
+        "job_template_id": {
+          "type": ["integer", "null"],
+          "minimum": 1
+        },
+        "external_session_id": {
+          "type": ["string", "null"],
+          "minLength": 1
+        },
+        "external_session_ids": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {"type": "string", "minLength": 1}
+        },
+        "started_at": {
+          "type": ["string", "null"],
+          "format": "date-time"
+        },
+        "finished_at": {
+          "type": ["string", "null"],
+          "format": "date-time"
+        },
+        "failure_reason": {
+          "type": ["string", "null"],
+          "minLength": 1
+        },
+        "failure_summary": {
+          "type": ["string", "null"],
+          "minLength": 1
         }
       },
       "allOf": [

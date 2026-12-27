@@ -27,7 +27,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
 from langgraph.graph import END, StateGraph
 
-from .awx import AwxFetchResult
+from .awx import AwxFetchResult, bound_job_cap_failure
 from .budget import (
     DEFAULT_GRAPH_DEADLINE_SECONDS,
     RequestBudget,
@@ -547,12 +547,24 @@ def _is_decision_critical(
     fact_value = item.get("fact_value")
     if fact_kind == "inspection_result":
         return False
-    if fact_kind not in ("run_status", "execution_status", "failure_stage"):
+    if fact_kind not in (
+        "run_status",
+        "run_outcome",
+        "execution_status",
+        "failure_stage",
+    ):
         return True
     if fact_state != "established":
         return True
     if fact_kind == "failure_stage":
         return True
+    if fact_kind == "run_outcome":
+        allowed = ("merged", "closed", "abandoned", "open")
+        if identity.get("execution_id") is not None:
+            return True
+        if fact_value not in allowed:
+            return True
+        return fact_value in ("closed", "abandoned", "open")
     if fact_kind == "run_status":
         allowed = ("succeeded", "failed", "running", "pending", "cancelled")
         if identity.get("execution_id") is not None:
@@ -754,6 +766,28 @@ def _unexpected_failure_result(source: str) -> Any:
     if source == "gateway":
         return GatewayFetchResult(source_state=source_state)
     return AwxFetchResult(source_state=source_state)
+
+
+_GATEWAY_PREREQUISITE_FAILURE_REASONS = {
+    "failed": "failed",
+    "unavailable": "was unavailable",
+    "timed_out": "timed out",
+}
+
+
+def _gateway_prerequisite_failure_awx_result(status: str) -> AwxFetchResult:
+    normalized = (
+        status if status in _GATEWAY_PREREQUISITE_FAILURE_REASONS else "failed"
+    )
+    return AwxFetchResult(
+        source_state={
+            "source": "awx",
+            "status": normalized,
+            "detail": (
+                "AWX lookup skipped because the Gateway lookup {}."
+            ).format(_GATEWAY_PREREQUISITE_FAILURE_REASONS[normalized]),
+        }
+    )
 
 
 def _accepts_keyword(func: Any, name: str) -> bool:
@@ -1081,35 +1115,61 @@ class GraphInvestigator:
         return min(remaining, graph_remaining)
 
     async def _invoke_client(
-        self, client: Any, afk_run_id: str, budget: RequestBudget
+        self,
+        client: Any,
+        afk_run_id: str,
+        budget: RequestBudget,
+        *,
+        bindings: Optional[List[Dict[str, Any]]] = None,
     ) -> Any:
         async_method = getattr(client, "fetch_run_async", None)
         if callable(async_method) and inspect.iscoroutinefunction(async_method):
+            kwargs: Dict[str, Any] = {}
             if _accepts_keyword(async_method, "budget"):
-                return await async_method(afk_run_id, budget=budget)
-            return await async_method(afk_run_id)
+                kwargs["budget"] = budget
+            if bindings is not None and _accepts_keyword(
+                async_method, "bindings"
+            ):
+                kwargs["bindings"] = bindings
+            return await async_method(afk_run_id, **kwargs)
         fetch = getattr(client, "fetch_run", None)
         if not callable(fetch):
             raise TypeError("Investigation client has no fetch_run method")
         if inspect.iscoroutinefunction(fetch):
+            kwargs = {}
             if _accepts_keyword(fetch, "budget"):
-                return await fetch(afk_run_id, budget=budget)
-            return await fetch(afk_run_id)
+                kwargs["budget"] = budget
+            if bindings is not None and _accepts_keyword(fetch, "bindings"):
+                kwargs["bindings"] = bindings
+            return await fetch(afk_run_id, **kwargs)
+        kwargs = {}
         if _accepts_keyword(fetch, "budget"):
-            return await _run_sync_in_daemon_thread(
-                lambda: fetch(afk_run_id, budget=budget)
-            )
-        return await _run_sync_in_daemon_thread(lambda: fetch(afk_run_id))
+            kwargs["budget"] = budget
+        if bindings is not None and _accepts_keyword(fetch, "bindings"):
+            kwargs["bindings"] = bindings
+        return await _run_sync_in_daemon_thread(
+            lambda: fetch(afk_run_id, **kwargs)
+        )
 
     async def _fetch_source(
-        self, source: str, client: Any, state: Mapping[str, Any]
+        self,
+        source: str,
+        client: Any,
+        state: Mapping[str, Any],
+        *,
+        bindings: Optional[List[Dict[str, Any]]] = None,
     ) -> Any:
         remaining = self._remaining(state)
         if remaining <= 0.0:
             return _timeout_result(source)
         try:
             return await asyncio.wait_for(
-                self._invoke_client(client, state["afk_run_id"], state["budget"]),
+                self._invoke_client(
+                    client,
+                    state["afk_run_id"],
+                    state["budget"],
+                    bindings=bindings,
+                ),
                 timeout=remaining,
             )
         except asyncio.TimeoutError:
@@ -1191,44 +1251,50 @@ class GraphInvestigator:
         if self._awx_client is not None:
             sources.append(("awx", self._awx_client))
         results: Dict[str, Any] = {}
-        tasks: Dict[str, "asyncio.Task[Any]"] = {}
         remaining = self._remaining(state)
-        for source, client in sources:
-            if remaining <= 0.0:
-                results[source] = _timeout_result(source)
+        if remaining <= 0.0:
+            results["gateway"] = _timeout_result("gateway")
+        else:
+            results["gateway"] = await self._fetch_source(
+                "gateway", self._gateway_client, state
+            )
+        if self._awx_client is not None:
+            # AWX job IDs are resolved from the canonical Gateway execution
+            # bindings, so AWX collection depends on the Gateway result.
+            gateway_state = self._result_parts(
+                "gateway", results.get("gateway")
+            )[0]
+            gateway_status = gateway_state.get("status")
+            raw_bindings = getattr(results.get("gateway"), "execution_bindings", [])
+            gateway_bindings = (
+                copy.deepcopy(raw_bindings)
+                if isinstance(raw_bindings, list)
+                else []
+            )
+            if gateway_status in ("failed", "unavailable", "timed_out"):
+                # AWX was never queried because its Gateway prerequisite
+                # failed; do not report an unqueried source as no-match.
+                results["awx"] = _gateway_prerequisite_failure_awx_result(
+                    gateway_status
+                )
             else:
-                tasks[source] = asyncio.create_task(
-                    self._fetch_source(source, client, state)
-                )
-        if tasks:
-            try:
-                done, pending = await asyncio.wait(
-                    set(tasks.values()),
-                    timeout=self._remaining(state),
-                    return_when=asyncio.ALL_COMPLETED,
-                )
-            except asyncio.CancelledError:
-                for task in tasks.values():
-                    task.cancel()
-                await asyncio.gather(*tasks.values(), return_exceptions=True)
-                raise
-            for task in pending:
-                task.cancel()
-            if pending:
-                await asyncio.gather(*pending, return_exceptions=True)
-            for source, task in tasks.items():
-                if task in done:
-                    try:
-                        results[source] = task.result()
-                    except asyncio.CancelledError:
-                        results[source] = _timeout_result(source)
-                    except Exception:
-                        logger.warning(
-                            "%s lookup failed unexpectedly", _source_label(source)
-                        )
-                        results[source] = _unexpected_failure_result(source)
+                remaining = self._remaining(state)
+                if remaining <= 0.0:
+                    results["awx"] = _timeout_result("awx")
                 else:
-                    results[source] = _timeout_result(source)
+                    cap_failure = bound_job_cap_failure(gateway_bindings)
+                    if cap_failure is not None:
+                        # Gateway bound more AWX jobs than the AWX lookup
+                        # accepts; fail closed before hand-off using the same
+                        # MAX_JOB_RECORDS limit.
+                        results["awx"] = cap_failure
+                    else:
+                        results["awx"] = await self._fetch_source(
+                            "awx",
+                            self._awx_client,
+                            state,
+                            bindings=gateway_bindings,
+                        )
 
         evidence: List[Dict[str, Any]] = []
         bindings: List[Dict[str, Any]] = []

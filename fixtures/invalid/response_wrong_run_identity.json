@@ -5,15 +5,15 @@
     {
       "evidence_id": "ev-gw-run",
       "source": "gateway",
-      "source_link": "https://gateway.example.invalid/api/v1/afk-runs/run-2026-001",
+      "source_link": "https://gateway.example.invalid/api/v1/afk/runs/run-2026-001",
       "identity": {
         "afk_run_id": "run-other",
         "execution_id": null
       },
       "observed_at": "2026-12-18T03:37:00Z",
-      "fact_kind": "run_status",
+      "fact_kind": "run_outcome",
       "fact_state": "established",
-      "fact_value": "succeeded"
+      "fact_value": "merged"
     },
     {
       "evidence_id": "ev-awx-exec-1",

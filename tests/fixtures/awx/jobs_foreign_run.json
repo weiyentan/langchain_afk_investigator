@@ -4,9 +4,8 @@
     {
       "id": "job-401",
       "status": "successful",
-      "afk_run_id": "run-other",
-      "execution_id": "exec-1",
-      "session_id": "session-401",
+      "job_template": 501,
+      "extra_vars": "{\"afk_run_id\": \"run-other\", \"source_event_id\": \"event-401\"}",
       "started": "2026-12-18T03:36:40Z",
       "finished": "2026-12-18T03:36:59Z"
     }
