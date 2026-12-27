@@ -9,12 +9,13 @@ explanation runtime configuration is supplied, responses include a structured
 `unknown`/`not_configured` explanation state (`docs/explanations.md`); an
 explanation can never change AWX-facing decisions or authorize AWX action.
 
-Required AWX job evidence is gathered deterministically alongside Gateway
-evidence as part of the required baseline, regardless of whether an
-investigation model is configured. This baseline collection starts with one
-`GET` per configured investigation, follows only validated same-origin
-job-list `next` links within a documented page/record cap and the shared
-budget, and cannot be skipped by model choice, unavailability or failure; the
+Required AWX job evidence is gathered deterministically as part of the
+required baseline after the Gateway execution-bindings lookup resolves the
+bound AWX job IDs, regardless of whether an investigation model is configured.
+AWX issues one bounded `GET` for those bound IDs and follows only validated
+same-origin job-list `next` links that preserve the exact bound-job filter
+within a documented page/record cap and the shared budget. Baseline collection
+cannot be skipped by model choice, unavailability or failure; the
 deterministic rules produce `decision` and `failure_stage` from the baseline
 independently of the model. The response `summary` is advisory and never
 changes deterministic fields.
@@ -34,11 +35,14 @@ inspections never replace or alter required baseline evidence. Sanitized
 supplemental result envelopes are also returned in the optional,
 backward-compatible response `inspections` array.
 
-The baseline AWX lookup is strictly read-only: each lookup issues an initial
-HTTP `GET` to the job-list endpoint and may issue bounded `GET` requests to
-validated same-origin job-list `next` pages, never follows redirects, ignores
-environment proxies, and has no code path to launch, retry, cancel, edit,
-create or delete an AWX job, workflow, template or any other AWX resource. Supplemental
+The baseline AWX lookup is strictly read-only: it obtains bound job IDs from
+the Gateway execution-bindings response (`data[].awx_job.job_id`), issues one
+HTTP `GET` to the AWX job-list endpoint filtered only by `id__in`, and may
+issue bounded `GET` requests to validated same-origin job-list `next` pages
+that preserve that filter. It never sends an `afk_run_id` or `extra_vars__*`
+filter, never follows redirects, ignores environment proxies, and has no code
+path to launch, retry, cancel, edit, create or delete an AWX job, workflow,
+template or any other AWX resource. Supplemental
 inspections are limited to the approved read-only job templates and have no
 remediation, mutation or recovery path. All four allowlisted read-only
 families are implemented. Each family launches only its configured AWX template through
@@ -104,35 +108,55 @@ explicit source failure rather than silently omitted.
 
 ## Read-only AWX request and wire shape
 
-Location and credentials come only from runtime configuration. Each lookup
-starts with one HTTP `GET` for the requested AFK run:
+Location and credentials come only from runtime configuration. The canonical
+Gateway execution-bindings lookup
+(`GET <AFK_GATEWAY_BASE_URL>/api/v1/afk/executions/runs/<encoded afk_run_id>`)
+is the only source of run-to-job bindings: `data[].awx_job.job_id` supplies
+the bound AWX job IDs, `data[].binding_id` supplies the execution measurement
+identity, and Gateway session attribution supplies the session binding.
+Watcher jobs that merely carry `afk_run_id` in `extra_vars` are never derived
+from AWX queries and are never treated as execution bindings.
+
+After Gateway resolves bound job IDs, each AWX lookup issues one HTTP `GET`
+filtered only by those IDs:
 
 ```http
-GET <normalized AFK_AWX_BASE_URL>/api/v2/jobs/?afk_run_id=<percent-encoded afk_run_id>
+GET <normalized AFK_AWX_BASE_URL>/api/v2/jobs/?id__in=<comma-separated percent-encoded bound job IDs>
 Authorization: Bearer <AFK_AWX_TOKEN>
 Accept: application/json
 ```
 
-- `afk_run_id` is percent-encoded as a query value. No caller can supply a URL,
-  path, header, credential or write verb.
+- AWX is never queried with `?afk_run_id=`, `extra_vars__*` filters or
+  `search` for ULID lookup. Each bound job ID is percent-encoded as an
+  `id__in` query value; no caller can supply a URL, path, header, credential
+  or write verb.
+- Bound job IDs are normalized to non-empty strings (numeric AWX job IDs are
+  accepted), de-duplicated and capped at `MAX_JOB_RECORDS` (`50`) before any
+  AWX request. More bound jobs fail closed as `failed` with an
+  incomplete-evidence detail.
+- If Gateway exposes no bound AWX job IDs (including when Gateway failed,
+  timed out or returned no execution bindings), AWX makes no HTTP request and
+  reports `answered_no_match`.
 - Redirect responses are not followed and environment proxies are ignored, so
   the bearer token cannot be forwarded to another location.
 - When a page response contains a non-null `next` link, it must be an absolute
   or root-relative URL whose scheme, host and effective port match the
   normalized `AFK_AWX_BASE_URL` origin, whose path is exactly the configured
   `<base path>/api/v2/jobs/` endpoint, whose netloc has no userinfo, and whose
-  query retains exactly one `afk_run_id` equal to the requested run. Unsafe,
-  cross-origin, unexpected-endpoint, malformed, repeated or run-filter-changing
-  next links fail the AWX source closed as `failed` before any credentials are
-  sent to that link; rejected links are never echoed in results or logs.
+  query retains exactly one `id__in` equal to the comma-joined bound job IDs
+  and no `afk_run_id` or `extra_vars__*` keys. Unsafe, cross-origin,
+  unexpected-endpoint, malformed, repeated or bound-filter-changing next links
+  fail the AWX source closed as `failed` before any credentials are sent to
+  that link; rejected links are never echoed in results or logs.
 - Baseline pagination is capped at `MAX_JOB_PAGES` (`10`) page requests
   (including the initial page) and `MAX_JOB_RECORDS` (`50`) raw job records
   across all pages. Exceeding either cap, or ending pagination with a reported
   `count` larger than the records retrieved, fails closed as `failed` with an
   incomplete-evidence detail; partial pages are never reported as healthy.
-- The deterministic service performs one AWX job-evidence lookup per
-  configured investigation as required baseline evidence, regardless of
-  whether an investigation model is configured or what the model requests.
+- The deterministic service performs Gateway binding resolution and then one
+  AWX job-evidence lookup per configured investigation as required baseline
+  evidence, regardless of whether an investigation model is configured or what
+  the model requests. Both share the same request budget and deadline.
 - Supplemental AWX inspections are separate from this baseline lookup: the
   model may request at most 3 supplemental inspection tool launches per
   investigation (allowlisted read-only AWX job templates), within the shared
@@ -142,7 +166,9 @@ Accept: application/json
   normalized into existing evidence contracts, and sanitized result envelopes
   are returned in the optional, backward-compatible response `inspections`
   array (`docs/graph-investigation.md`).
-- The job-list response shape (with optional `next` pagination links) is:
+- The job-list response shape (with optional `next` pagination links) follows
+  the actual AWX job wire shape, where `extra_vars` is a JSON string and
+  execution/session identity is not present at the top level:
 
 ```json
 {
@@ -150,21 +176,19 @@ Accept: application/json
   "next": null,
   "results": [
     {
-      "id": "job-101",
-      "status": "failed",
-      "afk_run_id": "run-2026-001",
-      "execution_id": "exec-1",
-      "session_id": "session-101",
-      "started": "2026-12-18T03:38:00Z",
+      "id": 18040,
+      "status": "successful",
+      "job_template": 132,
+      "extra_vars": "{\"afk_run_id\": \"01MA67RHF2B43E3TCM9EM43WRJ\", \"source_event_id\": \"event-18040\"}",
+      "started": "2026-12-18T03:36:40Z",
       "finished": "2026-12-18T03:38:30Z"
     },
     {
-      "id": "job-102",
+      "id": 18042,
       "status": "successful",
-      "afk_run_id": "run-2026-001",
-      "execution_id": "exec-2",
-      "session_id": "session-102",
-      "started": "2026-12-18T03:39:00Z",
+      "job_template": 222,
+      "extra_vars": "{\"afk_run_id\": \"01MA67RHF2B43E3TCM9EM43WRJ\", \"source_event_id\": \"event-18042\"}",
+      "started": "2026-12-18T03:38:40Z",
       "finished": "2026-12-18T03:39:45Z"
     }
   ]
@@ -175,25 +199,32 @@ Accept: application/json
   present it must be a non-negative integer, and a final `count` larger than the
   total records retrieved across all pages fails closed as incomplete. `next`
   is optional; `null`/absent ends pagination and any other value must be a
-  validated safe job-list link.
+  validated safe job-list link preserving `id__in`.
 - Each result must be an object with a usable `id` (positive integer or
   non-empty string, normalized to a string job identifier). Missing IDs,
   non-object entries, non-list `results`, duplicate job IDs (within a page or
-  across pages) and wrong optional field types fail the whole AWX source
-  closed as `failed`; raw bodies are never exposed.
-- `afk_run_id` is the explicit run binding. Without a non-blank value equal to
-  the requested `afk_run_id`, the job is not attached: missing/blank declares a
-  `missing` execution-binding uncertainty, while a different run identifier is
-  ignored and never reassigned to the requested run.
-- `execution_id` is the explicit execution identity. A job matching the run but
-  lacking a non-blank `execution_id` is reported as an `ambiguous`
-  execution-binding uncertainty; no evidence or binding is guessed.
-- `session_id` is an optional non-empty string or `null`; blank strings are
-  treated as `null`. Optional `status`, `started`, `finished` and `observed_at`
-  values must be strings or `null`.
-- `observed_at` for mapped evidence uses the first valid RFC 3339 value among
-  `finished`, `started`, `observed_at`; otherwise the injected clock's current
-  UTC time is used (deterministic fallback).
+  across pages), wrong optional field types and non-string/malformed JSON
+  `extra_vars` fail the whole AWX source closed as `failed`; raw bodies are
+  never exposed.
+- Every returned job `id` is verified against the Gateway binding's `job_id`.
+  Only jobs whose normalized ID matches a requested Gateway-bound job ID are
+  mapped; unrequested jobs (including watcher jobs that carry `afk_run_id` in
+  `extra_vars`) are ignored and never treated as execution bindings.
+- `extra_vars` is parsed with `json.loads` and must be a JSON object. Its
+  `afk_run_id` value must be a non-blank string equal to the requested run.
+  Missing/blank declares a `missing` execution-binding uncertainty; a
+  different run identifier is ignored and never reassigned to the requested
+  run.
+- Execution identity and session attribution come from the Gateway binding,
+  not from AWX top-level fields: `execution_id` is the Gateway `binding_id`,
+  and `session_id` is the Gateway `external_session_id` (or the first entry of
+  `external_session_ids` when no singular ID is present). AWX job records are
+  not expected to contain top-level `afk_run_id`, `execution_id` or
+  `session_id`.
+- Optional `status`, `started`, `finished` and `observed_at` values must be
+  strings or `null`. `observed_at` for mapped evidence uses the first valid
+  RFC 3339 value among `finished`, `started`, `observed_at`; otherwise the
+  injected clock's current UTC time is used (deterministic fallback).
 
 Assumed AWX job status mapping:
 
@@ -316,47 +347,55 @@ Source links are based only on the configured base URL:
 - Job evidence id: `ev-awx-job-<job_id>`
 - AWX binding id: `awx-binding-<job_id>`
 
-For every job with an explicit matching `afk_run_id` and `execution_id`:
+For every returned job whose normalized `id` matches a Gateway-bound `job_id`
+and whose parsed `extra_vars.afk_run_id` equals the requested `afk_run_id`:
 
 | AWX data | Contract output |
 | --- | --- |
-| Job status | Evidence `ev-awx-job-<job_id>` with `source: awx`, job source link, `identity` `{afk_run_id, execution_id}`, `observed_at` timestamp, `fact_kind: execution_status`, mapped `fact_state`/`fact_value`. |
-| Job `id` and optional `session_id` | `execution_bindings[]` entry `awx-binding-<job_id>` with `status: established`, `source: awx`, `job_id`, `session_id`, job source link, and the job evidence id. |
+| Job status | Evidence `ev-awx-job-<job_id>` with `source: awx`, job source link, `identity` `{afk_run_id, execution_id: <Gateway binding_id>}`, `observed_at` timestamp, `fact_kind: execution_status`, mapped `fact_state`/`fact_value`. |
+| Job `id` and Gateway binding session | `execution_bindings[]` entry `awx-binding-<job_id>` with `status: established`, `source: awx`, `job_id`, `execution_id` equal to the Gateway `binding_id`, `session_id` from the Gateway session attribution, job source link, and the job evidence id. |
 
-Binding proof requires both the explicit matching run identifier and a
-non-blank execution identity. Missing, foreign, conflicting or ambiguous
+Binding proof is derived from the Gateway execution binding and verified
+against the actual AWX job record. Missing, foreign, conflicting or ambiguous
 bindings are never guessed or reassigned:
 
-- Missing run identity → `missing` uncertainty, no attached evidence/binding.
-- Different run identity → ignored, never attached to the requested run.
-- Missing execution identity → `ambiguous` uncertainty, no attached
+- Gateway binding has a job ID but no execution `binding_id` → `ambiguous`
+  uncertainty, no AWX request or attached evidence/binding for that job.
+- Returned job ID not present in Gateway bindings → ignored, never attached;
+  watcher jobs carrying `afk_run_id` in `extra_vars` are not execution
+  bindings.
+- Missing/blank `extra_vars.afk_run_id` → `missing` uncertainty, no attached
   evidence/binding.
-- Conflicting execution association (for example AWX says execution `exec-1`
-  belongs to a different job or session than the Gateway binding, or two AWX
-  jobs claim the same execution with different identities) → both proven
-  pieces of evidence/bindings are returned and the deterministic
-  `conflict.fail_closed` rule returns `conflicting_evidence` /
-  `manual_review`.
+- Different `extra_vars.afk_run_id` → ignored, never attached to the
+  requested run.
+- Conflicting execution association (for example Gateway reports a successful
+  execution outcome while the bound AWX job status is failed, or malformed or
+  duplicated bindings disagree) → both proven pieces of evidence/bindings are
+  returned and the deterministic `conflict.fail_closed` rule returns
+  `conflicting_evidence` / `manual_review`.
 
 Multiple AWX jobs/executions each yield their own evidence item and binding with
-source link, job/session identity and timestamp. A failed execution remains
-failed even when another later execution succeeds, so combined failure
-evidence maps to `failure_detected` / `inspect_failure`.
+source link, Gateway execution identity, Gateway session identity and
+timestamp. A failed execution remains failed even when another later execution
+succeeds, so combined failure evidence maps to `failure_detected` /
+`inspect_failure`.
 
-When AWX has no matching evidence (empty `results`, HTTP 404, or only jobs
-explicitly bound to other runs), AWX reports `source_states[].status:
-answered_no_match`. The Gateway evidence remains in the response, and the
-existing deterministic rules select `insufficient_evidence` /
-`collect_missing_evidence` (`source.no_match`) when no failure is known; a
-known failed execution still takes priority (`failure_detected`). A no-match is
-never reported as `no_failure_detected`.
+When Gateway exposes no bound AWX job IDs, when AWX returns no bound job with
+matching `extra_vars.afk_run_id` (empty `results`, HTTP 404, or only foreign or
+unrequested jobs), AWX reports `source_states[].status: answered_no_match`.
+The Gateway evidence remains in the response, and the existing deterministic
+rules select `insufficient_evidence` / `collect_missing_evidence`
+(`source.no_match`) when no failure is known; a known failed execution still
+takes priority (`failure_detected`). A no-match is never reported as
+`no_failure_detected`.
 
 ## HTTP and source-state handling
 
 | AWX result | AWX source state | Notes |
 | --- | --- | --- |
-| 200 with at least one job explicitly bound to the requested run | `answered_with_match` | Evidence/bindings/uncertainties mapped as above; missing/ambiguous bindings still surface via uncertainties. |
-| 200 with empty `results`, no explicit run match, or only foreign-run jobs | `answered_no_match` | No AWX evidence attached; detail says no matching job evidence. |
+| 200 with at least one Gateway-bound job declaring the requested run | `answered_with_match` | Evidence/bindings/uncertainties mapped as above; missing/ambiguous outcome or binding details still surface via uncertainties. |
+| Gateway exposes no bound AWX job IDs | `answered_no_match` | No AWX request is issued; detail says no matching job evidence. |
+| 200 with empty `results`, no matching bound job, or only foreign/unrequested jobs | `answered_no_match` | No AWX evidence attached; detail says no matching job evidence. |
 | 404 | `answered_no_match` | Detail reports HTTP 404; no raw body. |
 | 401 | `failed` | Detail says AWX rejected the configured credentials (HTTP 401); no secret echoed. |
 | 403 | `failed` | Detail says AWX refused the request (HTTP 403). |
@@ -364,9 +403,9 @@ never reported as `no_failure_detected`.
 | Network error before response | `unavailable` | Generic detail; no exception text. |
 | Timeout (including between or during later pages) | `timed_out` | Generic detail; no partial page evidence. |
 | Missing/invalid config | `failed` | No request is made; base URL or credentials missing/invalid. |
-| 200 with invalid JSON, malformed shape, duplicate IDs or wrong field types | `failed` | Generic detail; raw response/exception text is never exposed. |
-| Unsafe, malformed, repeated or run-filter-changing `next` link | `failed` | Rejected before sending credentials to the link; fixed detail, link never echoed. |
-| Page/record cap exceeded or final `count` larger than retrieved records | `failed` | Incomplete-evidence detail; no partial page evidence reported as healthy. |
+| 200 with invalid JSON, malformed shape, malformed `extra_vars`, duplicate IDs or wrong field types | `failed` | Generic detail; raw response/exception text is never exposed. |
+| Unsafe, malformed, repeated or bound-filter-changing `next` link | `failed` | Rejected before sending credentials to the link; fixed detail, link never echoed. |
+| Page/record/bound-job cap exceeded or final `count` larger than retrieved records | `failed` | Incomplete-evidence detail; no partial page evidence reported as healthy. |
 
 Baseline and supplemental inspection response bodies are streamed and capped
 at a finite limit configured by `AFK_AWX_MAX_RESPONSE_BYTES` (default 1 MiB,
@@ -399,29 +438,39 @@ exposed.
 
 ## Fixtures and tests
 
-Recorded offline fixtures live in `tests/fixtures/awx/` (single/multiple
-executions with sessions, empty results, conflicting binding, ambiguous
-execution binding, missing run binding, foreign run, invalid shape and
-job-event fixtures for each allowlisted template:
-`job_events_cluster_overview.json` for #500,
+Recorded offline fixtures live in `tests/fixtures/awx/` and now mirror the
+actual AWX job wire shape (`id`, `status`, `job_template`, JSON-string
+`extra_vars`, timestamps; no top-level `afk_run_id`, `execution_id` or
+`session_id`). They cover single/multiple bound executions with Gateway
+sessions, conflicting status evidence, missing run binding, foreign run,
+unrequested watcher jobs, invalid shape, the live run fixture
+`jobs_live_01MA67RHF2B43E3TCM9EM43WRJ.json` (bound jobs 18040/18042 plus
+watchers 18041/18043) and job-event fixtures for each allowlisted template
+(`job_events_cluster_overview.json` for #500,
 `job_events_opencode_activity.json` for #219,
 `job_events_opencode_runner.json` for #303 and
-`job_events_fastapi_gateway.json` for #507) and
-`tests/fixtures/gateway/` (including a multi-execution fixture with matching
-sessions). Tests use local fake HTTP servers on `127.0.0.1` and injected/mocked
-transports; no live credentials are used.
+`job_events_fastapi_gateway.json` for #507). Gateway fixtures in
+`tests/fixtures/gateway/` provide the canonical binding records (including
+`bindings_live_01MA67RHF2B43E3TCM9EM43WRJ.json`). Tests use local fake HTTP
+servers on `127.0.0.1` and injected/mocked transports; no live credentials are
+used.
 
-- `tests/test_awx.py` covers runtime config, URL/link building, GET-only/auth
-  behaviour, redirects not followed, status mapping, binding proof, missing /
-  ambiguous / foreign bindings, malformed responses, transport failures and
-  secret redaction.
+- `tests/test_awx.py` covers runtime config, `id__in` URL building, GET-only/auth
+  behaviour with no `afk_run_id`/`extra_vars__*` filters, redirects not
+  followed, status mapping, Gateway binding and job-ID verification,
+  `extra_vars` run declaration, watcher-job exclusion, missing/foreign
+  bindings, malformed responses, pagination safety, transport failures and
+  secret redaction. A live check is gated behind `AFK_AWX_LIVE_TEST=1` plus
+  valid AWX/Gateway configuration and verifies jobs 18040 and 18042 on
+  `01MA67RHF2B43E3TCM9EM43WRJ` without treating watchers 18041/18043 as
+  execution bindings.
 - `tests/test_awx_service.py` covers combined Gateway + AWX responses through
   `POST /v1/investigations`: clean match, multiple executions with failed then
-  recovered execution, no AWX match (200 empty/404/foreign), conflicting
-  binding, missing/ambiguous binding, credential rejection/5xx/invalid shape,
-  AWX client exceptions, runtime env configuration, gateway-only compatibility,
-  repeatability, contract validation via the reusable validator and token
-  redaction in responses/logs.
+  recovered execution, no AWX match (200 empty/404/foreign), conflicting status
+  evidence, unbound watcher and missing-run binding handling, credential
+  rejection/5xx/invalid shape, AWX client exceptions, runtime env
+  configuration, gateway-only compatibility, repeatability, contract validation
+  via the reusable validator and token redaction in responses/logs.
 - `tests/test_inspection.py` covers the allowlisted Kubernetes
   `cluster_overview` template #500 tool, `AFK_AWX_CLUSTER_CONTEXT` gating,
   bounded facts, shared limits and sanitized failure envelopes using

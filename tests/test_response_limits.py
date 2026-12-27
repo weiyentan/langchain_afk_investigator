@@ -95,14 +95,18 @@ def awx_payload(padding_len: int = 200) -> bytes:
             "results": [
                 {
                     "id": "job-1",
-                    "afk_run_id": RUN_ID,
-                    "execution_id": "exec-1",
                     "status": "successful",
+                    "extra_vars": json.dumps({"afk_run_id": RUN_ID}),
                 }
             ],
             "padding": TOKEN + "x" * padding_len,
         }
     ).encode()
+
+
+AWX_BINDINGS = [
+    {"binding_id": "exec-1", "job_id": "job-1", "session_id": None}
+]
 
 
 def inspection_payload() -> bytes:
@@ -295,7 +299,7 @@ def test_awx_baseline_declared_oversized_response_is_rejected_without_reading_bo
         transport=httpx.MockTransport(handler),
         now=lambda: FIXED_NOW,
     )
-    result = client.fetch_run(RUN_ID)
+    result = client.fetch_run(RUN_ID, bindings=AWX_BINDINGS)
 
     assert stream.yielded == 0
     assert result.source_state == {
@@ -322,7 +326,7 @@ def test_awx_baseline_chunked_oversized_response_aborts_stream_and_fails_closed(
         transport=httpx.MockTransport(handler),
         now=lambda: FIXED_NOW,
     )
-    result = client.fetch_run(RUN_ID)
+    result = client.fetch_run(RUN_ID, bindings=AWX_BINDINGS)
 
     assert 0 < stream.yielded < len(chunks)
     assert result.source_state["status"] == "failed"
@@ -344,7 +348,9 @@ def test_awx_async_chunked_oversized_response_aborts_stream_and_fails_closed():
         transport=httpx.MockTransport(handler),
         now=lambda: FIXED_NOW,
     )
-    result = asyncio.run(client.fetch_run_async(RUN_ID))
+    result = asyncio.run(
+        client.fetch_run_async(RUN_ID, bindings=AWX_BINDINGS)
+    )
 
     assert 0 < stream.yielded < len(chunks)
     assert result.source_state["status"] == "failed"

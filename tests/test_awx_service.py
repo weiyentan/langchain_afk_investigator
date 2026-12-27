@@ -205,9 +205,9 @@ def test_combined_clean_investigation_includes_gateway_and_awx_evidence():
             )
         assert len(awx.requests) == 1
         assert awx.requests[0]["method"] == "GET"
-        assert awx.requests[0]["path"] == (
-            "/api/v2/jobs/?afk_run_id={}".format(RUN_ID)
-        )
+        assert awx.requests[0]["path"] == "/api/v2/jobs/?id__in=job-101"
+        assert "afk_run_id" not in awx.requests[0]["path"]
+        assert "extra_vars" not in awx.requests[0]["path"]
         assert awx.requests[0]["body"] == b""
         assert awx.requests[0]["headers"]["authorization"] == "Bearer {}".format(
             AWX_TOKEN
@@ -266,7 +266,7 @@ def test_multiple_executions_keep_failed_execution_even_after_recovery():
         assert {r["method"] for r in gw.requests} == {"GET"}
         assert {r["method"] for r in awx.requests} == {"GET"}
         assert {r["path"] for r in awx.requests} == {
-            "/api/v2/jobs/?afk_run_id={}".format(RUN_ID)
+            "/api/v2/jobs/?id__in=job-101,job-102"
         }
 
 
@@ -346,38 +346,39 @@ def test_conflicting_awx_binding_fails_closed_to_manual_review():
         ]
         bindings = {item["binding_id"]: item for item in body["execution_bindings"]}
         assert bindings["exec-1"]["job_id"] == "job-101"
-        assert bindings["awx-binding-job-202"]["job_id"] == "job-202"
+        assert bindings["awx-binding-job-101"]["job_id"] == "job-101"
+        assert bindings["awx-binding-job-101"]["execution_id"] == "exec-1"
         assert set(body["decision"]["basis_evidence_ids"]) == {
-            "ev-awx-job-job-202",
+            "ev-awx-job-job-101",
             "ev-gw-execution-exec-1",
         }
 
 
-def test_missing_and_ambiguous_awx_bindings_are_not_guessed():
+def test_unbound_watcher_and_missing_run_bindings_are_not_guessed():
     with StubSource(gateway_responder("run_success.json")) as gw:
         with StubSource(
             lambda r: (200, fixture(AWX_FIXTURES, "jobs_ambiguous_binding.json"))
         ) as awx:
-            ambiguous_response = post_investigation(make_app(gw, awx))
-        ambiguous = ambiguous_response.json()
-        assert validate_document(ambiguous) == "response"
-        assert ambiguous["decision"]["category"] == "conflicting_evidence"
-        assert ambiguous["decision"]["recommended_action"] == "manual_review"
-        assert ambiguous["decision"]["rule_id"] == "conflict.fail_closed"
-        assert ambiguous["source_states"] == [
+            watcher_response = post_investigation(make_app(gw, awx))
+        watcher = watcher_response.json()
+        assert validate_document(watcher) == "response"
+        assert watcher["decision"]["category"] == "insufficient_evidence"
+        assert watcher["decision"]["recommended_action"] == "collect_missing_evidence"
+        assert watcher["decision"]["rule_id"] == "source.no_match"
+        assert watcher["source_states"] == [
             {"source": "gateway", "status": "answered_with_match"},
-            {"source": "awx", "status": "answered_with_match"},
-        ]
-        assert [item for item in ambiguous["evidence"] if item["source"] == "awx"] == []
-        assert [item for item in ambiguous["execution_bindings"] if item["source"] == "awx"] == []
-        assert ambiguous["uncertainties"] == [
             {
-                "topic": "execution_binding",
-                "state": "ambiguous",
-                "evidence_ids": [],
-                "detail": "AWX job job-301 did not identify an execution; binding was not established.",
-            }
+                "source": "awx",
+                "status": "answered_no_match",
+                "detail": "AWX returned no job evidence matching the AFK run.",
+            },
         ]
+        assert [item for item in watcher["evidence"] if item["source"] == "awx"] == []
+        assert (
+            [item for item in watcher["execution_bindings"] if item["source"] == "awx"]
+            == []
+        )
+        assert watcher["uncertainties"] == []
 
     with StubSource(gateway_responder("run_success.json")) as gw:
         with StubSource(
@@ -397,7 +398,7 @@ def test_missing_and_ambiguous_awx_bindings_are_not_guessed():
                 "topic": "execution_binding",
                 "state": "missing",
                 "evidence_ids": [],
-                "detail": "AWX job job-302 did not declare the requested AFK run; binding was not established.",
+                "detail": "AWX job job-101 did not declare the requested AFK run; binding was not established.",
             }
         ]
 
@@ -503,9 +504,7 @@ def test_create_app_loads_awx_runtime_environment(monkeypatch):
             assert body["decision"]["category"] == "no_failure_detected"
             assert len(awx.requests) == 1
             assert awx.requests[0]["method"] == "GET"
-            assert awx.requests[0]["path"] == (
-                "/api/v2/jobs/?afk_run_id={}".format(RUN_ID)
-            )
+            assert awx.requests[0]["path"] == "/api/v2/jobs/?id__in=job-101"
             assert awx.requests[0]["headers"]["authorization"] == "Bearer {}".format(
                 AWX_TOKEN
             )
@@ -546,19 +545,18 @@ def test_absent_awx_config_omits_awx_source_and_partial_config_fails_closed(monk
         assert body["decision"]["rule_id"] == "source.unavailable"
 
 
-def test_paginated_awx_later_page_failure_is_detected_not_healthy():
+def test_paginated_awx_later_page_evidence_is_detected_not_healthy():
     page_one = {
         "count": 2,
-        "next": "/api/v2/jobs/?afk_run_id={}&page=2".format(RUN_ID),
+        "next": "/api/v2/jobs/?id__in=job-101,job-102&page=2",
         "results": [
             {
                 "id": "job-101",
-                "status": "successful",
-                "afk_run_id": RUN_ID,
-                "execution_id": "exec-1",
-                "session_id": None,
-                "started": "2026-12-18T03:36:40Z",
-                "finished": "2026-12-18T03:36:59Z",
+                "status": "failed",
+                "job_template": 501,
+                "extra_vars": json.dumps({"afk_run_id": RUN_ID}),
+                "started": "2026-12-18T03:38:00Z",
+                "finished": "2026-12-18T03:38:30Z",
             }
         ],
     }
@@ -567,11 +565,10 @@ def test_paginated_awx_later_page_failure_is_detected_not_healthy():
         "next": None,
         "results": [
             {
-                "id": "job-202",
-                "status": "failed",
-                "afk_run_id": RUN_ID,
-                "execution_id": "exec-2",
-                "session_id": None,
+                "id": "job-102",
+                "status": "successful",
+                "job_template": 502,
+                "extra_vars": json.dumps({"afk_run_id": RUN_ID}),
                 "started": "2026-12-18T03:39:00Z",
                 "finished": "2026-12-18T03:39:45Z",
             }
@@ -584,7 +581,7 @@ def test_paginated_awx_later_page_failure_is_detected_not_healthy():
         return (200, page_one)
 
     with StubSource(
-        gateway_responder("run_success.json")
+        gateway_responder("run_multi_execution_sessions.json")
     ) as gw:
         with StubSource(awx_responder) as awx:
             response = post_investigation(make_app(gw, awx))
@@ -600,12 +597,12 @@ def test_paginated_awx_later_page_failure_is_detected_not_healthy():
     assert body["decision"]["recommended_action"] == "inspect_failure"
     assert body["decision"]["rule_id"] == "failure.detected"
     evidence = {item["evidence_id"]: item for item in body["evidence"]}
-    assert evidence["ev-awx-job-job-101"]["fact_value"] == "succeeded"
-    assert evidence["ev-awx-job-job-202"]["fact_value"] == "failed"
+    assert evidence["ev-awx-job-job-101"]["fact_value"] == "failed"
+    assert evidence["ev-awx-job-job-102"]["fact_value"] == "succeeded"
     assert len(awx.requests) == 2
     assert [request["path"] for request in awx.requests] == [
-        "/api/v2/jobs/?afk_run_id={}".format(RUN_ID),
-        "/api/v2/jobs/?afk_run_id={}&page=2".format(RUN_ID),
+        "/api/v2/jobs/?id__in=job-101,job-102",
+        "/api/v2/jobs/?id__in=job-101,job-102&page=2",
     ]
     assert all(request["method"] == "GET" for request in awx.requests)
     assert all(

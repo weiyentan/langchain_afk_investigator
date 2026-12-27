@@ -191,7 +191,7 @@ def test_request_budget_defaults_env_and_injected_monotonic_clock():
     assert RequestBudget(-5.0).deadline_seconds == 60.0
 
 
-def test_gateway_failure_retains_awx_evidence_and_reports_structured_failure(caplog):
+def test_gateway_failure_reports_structured_failure_without_awx_bindings(caplog):
     echoed = {
         "error": "bad gateway {}".format(GATEWAY_TOKEN),
         "trace": "Traceback: rejected token {}".format(GATEWAY_TOKEN),
@@ -209,11 +209,15 @@ def test_gateway_failure_retains_awx_evidence_and_reports_structured_failure(cap
     assert validate_document(body) == "response"
     assert body["source_states"] == [
         {"source": "gateway", "status": "failed", "detail": "Gateway returned HTTP 502."},
-        {"source": "awx", "status": "answered_with_match"},
+        {
+            "source": "awx",
+            "status": "answered_no_match",
+            "detail": "AWX returned no job evidence matching the AFK run.",
+        },
     ]
-    awx_evidence = [item for item in body["evidence"] if item["source"] == "awx"]
-    assert [item["evidence_id"] for item in awx_evidence] == ["ev-awx-job-job-101"]
+    assert [item for item in body["evidence"] if item["source"] == "awx"] == []
     assert [item for item in body["evidence"] if item["source"] == "gateway"] == []
+    assert awx.requests == []
     assert body["decision"]["category"] == "insufficient_evidence"
     assert body["decision"]["recommended_action"] == "collect_missing_evidence"
     assert body["decision"]["rule_id"] == "source.unavailable"
@@ -261,7 +265,7 @@ def test_awx_failure_retains_gateway_evidence_and_reports_structured_failure(cap
     assert_redacted(response, caplog.text)
 
 
-def test_gateway_delay_past_deadline_returns_awx_evidence_within_budget(caplog):
+def test_gateway_delay_past_deadline_reports_both_sources_timed_out_within_budget(caplog):
     deadline = 0.35
     with StubSource(
         gateway_responder("run_success.json", delay=2.0)
@@ -285,11 +289,10 @@ def test_gateway_delay_past_deadline_returns_awx_evidence_within_budget(caplog):
     }
     assert body["source_states"][1] == {
         "source": "awx",
-        "status": "answered_with_match",
+        "status": "timed_out",
+        "detail": "AWX request timed out.",
     }
-    assert [item["evidence_id"] for item in body["evidence"]] == [
-        "ev-awx-job-job-101"
-    ]
+    assert body["evidence"] == []
     assert body["decision"]["category"] == "insufficient_evidence"
     assert body["decision"]["rule_id"] == "source.unavailable"
     assert ("evidence", "not_established") in {
@@ -379,7 +382,10 @@ def test_both_failing_and_empty_responses_stay_contract_valid_and_distinct(caplo
     failed = failed_response.json()
     assert validate_document(failed) == "response"
     assert failed["evidence"] == []
-    assert [state["status"] for state in failed["source_states"]] == ["failed", "failed"]
+    assert [state["status"] for state in failed["source_states"]] == [
+        "failed",
+        "answered_no_match",
+    ]
     assert failed["decision"]["category"] == "insufficient_evidence"
     assert failed["decision"]["recommended_action"] == "collect_missing_evidence"
     assert failed["decision"]["rule_id"] == "source.unavailable"
@@ -434,11 +440,10 @@ def test_credential_rejection_is_structured_and_redacted_while_other_source_succ
     }
     assert body["source_states"][1] == {
         "source": "awx",
-        "status": "answered_with_match",
+        "status": "answered_no_match",
+        "detail": "AWX returned no job evidence matching the AFK run.",
     }
-    assert [item["evidence_id"] for item in body["evidence"]] == [
-        "ev-awx-job-job-101"
-    ]
+    assert body["evidence"] == []
     assert body["decision"]["rule_id"] == "source.unavailable"
     assert_redacted(response, caplog.text)
 

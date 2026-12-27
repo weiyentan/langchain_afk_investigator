@@ -1093,35 +1093,61 @@ class GraphInvestigator:
         return min(remaining, graph_remaining)
 
     async def _invoke_client(
-        self, client: Any, afk_run_id: str, budget: RequestBudget
+        self,
+        client: Any,
+        afk_run_id: str,
+        budget: RequestBudget,
+        *,
+        bindings: Optional[List[Dict[str, Any]]] = None,
     ) -> Any:
         async_method = getattr(client, "fetch_run_async", None)
         if callable(async_method) and inspect.iscoroutinefunction(async_method):
+            kwargs: Dict[str, Any] = {}
             if _accepts_keyword(async_method, "budget"):
-                return await async_method(afk_run_id, budget=budget)
-            return await async_method(afk_run_id)
+                kwargs["budget"] = budget
+            if bindings is not None and _accepts_keyword(
+                async_method, "bindings"
+            ):
+                kwargs["bindings"] = bindings
+            return await async_method(afk_run_id, **kwargs)
         fetch = getattr(client, "fetch_run", None)
         if not callable(fetch):
             raise TypeError("Investigation client has no fetch_run method")
         if inspect.iscoroutinefunction(fetch):
+            kwargs = {}
             if _accepts_keyword(fetch, "budget"):
-                return await fetch(afk_run_id, budget=budget)
-            return await fetch(afk_run_id)
+                kwargs["budget"] = budget
+            if bindings is not None and _accepts_keyword(fetch, "bindings"):
+                kwargs["bindings"] = bindings
+            return await fetch(afk_run_id, **kwargs)
+        kwargs = {}
         if _accepts_keyword(fetch, "budget"):
-            return await _run_sync_in_daemon_thread(
-                lambda: fetch(afk_run_id, budget=budget)
-            )
-        return await _run_sync_in_daemon_thread(lambda: fetch(afk_run_id))
+            kwargs["budget"] = budget
+        if bindings is not None and _accepts_keyword(fetch, "bindings"):
+            kwargs["bindings"] = bindings
+        return await _run_sync_in_daemon_thread(
+            lambda: fetch(afk_run_id, **kwargs)
+        )
 
     async def _fetch_source(
-        self, source: str, client: Any, state: Mapping[str, Any]
+        self,
+        source: str,
+        client: Any,
+        state: Mapping[str, Any],
+        *,
+        bindings: Optional[List[Dict[str, Any]]] = None,
     ) -> Any:
         remaining = self._remaining(state)
         if remaining <= 0.0:
             return _timeout_result(source)
         try:
             return await asyncio.wait_for(
-                self._invoke_client(client, state["afk_run_id"], state["budget"]),
+                self._invoke_client(
+                    client,
+                    state["afk_run_id"],
+                    state["budget"],
+                    bindings=bindings,
+                ),
                 timeout=remaining,
             )
         except asyncio.TimeoutError:
@@ -1203,44 +1229,32 @@ class GraphInvestigator:
         if self._awx_client is not None:
             sources.append(("awx", self._awx_client))
         results: Dict[str, Any] = {}
-        tasks: Dict[str, "asyncio.Task[Any]"] = {}
         remaining = self._remaining(state)
-        for source, client in sources:
+        if remaining <= 0.0:
+            results["gateway"] = _timeout_result("gateway")
+        else:
+            results["gateway"] = await self._fetch_source(
+                "gateway", self._gateway_client, state
+            )
+        if self._awx_client is not None:
+            # AWX job IDs are resolved from the canonical Gateway execution
+            # bindings, so AWX collection depends on the Gateway result.
+            raw_bindings = getattr(results.get("gateway"), "execution_bindings", [])
+            gateway_bindings = (
+                copy.deepcopy(raw_bindings)
+                if isinstance(raw_bindings, list)
+                else []
+            )
+            remaining = self._remaining(state)
             if remaining <= 0.0:
-                results[source] = _timeout_result(source)
+                results["awx"] = _timeout_result("awx")
             else:
-                tasks[source] = asyncio.create_task(
-                    self._fetch_source(source, client, state)
+                results["awx"] = await self._fetch_source(
+                    "awx",
+                    self._awx_client,
+                    state,
+                    bindings=gateway_bindings,
                 )
-        if tasks:
-            try:
-                done, pending = await asyncio.wait(
-                    set(tasks.values()),
-                    timeout=self._remaining(state),
-                    return_when=asyncio.ALL_COMPLETED,
-                )
-            except asyncio.CancelledError:
-                for task in tasks.values():
-                    task.cancel()
-                await asyncio.gather(*tasks.values(), return_exceptions=True)
-                raise
-            for task in pending:
-                task.cancel()
-            if pending:
-                await asyncio.gather(*pending, return_exceptions=True)
-            for source, task in tasks.items():
-                if task in done:
-                    try:
-                        results[source] = task.result()
-                    except asyncio.CancelledError:
-                        results[source] = _timeout_result(source)
-                    except Exception:
-                        logger.warning(
-                            "%s lookup failed unexpectedly", _source_label(source)
-                        )
-                        results[source] = _unexpected_failure_result(source)
-                else:
-                    results[source] = _timeout_result(source)
 
         evidence: List[Dict[str, Any]] = []
         bindings: List[Dict[str, Any]] = []

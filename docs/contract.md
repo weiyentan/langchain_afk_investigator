@@ -12,8 +12,12 @@ issue #6 adds PR-only container builds and smoke checks
 investigation loop and the versioned structured summary response contract
 (`docs/graph-investigation.md`); issues #19-#23 implement deterministic
 required baseline evidence and the four allowlisted supplemental read-only AWX
-inspection families, keeping the existing request entry point unchanged. Image
-publishing, remediation and state-changing actions remain out of scope.
+inspection families, keeping the existing request entry point unchanged.
+Issue #34 moves Gateway lookup to the canonical run and execution-bindings
+contract, and issue #35 resolves bound AWX job IDs from those Gateway bindings
+and verifies returned AWX job IDs and `extra_vars` before mapping AWX status as
+execution evidence. Image publishing, remediation and state-changing actions
+remain out of scope.
 
 The request and error documents stay on `"schema_version": "1.0"`. Responses
 use `"schema_version": "1.1"` and carry the required versioned `summary`
@@ -158,6 +162,21 @@ is used as `execution_id` (Gateway v1 bindings do not expose a separate
 `execution_id`), `job_id` is mapped from `awx_job.job_id`, and `session_id` is
 the primary `external_session_id` (or the first explicit
 `external_session_ids` entry when no singular id is supplied).
+
+AWX baseline evidence is verified against those Gateway bindings rather than
+querying AWX by run identifier: bound AWX job IDs come only from Gateway
+`data[].awx_job.job_id`, AWX jobs are fetched with a bounded
+`GET /api/v2/jobs/?id__in=<comma-separated bound job IDs>` call (never
+`afk_run_id`, `extra_vars__*` or `search` filters), the returned job `id` must
+match a bound `job_id`, and `json.loads(job["extra_vars"])["afk_run_id"]` must
+equal the requested `afk_run_id`. AWX `status` values map to
+`execution_status` (`successful -> succeeded`, `failed`/`error -> failed`,
+`canceled`/`cancelled -> cancelled`, `running -> running`,
+`pending`/`waiting`/`new -> pending`, `timed_out -> timed_out`), and AWX
+evidence uses the Gateway binding's `binding_id` as its `execution_id` and
+Gateway session IDs for session binding. Watcher jobs that only carry
+`afk_run_id` in `extra_vars` are not Gateway execution bindings and are never
+mapped as execution evidence or bindings.
 
 ### Three distinct absence/failure states
 
