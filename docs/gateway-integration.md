@@ -134,18 +134,26 @@ from authentication and admission limits.
 
 Location and credentials come only from runtime configuration. The bounded
 LangGraph loop, when an investigation model is configured, gathers Gateway
-once and exposes no Gateway tool, so exactly one Gateway request is issued per
-run lookup even with the investigation model configured. The client issues
-exactly one request for a run:
+once and exposes no Gateway tool, so the same two read-only Gateway requests
+are issued per run lookup even with the investigation model configured. The
+client first reads canonical run metadata, then when that succeeds reads the
+run's execution bindings:
 
 ```http
-GET <normalized AFK_GATEWAY_BASE_URL>/api/v1/afk-runs/<encoded afk_run_id>
+GET <normalized AFK_GATEWAY_BASE_URL>/api/v1/afk/runs/<encoded afk_run_id>
 Authorization: Bearer <AFK_GATEWAY_TOKEN>
 Accept: application/json
 ```
 
-- Only `GET` is ever sent; there is no code path for writes, launches, cancels
-  or mutations.
+```http
+GET <normalized AFK_GATEWAY_BASE_URL>/api/v1/afk/executions/runs/<encoded afk_run_id>
+Authorization: Bearer <AFK_GATEWAY_TOKEN>
+Accept: application/json
+```
+
+- Both endpoints are `GET`-only reads; there is no code path for writes,
+  launches, cancels or mutations. The bindings request is skipped when the
+  run-detail request fails or returns no match.
 - `afk_run_id` is percent-encoded as a single path segment (including `/` and
   dots) to avoid path traversal or dot-segment normalization.
 - Redirects are not followed and environment proxies are ignored, so the
@@ -155,75 +163,134 @@ Accept: application/json
 
 ## Gateway wire shape
 
-The assumed wire contract for a successful 200 lookup is:
+Both endpoints require the Admin API Key bearer token and use the shared
+Gateway envelope: success `{"status": "ok", "data": ...}`; error
+`{"status": "error", "error": {"code": "...", "message": "..."}}`.
+
+Canonical run detail `GET /api/v1/afk/runs/{afk_run_id}` returns
+`{"status": "ok", "data": AFKRunDetail}`. `data` includes `run`, `outcome`,
+`issues`, `change_requests`, `reviews`, `commits`, `merge_events`, `sessions`,
+`agents`, `usage`, and `data.run` (`AFKRunSummary`) contains `afk_run_id`,
+`provider`, `title`, `started_at`, `finished_at`, `outcome_status`,
+`first_seen_at`, `last_seen_at`, `repository`, `trigger_type`,
+`logical_target`, `actor`, `runner`, `recovered_from_afk_run_id` and
+`change_request`:
 
 ```json
 {
-  "run": {
-    "afk_run_id": "run-2026-001",
-    "status": "succeeded",
-    "observed_at": "2026-12-18T03:36:58Z"
-  },
-  "executions": [
+  "status": "ok",
+  "data": {
+    "run": {
+      "afk_run_id": "run-2026-001",
+      "title": "Successful run",
+      "started_at": "2026-12-18T03:36:40Z",
+      "finished_at": "2026-12-18T03:36:58Z",
+      "outcome_status": "merged",
+      "repository": "example/repository",
+      "trigger_type": "issue",
+      "logical_target": "issue:34",
+      "actor": "tester",
+      "runner": "runner-1",
+      "recovered_from_afk_run_id": null,
+      "change_request": "https://example.invalid/pr/1"
+    },
+    "outcome": {"status": "merged"},
+    "issues": [],
+    "change_requests": [],
+    "reviews": [],
+    "commits": [],
+    "merge_events": [],
+    "sessions": [],
+    "agents": [],
+    "usage": {}
+  }
+}
+```
+
+There is no `run.status` field: lifecycle is represented by `outcome_status`
+(`merged`, `closed`, `abandoned`, `open` or null) and per-execution outcomes on
+bindings. `outcome_status` maps directly to contract `run_outcome` evidence;
+null/blank becomes `not_established` and unrecognized values become `unknown`.
+Run timestamps (`finished_at`, `started_at`, `last_seen_at`, `first_seen_at`)
+supply the evidence `observed_at` when valid RFC 3339, otherwise the injected
+clock's current UTC time is used.
+
+Execution bindings `GET /api/v1/afk/executions/runs/{afk_run_id}` returns
+`{"status": "ok", "data": [ExecutionBindingReadResponse, ...]}`:
+
+```json
+{
+  "status": "ok",
+  "data": [
     {
-      "execution_id": "exec-1",
-      "status": "failed",
-      "observed_at": "2026-12-18T03:36:59Z"
-    }
-  ],
-  "execution_bindings": [
-    {
-      "binding_id": "binding-1",
-      "execution_id": "exec-1",
-      "job_id": "job-101",
-      "session_id": null
+      "binding_id": "exec-1",
+      "afk_run_id": "run-2026-001",
+      "awx_job": {"job_id": "job-101", "job_template_id": 501},
+      "external_session_id": null,
+      "external_session_ids": [],
+      "outcome": "completed",
+      "stage": "develop_loop",
+      "started_at": "2026-12-18T03:36:40Z",
+      "finished_at": "2026-12-18T03:36:59Z",
+      "failure_reason": null,
+      "failure_summary": null,
+      "branch": "afk/issue-34",
+      "title": "Implement fix"
     }
   ]
 }
 ```
 
-- `run` is required, must be an object and must identify the requested
-  `afk_run_id`; a different run identity is a source failure.
-- `run.status`: `succeeded`, `failed`, `running`, `pending`, `cancelled`.
-- `executions` and `execution_bindings` default to empty lists when omitted.
-  Each execution needs a unique non-empty `execution_id`; `execution_id` is the
-  execution identity, distinct from the AFK run identity. `execution.status`
-  accepts the run values plus `timed_out`.
-- Optional `observed_at` values must be RFC 3339 date-times. When present and
-  valid, they are used as the evidence `observed_at`; when absent or invalid,
-  the injected clock's current UTC time is used (documented deterministic
-  fallback).
-- A binding entry needs unique non-empty `binding_id` and non-empty
-  `execution_id`. `job_id` and `session_id` are optional non-empty strings or
-  null. A binding entry references the job/session association only; it is
-  never merged into the run or execution identity.
-- Optional `afk_run_id` fields inside execution/binding entries, if present,
-  must match the requested run.
+- `data.run` is required, must be an object and must identify the requested
+  `afk_run_id`; a different run identity is a source failure. `outcome_status`
+  accepts `merged`, `closed`, `abandoned`, `open` or null.
+- Bindings `data` must be a list. Each binding needs a unique non-empty
+  `binding_id`; optional `afk_run_id`, when present, must match the requested
+  run. `awx_job` is optional and carries `job_id` (non-empty string) and
+  `job_template_id` (positive integer). `external_session_id` is an optional
+  non-empty string and `external_session_ids` an optional list of unique
+  non-empty strings. `stage` accepts `develop_loop`, `mr_reviewer`,
+  `mr_developer` or null. `outcome` accepts the Gateway enum `running`,
+  `completed`, `failed`, `cancelled` or null and maps deterministically to
+  contract `execution_status` values `running`, `succeeded`, `failed`,
+  `cancelled`.
+- Optional binding timestamps (`started_at`, `finished_at`) must be valid RFC
+  3339 date-times to be mapped; absent or invalid values map to null and the
+  injected clock's current UTC time supplies the evidence `observed_at`.
+  `failure_reason` and `failure_summary` are preserved when non-empty strings.
+- A binding references the job/session association only; it is never merged
+  into the run identity. For Gateway bindings the canonical `binding_id` is
+  used as `execution_id` and each binding yields its own
+  `ev-gw-execution-<binding_id>` evidence item.
 
-Recorded fixtures live in `tests/fixtures/gateway/` (success, failure with
-recovery execution, run not found, empty evidence/missing status, and
-credential rejection). The tests serve them through a real local HTTP stub on
-`127.0.0.1` and use no live credentials.
+Recorded fixtures live in `tests/fixtures/gateway/` (run detail and execution
+bindings envelopes for success, failure with recovery execution, multi-session
+executions, empty evidence/missing outcome, run not found, credential
+rejection, and a fixture modeled on the verified live run
+`01MA67RHF2B43E3TCM9EM43WRJ` with bindings for jobs `18040` and `18042`). The
+tests serve them through a real local HTTP stub on `127.0.0.1` and use no live
+credentials.
 
 ## Response mapping
 
 Source links are based on the configured base URL:
 
-- Run: `<base>/api/v1/afk-runs/<encoded afk_run_id>`
-- Execution: `<run-link>#execution-<encoded execution_id>`
-- Binding: `<run-link>#binding-<encoded binding_id>`
+- Run: `<base>/api/v1/afk/runs/<encoded afk_run_id>`
+- Execution bindings: `<base>/api/v1/afk/executions/runs/<encoded afk_run_id>`
+- Execution evidence: `<bindings-link>#execution-<encoded execution_id>`
+- Binding: `<bindings-link>#binding-<encoded binding_id>`
 
 Mapped evidence and bindings:
 
 | Gateway data | Contract output |
 | --- | --- |
-| `run.status` | `ev-gw-run`: `source: gateway`, `fact_kind: run_status`, `identity.execution_id: null`, run source link. |
-| Each `executions[].status` | `ev-gw-execution-<execution_id>`: `source: gateway`, `fact_kind: execution_status`, execution identity and source link. |
-| Binding with `job_id` and/or `session_id` referencing a listed execution | `execution_bindings[]` with `status: established`, Gateway source link, and the execution evidence id. |
-| Binding without `job_id`/`session_id` | `status: missing`, null ids/source link, empty `evidence_ids`, plus an `execution_binding` `missing` uncertainty. |
-| Binding referencing an execution not listed | `status: unknown`, null ids/source link, empty `evidence_ids`, plus an `execution_binding` `unknown` uncertainty. |
-| Missing or blank status | Evidence `fact_state: not_established`, `fact_value: null`, plus `missing` uncertainty. No value is guessed. |
-| Unrecognized status value | Evidence `fact_state: unknown`, `fact_value: null`, plus `unknown` uncertainty. No value is guessed. |
+| `data.run.outcome_status` | `ev-gw-run`: `source: gateway`, `fact_kind: run_outcome`, `identity.execution_id: null`, canonical outcome value, run source link. |
+| Each binding `outcome` | `ev-gw-execution-<binding_id>`: `source: gateway`, `fact_kind: execution_status`, `execution_id` = `binding_id`, mapped value (`completed -> succeeded`, `failed -> failed`, `cancelled -> cancelled`, `running -> running`). |
+| Binding `binding_id`, `awx_job.job_id`, `external_session_id`/`external_session_ids`, `stage`, `outcome`, timestamps and failure fields | `execution_bindings[]` with `status: established`, Gateway source link and execution evidence id, plus mapped `job_id`, `session_id`, `external_session_id`, `external_session_ids`, `stage`, `outcome`, `job_template_id`, `started_at`, `finished_at`, `failure_reason` and `failure_summary`. |
+| Binding without `job_id`/session identity | `status: missing`, null ids/source link, empty `evidence_ids`, plus an `execution_binding` `missing` uncertainty. |
+| Missing or blank `outcome_status` / binding `outcome` | Evidence `fact_state: not_established`, `fact_value: null`, plus a `missing` uncertainty (`evidence` / `execution_outcome`). No value is guessed. |
+| Unrecognized `outcome_status` / binding `outcome` | Evidence `fact_state: unknown`, `fact_value: null`, plus an `unknown` uncertainty. No value is guessed. |
+| Error envelope or missing/mistyped `status`/`data` fields | Source failure (`failed`); raw body/message never exposed. |
 
 When AWX runtime configuration is absent (for example gateway-only tests),
 only the `gateway` source is queried, so `source_states` contains one Gateway
@@ -243,15 +310,16 @@ decision, typically `insufficient_evidence` / `collect_missing_evidence`):
 
 | Gateway result | Gateway source state | Notes |
 | --- | --- | --- |
-| 200 mapped | `answered_with_match` | Evidence/bindings/uncertainties as above. |
-| 404 | `answered_no_match` | No evidence; `source.no_match` rule. |
+| 200 mapped (run detail + bindings) | `answered_with_match` | Evidence/bindings/uncertainties as above. |
+| 404 on run detail | `answered_no_match` | No evidence; `source.no_match` rule; bindings request is skipped. |
+| 404 on execution bindings | `failed` | The run matched but bindings did not; generic `HTTP 404` detail. |
 | 401 | `failed` | Detail says credentials were rejected (HTTP 401); no secret echoed. |
 | 403 | `failed` | Detail says Gateway refused the request (HTTP 403). |
 | Other non-200 (including 5xx/3xx) | `failed` | Detail reports only the HTTP status code; response body ignored. |
 | Network error before response | `unavailable` | Generic detail; no exception text. |
 | Timeout | `timed_out` | Generic detail. |
 | Missing/invalid config | `failed` | No request is made; detail says base URL or credentials are missing/invalid. |
-| 200 with invalid JSON, malformed shape, duplicate ids or wrong run identity | `failed` | Generic detail; raw response/exception text is never exposed. |
+| 200 with invalid JSON, error envelope, malformed shape, duplicate ids or wrong run identity | `failed` | Generic detail; raw response/exception text is never exposed. |
 
 Response bodies are streamed and capped at a finite limit configured by
 `AFK_GATEWAY_MAX_RESPONSE_BYTES` (default 1 MiB, 1048576 bytes) or
@@ -285,13 +353,20 @@ python3 -m pytest -q
 
 `tests/test_api.py` covers the HTTP endpoint via FastAPI `TestClient` against a
 local stub HTTP server: successful run, deterministic repeatability, run not
-found, empty evidence, credential rejection, Gateway 5xx failure, invalid
-inputs/no Gateway call, runtime env configuration, missing configuration, and
-secret redaction in responses/logs. `tests/test_gateway.py` covers base URL
-normalization, configuration guards, transport failures, malformed responses,
-GET-only/auth-header behavior, path encoding, and identity-preserving mapping.
-Combined Gateway + AWX behavior is covered in `docs/awx-integration.md` and
-`tests/test_awx_service.py`. Bounded graph API behavior is covered in
+found, empty evidence/outcome, credential rejection, Gateway 5xx failure,
+invalid inputs/no Gateway call, runtime env configuration, missing
+configuration, the two canonical Gateway GET routes, and secret redaction in
+responses/logs. `tests/test_gateway.py` covers base URL normalization,
+configuration guards, transport failures, error envelopes and malformed
+responses, GET-only/auth-header behavior on both canonical routes, path
+encoding, canonical `outcome_status` and execution-outcome mapping, binding
+field mapping (including `awx_job.job_id`, session attribution, stage,
+timestamps and failure fields), and identity-preserving mapping.
+`tests/test_gateway_live.py` is a gated live check (skipped unless
+`AFK_GATEWAY_LIVE_TEST=1` and live Gateway runtime configuration is present)
+for run `01MA67RHF2B43E3TCM9EM43WRJ` returning established bindings for AWX
+jobs `18040` and `18042`. Combined Gateway + AWX behavior is covered in
+`docs/awx-integration.md` and `tests/test_awx_service.py`. Bounded graph API behavior is covered in
 `docs/graph-investigation.md` and `tests/test_graph.py`. Request admission
 (applied at the application middleware boundary) is covered by
 `tests/test_api_admission.py`: unauthorized requests rejected before sources

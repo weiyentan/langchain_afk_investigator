@@ -90,15 +90,15 @@ API HTTP 200 responses are contract-1.1 response documents with a required versi
     {
       "evidence_id": "ev-gw-run",
       "source": "gateway",
-      "source_link": "https://gateway.example.invalid/api/v1/afk-runs/run-2026-001",
+      "source_link": "https://gateway.example.invalid/api/v1/afk/runs/run-2026-001",
       "identity": {
         "afk_run_id": "run-2026-001",
         "execution_id": null
       },
       "observed_at": "2026-12-18T03:37:00Z",
-      "fact_kind": "run_status",
+      "fact_kind": "run_outcome",
       "fact_state": "established",
-      "fact_value": "succeeded"
+      "fact_value": "merged"
     },
     {
       "evidence_id": "ev-awx-exec-1",
@@ -349,7 +349,7 @@ Explanation guardrails:
 
 ## Read-only and no-mutation guarantees
 
-- Gateway issues `GET <base>/api/v1/afk-runs/<encoded afk_run_id>` for each lookup; AWX starts each deterministic baseline job-evidence lookup with `GET <base>/api/v2/jobs/?afk_run_id=<encoded afk_run_id>` and may follow validated same-origin job-list `next` pages up to the `MAX_JOB_PAGES` (`10`) and `MAX_JOB_RECORDS` (`50`) caps within the shared request budget, failing closed if pagination is unsafe or incomplete. Required baseline collection makes one lookup per configured source. Supplemental inspections launch only allowlisted read-only AWX job templates — at most 3 supplemental inspection tool launches per investigation, each consisting of one launch `POST`, bounded status polls up to `MAX_JOB_POLLS` and one bounded events `GET` — and normalize structured AWX job-event JSON into existing evidence contracts. Sanitized result envelopes are also returned in the optional backward-compatible `inspections` array.
+- Gateway issues two read-only GET lookups per investigation: `GET <base>/api/v1/afk/runs/<encoded afk_run_id>` for canonical run metadata (`data.run`, including `outcome_status`) and `GET <base>/api/v1/afk/executions/runs/<encoded afk_run_id>` for execution bindings (`binding_id`, `awx_job.job_id`, external session attribution, outcome, stage and failure fields). Both expect the shared `{"status": "ok", "data": ...}` envelope. AWX starts each deterministic baseline job-evidence lookup with `GET <base>/api/v2/jobs/?afk_run_id=<encoded afk_run_id>` and may follow validated same-origin job-list `next` pages up to the `MAX_JOB_PAGES` (`10`) and `MAX_JOB_RECORDS` (`50`) caps within the shared request budget, failing closed if pagination is unsafe or incomplete. Required baseline collection makes one lookup per configured source. Supplemental inspections launch only allowlisted read-only AWX job templates — at most 3 supplemental inspection tool launches per investigation, each consisting of one launch `POST`, bounded status polls up to `MAX_JOB_POLLS` and one bounded events `GET` — and normalize structured AWX job-event JSON into existing evidence contracts. Sanitized result envelopes are also returned in the optional backward-compatible `inspections` array.
 - Gateway and AWX job-evidence lookups are GET-only; supplemental AWX template launches are restricted to the approved read-only allowlist. There is no code path for AFK, AWX or Kubernetes mutation, remediation, retry, cancellation, deployment or recovery.
 - `afk_run_id` is percent-encoded (path segments also encode dots) and caller input cannot supply a URL, path, header, credential, HTTP method, template ID or target.
 - Redirects are not followed and environment proxies are ignored (`follow_redirects=False`, `trust_env=False`) so bearer tokens cannot be forwarded elsewhere.

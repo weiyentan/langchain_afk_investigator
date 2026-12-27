@@ -1,0 +1,31 @@
+{
+  "status": "ok",
+  "data": {
+    "run": {
+      "afk_run_id": "01MA67RHF2B43E3TCM9EM43WRJ",
+      "provider": "opencode",
+      "title": "Verified live run",
+      "started_at": "2026-12-18T03:36:40Z",
+      "finished_at": "2026-12-18T03:40:00Z",
+      "outcome_status": "merged",
+      "first_seen_at": "2026-12-18T03:36:39Z",
+      "last_seen_at": "2026-12-18T03:40:00Z",
+      "repository": "example/repository",
+      "trigger_type": "issue",
+      "logical_target": "issue:34",
+      "actor": "tester",
+      "runner": "runner-1",
+      "recovered_from_afk_run_id": null,
+      "change_request": "https://example.invalid/pr/4"
+    },
+    "outcome": {"status": "merged"},
+    "issues": [],
+    "change_requests": [],
+    "reviews": [],
+    "commits": [],
+    "merge_events": [],
+    "sessions": [],
+    "agents": [],
+    "usage": {}
+  }
+}

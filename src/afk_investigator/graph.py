@@ -547,12 +547,24 @@ def _is_decision_critical(
     fact_value = item.get("fact_value")
     if fact_kind == "inspection_result":
         return False
-    if fact_kind not in ("run_status", "execution_status", "failure_stage"):
+    if fact_kind not in (
+        "run_status",
+        "run_outcome",
+        "execution_status",
+        "failure_stage",
+    ):
         return True
     if fact_state != "established":
         return True
     if fact_kind == "failure_stage":
         return True
+    if fact_kind == "run_outcome":
+        allowed = ("merged", "closed", "abandoned", "open")
+        if identity.get("execution_id") is not None:
+            return True
+        if fact_value not in allowed:
+            return True
+        return fact_value in ("closed", "abandoned", "open")
     if fact_kind == "run_status":
         allowed = ("succeeded", "failed", "running", "pending", "cancelled")
         if identity.get("execution_id") is not None:

@@ -1,0 +1,41 @@
+{
+  "status": "ok",
+  "data": [
+    {
+      "binding_id": "binding-18040",
+      "afk_run_id": "01MA67RHF2B43E3TCM9EM43WRJ",
+      "awx_job": {"job_id": "18040", "job_template_id": 501},
+      "external_session_id": "session-18040",
+      "external_session_ids": ["session-18040"],
+      "outcome": "completed",
+      "stage": "develop_loop",
+      "trigger_type": "issue",
+      "source_event_id": "event-18040",
+      "resource": "issue:34",
+      "started_at": "2026-12-18T03:36:40Z",
+      "finished_at": "2026-12-18T03:38:30Z",
+      "failure_reason": null,
+      "failure_summary": null,
+      "branch": "afk/issue-34",
+      "title": "Develop fix"
+    },
+    {
+      "binding_id": "binding-18042",
+      "afk_run_id": "01MA67RHF2B43E3TCM9EM43WRJ",
+      "awx_job": {"job_id": "18042", "job_template_id": 502},
+      "external_session_id": "session-18042",
+      "external_session_ids": ["session-18042"],
+      "outcome": "completed",
+      "stage": "mr_reviewer",
+      "trigger_type": "issue",
+      "source_event_id": "event-18042",
+      "resource": "issue:34",
+      "started_at": "2026-12-18T03:38:40Z",
+      "finished_at": "2026-12-18T03:39:45Z",
+      "failure_reason": null,
+      "failure_summary": null,
+      "branch": "afk/issue-34",
+      "title": "Review fix"
+    }
+  ]
+}

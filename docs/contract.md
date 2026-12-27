@@ -103,7 +103,7 @@ Each evidence item includes `evidence_id`, `source` (`gateway` or `awx`),
 run-level facts), `observed_at` (RFC 3339 date-time), `fact_kind`,
 `fact_state`, and `fact_value`.
 
-- `fact_kind`: `run_status`, `execution_status`, `failure_stage`,
+- `fact_kind`: `run_status`, `run_outcome`, `execution_status`, `failure_stage`,
   `inspection_result`.
 - `fact_state`: `established`, `unknown`, `not_established`, `conflicting`,
   `ambiguous`.
@@ -111,6 +111,14 @@ run-level facts), `observed_at` (RFC 3339 date-time), `fact_kind`,
   by the schema). Unsupported or non-established values cannot become a
   confirmed fact.
 - `run_status` values: `succeeded`, `failed`, `running`, `pending`, `cancelled`.
+  `run_status` remains supported for backward compatibility with older
+  evidence.
+- `run_outcome` values are the canonical Gateway run `outcome_status` values:
+  `merged`, `closed`, `abandoned`, `open`. `merged` counts as successful,
+  `open` as in progress, `abandoned` as a failed run outcome, and `closed` as a
+  terminal non-success outcome that fails closed (no clean decision is
+  inferred). A missing or null `outcome_status` is `not_established` and is
+  never guessed.
 - `execution_status` values: `succeeded`, `failed`, `running`, `pending`,
   `cancelled`, `timed_out`.
 - `failure_stage` values: `gateway`, `awx`, `afk_run`, `execution`, `none`.
@@ -127,7 +135,7 @@ run-level facts), `observed_at` (RFC 3339 date-time), `fact_kind`,
   change deterministic `decision` or `failure_stage` evaluation. Raw AWX
   payloads, credentials and exception text are never exposed.
 - `execution_status` evidence requires a non-null `execution_id`; `run_status`
-  requires `execution_id: null`.
+  and `run_outcome` require `execution_id: null`.
 
 ### Execution bindings
 
@@ -137,6 +145,19 @@ run-level facts), `observed_at` (RFC 3339 date-time), `fact_kind`,
 An established binding requires at least one of `job_id`/`session_id`, a URI
 source link and at least one evidence reference. Non-established bindings must
 leave `job_id`, `session_id` and `source_link` null so no binding is guessed.
+
+Gateway bindings also carry optional `stage` (`develop_loop`, `mr_reviewer`,
+`mr_developer`), mapped `outcome` (`succeeded`, `failed`, `running`,
+`cancelled`), `job_template_id`, `external_session_id`, `external_session_ids`,
+RFC 3339 `started_at`/`finished_at`, and `failure_reason`/`failure_summary`.
+Gateway execution outcomes map deterministically: `completed -> succeeded`,
+`failed -> failed`, `cancelled -> cancelled`, `running -> running`; the binding
+`outcome`, its `execution_status` evidence and these mapped fields come from the
+same canonical binding record. For Gateway bindings the canonical `binding_id`
+is used as `execution_id` (Gateway v1 bindings do not expose a separate
+`execution_id`), `job_id` is mapped from `awx_job.job_id`, and `session_id` is
+the primary `external_session_id` (or the first explicit
+`external_session_ids` entry when no singular id is supplied).
 
 ### Three distinct absence/failure states
 
@@ -207,13 +228,13 @@ Tables are evaluated in priority order and the first matching rule wins:
 | --- | --- | --- | --- | --- |
 | 1 | `conflict.fail_closed` | Conflicting values for the same subject/kind, conflicting failure stages, conflicting/ambiguous bindings, source states or uncertainty markers. | `conflicting_evidence` | `manual_review` |
 | 2 | `unsupported.fail_closed` | Malformed or unsupported evidence/binding/uncertainty/source-state values. | `unknown` | `manual_review` |
-| 3 | `failure.detected` | Established failed execution, failed run or non-none failure stage. A failed execution remains failed even if another execution recovers the run. | `failure_detected` | `inspect_failure` |
+| 3 | `failure.detected` | Established failed execution, failed/abandoned run outcome, failed run status or non-none failure stage. A failed execution remains failed even if another execution recovers the run. | `failure_detected` | `inspect_failure` |
 | 4 | `execution.timed_out` | Established timed-out execution. | `execution_timed_out` | `inspect_timeout` |
 | 5 | `source.unavailable` | Any source `unavailable`, `failed` or `timed_out`. | `insufficient_evidence` | `collect_missing_evidence` |
 | 6 | `evidence.unresolved` | Evidence is `unknown`/`not_established`, or an uncertainty is `unknown`/`not_established`/`missing`, or a binding is `missing`/`unknown`. | `unknown` | `manual_review` |
 | 7 | `source.no_match` | Any source answered `answered_no_match`. | `insufficient_evidence` | `collect_missing_evidence` |
-| 8 | `execution.in_progress` | Established `running`/`pending` execution or run, all queried sources `answered_with_match`, and no higher-priority condition. | `execution_in_progress` | `monitor_execution` |
-| 9 | `no_failure.clean` | All queried sources `answered_with_match`, no unresolved/conflicting/unsupported evidence, and all established status values are `succeeded`. | `no_failure_detected` | `no_action` |
+| 8 | `execution.in_progress` | Established `running`/`pending` execution or run, `open` run outcome, all queried sources `answered_with_match`, and no higher-priority condition. | `execution_in_progress` | `monitor_execution` |
+| 9 | `no_failure.clean` | All queried sources `answered_with_match`, no unresolved/conflicting/unsupported evidence, and all established status values are `succeeded` or `merged`. | `no_failure_detected` | `no_action` |
 | 10 | `unknown.fail_closed` | Fallback for unsupported/insufficient combinations (including empty evidence). | `unknown` | `manual_review` |
 
 `basis_evidence_ids` is always sorted and de-duplicated, so rule output is
@@ -225,8 +246,8 @@ always yields the same decision and failure stage.
 - Conflicting/unsupported/unknown conditions → `{"status": "unknown", "value": null, "evidence_ids": []}`.
 - Established explicit non-none `failure_stage` evidence → that value.
 - Established failed or timed-out execution → `execution`.
-- Established failed run without execution failure → `afk_run`.
-- All-status-succeeded clean investigation → `none`.
+- Established failed or abandoned run outcome/status without execution failure → `afk_run`.
+- All-status-succeeded/merged clean investigation → `none`.
 - Otherwise (e.g. running/in-progress or insufficient evidence) → `unknown`.
 
 ## ADR 0001 / 0002 boundary

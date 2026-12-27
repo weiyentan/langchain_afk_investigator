@@ -1,3 +1,7 @@
 {
-  "error": "afk run not found"
+  "status": "error",
+  "error": {
+    "code": "NOT_FOUND",
+    "message": "Not Found"
+  }
 }

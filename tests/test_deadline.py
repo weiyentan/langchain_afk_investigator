@@ -31,8 +31,30 @@ GATEWAY_TOKEN = "test-gateway-token-not-a-live-credential"
 AWX_TOKEN = "test-awx-token-not-a-live-credential"
 
 
+GATEWAY_BINDINGS = {
+    "run_success.json": "bindings_success.json",
+    "run_empty_evidence.json": "bindings_empty.json",
+}
+
+
 def fixture(directory: Path, name: str) -> Any:
     return json.loads((directory / name).read_text(encoding="utf-8"))
+
+
+def gateway_responder(run_name: str = "run_success.json", delay: float = 0.0):
+    run_payload = fixture(GATEWAY_FIXTURES, run_name)
+    bindings_payload = fixture(GATEWAY_FIXTURES, GATEWAY_BINDINGS[run_name])
+
+    def respond(record: Dict[str, Any]) -> Tuple[Any, ...]:
+        if "/api/v1/afk/executions/runs/" in record["path"]:
+            payload = bindings_payload
+        else:
+            payload = run_payload
+        if delay:
+            return 200, payload, delay
+        return 200, payload
+
+    return respond
 
 
 class _StubServer(ThreadingHTTPServer):
@@ -210,7 +232,7 @@ def test_awx_failure_retains_gateway_evidence_and_reports_structured_failure(cap
         "trace": "Traceback rejected token",
     }
     with StubSource(
-        lambda r: (200, fixture(GATEWAY_FIXTURES, "run_success.json"))
+        gateway_responder("run_success.json")
     ) as gw:
         with StubSource(lambda r: (401, echoed)) as awx:
             with caplog.at_level(logging.DEBUG):
@@ -242,11 +264,7 @@ def test_awx_failure_retains_gateway_evidence_and_reports_structured_failure(cap
 def test_gateway_delay_past_deadline_returns_awx_evidence_within_budget(caplog):
     deadline = 0.35
     with StubSource(
-        lambda r: (
-            200,
-            fixture(GATEWAY_FIXTURES, "run_success.json"),
-            2.0,
-        )
+        gateway_responder("run_success.json", delay=2.0)
     ) as gw:
         with StubSource(
             lambda r: (200, fixture(AWX_FIXTURES, "jobs_success.json"))
@@ -283,7 +301,7 @@ def test_gateway_delay_past_deadline_returns_awx_evidence_within_budget(caplog):
 def test_awx_delay_past_deadline_returns_gateway_evidence_within_budget(caplog):
     deadline = 0.35
     with StubSource(
-        lambda r: (200, fixture(GATEWAY_FIXTURES, "run_success.json"))
+        gateway_responder("run_success.json")
     ) as gw:
         with StubSource(
             lambda r: (200, fixture(AWX_FIXTURES, "jobs_success.json"), 2.0)
@@ -310,7 +328,7 @@ def test_awx_delay_past_deadline_returns_gateway_evidence_within_budget(caplog):
 def test_both_sources_delayed_share_one_deadline_and_report_both_failures(caplog):
     deadline = 0.5
     with StubSource(
-        lambda r: (200, fixture(GATEWAY_FIXTURES, "run_success.json"), 3.0)
+        gateway_responder("run_success.json", delay=3.0)
     ) as gw:
         with StubSource(
             lambda r: (200, fixture(AWX_FIXTURES, "jobs_success.json"), 3.0)
@@ -374,9 +392,7 @@ def test_both_failing_and_empty_responses_stay_contract_valid_and_distinct(caplo
     }
     assert_redacted(failed_response, caplog.text)
 
-    with StubSource(
-        lambda r: (200, fixture(GATEWAY_FIXTURES, "run_empty_evidence.json"))
-    ) as gw:
+    with StubSource(gateway_responder("run_empty_evidence.json")) as gw:
         with StubSource(lambda r: (200, fixture(AWX_FIXTURES, "jobs_empty.json"))) as awx:
             empty_response, _ = post_investigation(make_app(gw, awx))
     empty = empty_response.json()
@@ -429,7 +445,7 @@ def test_credential_rejection_is_structured_and_redacted_while_other_source_succ
 
 def test_create_app_reads_deadline_from_runtime_environment(monkeypatch):
     monkeypatch.setenv("AFK_INVESTIGATION_DEADLINE_SECONDS", "0.4")
-    with StubSource(lambda r: (200, fixture(GATEWAY_FIXTURES, "run_success.json"))) as gw:
+    with StubSource(gateway_responder("run_success.json")) as gw:
         app = create_app(
             config=GatewayConfig(base_url=gw.base_url, token=GATEWAY_TOKEN),
             clock=lambda: FIXED_NOW,
@@ -439,7 +455,7 @@ def test_create_app_reads_deadline_from_runtime_environment(monkeypatch):
 
 def test_service_exposes_remaining_shared_budget_for_later_optional_step():
     with StubSource(
-        lambda r: (200, fixture(GATEWAY_FIXTURES, "run_success.json"))
+        gateway_responder("run_success.json")
     ) as gw:
         with StubSource(
             lambda r: (200, fixture(AWX_FIXTURES, "jobs_success.json"))

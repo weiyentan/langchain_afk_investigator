@@ -1,7 +1,18 @@
 {
-  "run": {
-    "afk_run_id": "run-2026-001"
-  },
-  "executions": [],
-  "execution_bindings": []
+  "status": "ok",
+  "data": {
+    "run": {
+      "afk_run_id": "run-2026-001",
+      "outcome_status": null
+    },
+    "outcome": null,
+    "issues": [],
+    "change_requests": [],
+    "reviews": [],
+    "commits": [],
+    "merge_events": [],
+    "sessions": [],
+    "agents": [],
+    "usage": {}
+  }
 }

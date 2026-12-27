@@ -19,8 +19,30 @@ FIXED_NOW = "2026-12-18T03:37:00Z"
 TOKEN = "test-gateway-token-not-a-live-credential"
 
 
+BINDINGS_FIXTURES = {
+    "run_success.json": "bindings_success.json",
+    "run_failure_recovery.json": "bindings_failure_recovery.json",
+    "run_multi_execution_sessions.json": "bindings_multi_execution_sessions.json",
+    "run_empty_evidence.json": "bindings_empty.json",
+}
+
+
 def fixture(name: str) -> Any:
     return json.loads((FIXTURES / name).read_text(encoding="utf-8"))
+
+
+def gateway_responder(run_name: str):
+    run_payload = fixture(run_name)
+    bindings_payload = fixture(BINDINGS_FIXTURES[run_name])
+
+    def respond(record: Dict[str, Any]) -> Tuple[Any, ...]:
+        if "/api/v1/afk/executions/runs/" in record["path"]:
+            return (200, bindings_payload)
+        if "/api/v1/afk/runs/" in record["path"]:
+            return (200, run_payload)
+        return (404, fixture("run_not_found.json"))
+
+    return respond
 
 
 class StubGateway:
@@ -102,7 +124,7 @@ def test_healthz_returns_ok_without_contacting_gateway():
 
 
 def test_invalid_inputs_return_contract_errors_and_make_no_gateway_request():
-    with StubGateway(lambda r: (200, fixture("run_success.json"))) as stub:
+    with StubGateway(gateway_responder("run_success.json")) as stub:
         with TestClient(make_app(stub.base_url)) as client:
             invalid_payloads = [
                 {},
@@ -156,7 +178,7 @@ def test_invalid_inputs_return_contract_errors_and_make_no_gateway_request():
 
 
 def test_oversized_request_body_is_rejected_without_contacting_sources():
-    with StubGateway(lambda r: (200, fixture("run_success.json"))) as stub:
+    with StubGateway(gateway_responder("run_success.json")) as stub:
         with TestClient(make_app(stub.base_url)) as client:
             oversized = json.dumps(
                 {"afk_run_id": "x" * (65 * 1024)}
@@ -176,7 +198,7 @@ def test_oversized_request_body_is_rejected_without_contacting_sources():
 
 
 def test_unknown_path_returns_contract_not_found_without_contacting_sources():
-    with StubGateway(lambda r: (200, fixture("run_success.json"))) as stub:
+    with StubGateway(gateway_responder("run_success.json")) as stub:
         with TestClient(make_app(stub.base_url)) as client:
             for method, path in [
                 ("GET", "/nope"),
@@ -203,7 +225,7 @@ def test_unknown_path_returns_contract_not_found_without_contacting_sources():
 
 
 def test_wrong_method_returns_contract_rejection_without_contacting_sources():
-    with StubGateway(lambda r: (200, fixture("run_success.json"))) as stub:
+    with StubGateway(gateway_responder("run_success.json")) as stub:
         with TestClient(make_app(stub.base_url)) as client:
             for method, path in [
                 ("GET", "/v1/investigations"),
@@ -232,7 +254,7 @@ def test_wrong_method_returns_contract_rejection_without_contacting_sources():
 
 
 def test_wrong_method_response_preserves_allow_header_and_contract_body():
-    with StubGateway(lambda r: (200, fixture("run_success.json"))) as stub:
+    with StubGateway(gateway_responder("run_success.json")) as stub:
         with TestClient(make_app(stub.base_url)) as client:
             for method, path, expected_allowed in [
                 ("GET", "/v1/investigations", "POST"),
@@ -267,7 +289,7 @@ def test_wrong_method_response_preserves_allow_header_and_contract_body():
 
 
 def test_trailing_slash_returns_contract_not_found_instead_of_redirect():
-    with StubGateway(lambda r: (200, fixture("run_success.json"))) as stub:
+    with StubGateway(gateway_responder("run_success.json")) as stub:
         with TestClient(make_app(stub.base_url)) as client:
             post_response = client.post(
                 "/v1/investigations/",
@@ -290,7 +312,7 @@ def test_trailing_slash_returns_contract_not_found_instead_of_redirect():
 
 
 def test_request_rejection_details_are_bounded():
-    with StubGateway(lambda r: (200, fixture("run_success.json"))) as stub:
+    with StubGateway(gateway_responder("run_success.json")) as stub:
         with TestClient(make_app(stub.base_url)) as client:
             payload = {"afk_run_id": RUN_ID}
             payload.update({"extra_{}".format(index): True for index in range(100)})
@@ -325,7 +347,7 @@ def test_request_rejection_details_are_bounded():
 
 
 def test_successful_run_returns_source_linked_contract_evidence_and_binding():
-    with StubGateway(lambda r: (200, fixture("run_success.json"))) as stub:
+    with StubGateway(gateway_responder("run_success.json")) as stub:
         with TestClient(make_app(stub.base_url + "/")) as client:
             response = client.post("/v1/investigations", json={"afk_run_id": RUN_ID})
 
@@ -357,17 +379,17 @@ def test_successful_run_returns_source_linked_contract_evidence_and_binding():
         assert evidence["ev-gw-run"] == {
             "evidence_id": "ev-gw-run",
             "source": "gateway",
-            "source_link": "{}/api/v1/afk-runs/{}".format(stub.base_url, RUN_ID),
+            "source_link": "{}/api/v1/afk/runs/{}".format(stub.base_url, RUN_ID),
             "identity": {"afk_run_id": RUN_ID, "execution_id": None},
             "observed_at": "2026-12-18T03:36:58Z",
-            "fact_kind": "run_status",
+            "fact_kind": "run_outcome",
             "fact_state": "established",
-            "fact_value": "succeeded",
+            "fact_value": "merged",
         }
         assert evidence["ev-gw-execution-exec-1"] == {
             "evidence_id": "ev-gw-execution-exec-1",
             "source": "gateway",
-            "source_link": "{}/api/v1/afk-runs/{}#execution-exec-1".format(
+            "source_link": "{}/api/v1/afk/executions/runs/{}#execution-exec-1".format(
                 stub.base_url, RUN_ID
             ),
             "identity": {"afk_run_id": RUN_ID, "execution_id": "exec-1"},
@@ -378,29 +400,41 @@ def test_successful_run_returns_source_linked_contract_evidence_and_binding():
         }
         assert body["execution_bindings"] == [
             {
-                "binding_id": "binding-1",
+                "binding_id": "exec-1",
                 "afk_run_id": RUN_ID,
                 "execution_id": "exec-1",
                 "job_id": "job-101",
                 "session_id": None,
                 "status": "established",
                 "source": "gateway",
-                "source_link": "{}/api/v1/afk-runs/{}#binding-binding-1".format(
+                "source_link": "{}/api/v1/afk/executions/runs/{}#binding-exec-1".format(
                     stub.base_url, RUN_ID
                 ),
                 "evidence_ids": ["ev-gw-execution-exec-1"],
+                "stage": "develop_loop",
+                "outcome": "succeeded",
+                "job_template_id": 501,
+                "external_session_id": None,
+                "external_session_ids": [],
+                "started_at": "2026-12-18T03:36:40Z",
+                "finished_at": "2026-12-18T03:36:59Z",
+                "failure_reason": None,
+                "failure_summary": None,
             }
         ]
-        assert len(stub.requests) == 1
-        request = stub.requests[0]
-        assert request["method"] == "GET"
-        assert request["path"] == "/api/v1/afk-runs/{}".format(RUN_ID)
-        assert request["body"] == b""
-        assert request["headers"].get("authorization") == "Bearer {}".format(TOKEN)
+        assert len(stub.requests) == 2
+        assert {request["method"] for request in stub.requests} == {"GET"}
+        assert {request["path"] for request in stub.requests} == {
+            "/api/v1/afk/runs/{}".format(RUN_ID),
+            "/api/v1/afk/executions/runs/{}".format(RUN_ID),
+        }
+        for request in stub.requests:
+            assert request["body"] == b""
+            assert request["headers"].get("authorization") == "Bearer {}".format(TOKEN)
 
 
 def test_failed_execution_decision_is_deterministic_across_repeats():
-    with StubGateway(lambda r: (200, fixture("run_failure_recovery.json"))) as stub:
+    with StubGateway(gateway_responder("run_failure_recovery.json")) as stub:
         with TestClient(make_app(stub.base_url)) as client:
             first = client.post("/v1/investigations", json={"afk_run_id": RUN_ID})
             second = client.post("/v1/investigations", json={"afk_run_id": RUN_ID})
@@ -417,8 +451,11 @@ def test_failed_execution_decision_is_deterministic_across_repeats():
             "evidence_ids": ["ev-gw-execution-exec-1"],
         }
         assert {b["job_id"] for b in body["execution_bindings"]} == {"job-101", "job-102"}
-        assert [r["method"] for r in stub.requests] == ["GET", "GET"]
-        assert {r["path"] for r in stub.requests} == {"/api/v1/afk-runs/{}".format(RUN_ID)}
+        assert [r["method"] for r in stub.requests] == ["GET", "GET", "GET", "GET"]
+        assert {r["path"] for r in stub.requests} == {
+            "/api/v1/afk/runs/{}".format(RUN_ID),
+            "/api/v1/afk/executions/runs/{}".format(RUN_ID),
+        }
 
 
 def test_run_not_found_maps_to_answered_no_match_and_insufficient_evidence():
@@ -442,7 +479,7 @@ def test_run_not_found_maps_to_answered_no_match_and_insufficient_evidence():
 
 
 def test_empty_evidence_produces_explicit_unknown_not_invented_category():
-    with StubGateway(lambda r: (200, fixture("run_empty_evidence.json"))) as stub:
+    with StubGateway(gateway_responder("run_empty_evidence.json")) as stub:
         with TestClient(make_app(stub.base_url)) as client:
             response = client.post("/v1/investigations", json={"afk_run_id": RUN_ID})
         assert response.status_code == 200
@@ -475,7 +512,7 @@ def test_empty_evidence_produces_explicit_unknown_not_invented_category():
                 "topic": "evidence",
                 "state": "missing",
                 "evidence_ids": ["ev-gw-run"],
-                "detail": "Gateway did not report a status for the AFK run.",
+                "detail": "Gateway did not report an outcome_status for the AFK run.",
             }
         ]
 
@@ -551,7 +588,7 @@ def test_unexpected_client_exception_returns_safe_contract_response(caplog):
 
 
 def test_create_app_loads_gateway_configuration_from_runtime_environment(monkeypatch):
-    with StubGateway(lambda r: (200, fixture("run_success.json"))) as stub:
+    with StubGateway(gateway_responder("run_success.json")) as stub:
         monkeypatch.setenv("AFK_GATEWAY_BASE_URL", stub.base_url + "/")
         monkeypatch.setenv("AFK_GATEWAY_TOKEN", TOKEN)
         app = create_app(clock=lambda: FIXED_NOW)
@@ -560,17 +597,21 @@ def test_create_app_loads_gateway_configuration_from_runtime_environment(monkeyp
         assert response.status_code == 200
         body = response.json()
         validate_document(body)
-        assert body["evidence"][0]["source_link"] == "{}/api/v1/afk-runs/{}".format(
+        assert body["evidence"][0]["source_link"] == "{}/api/v1/afk/runs/{}".format(
             stub.base_url, RUN_ID
         )
-        assert stub.requests[0]["method"] == "GET"
-        assert stub.requests[0]["path"] == "/api/v1/afk-runs/{}".format(RUN_ID)
-        assert stub.requests[0]["headers"]["authorization"] == "Bearer {}".format(TOKEN)
+        assert [request["method"] for request in stub.requests] == ["GET", "GET"]
+        assert [request["path"] for request in stub.requests] == [
+            "/api/v1/afk/runs/{}".format(RUN_ID),
+            "/api/v1/afk/executions/runs/{}".format(RUN_ID),
+        ]
+        for request in stub.requests:
+            assert request["headers"]["authorization"] == "Bearer {}".format(TOKEN)
         assert TOKEN not in response.text
 
 
 def test_missing_gateway_configuration_fails_closed_without_request():
-    with StubGateway(lambda r: (200, fixture("run_success.json"))) as stub:
+    with StubGateway(gateway_responder("run_success.json")) as stub:
         app = create_app(
             config=GatewayConfig(base_url="", token=None),
             clock=lambda: FIXED_NOW,

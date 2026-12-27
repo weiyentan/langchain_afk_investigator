@@ -1,13 +1,72 @@
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 import httpx
 
-from afk_investigator.gateway import GatewayClient, GatewayConfig, normalize_base_url
+from afk_investigator.gateway import (
+    GatewayClient,
+    GatewayConfig,
+    build_execution_bindings_url,
+    build_run_url,
+    normalize_base_url,
+)
 
 RUN_ID = "run-2026-001"
+LIVE_RUN_ID = "01MA67RHF2B43E3TCM9EM43WRJ"
 FIXED_NOW = "2026-12-18T03:37:00Z"
 TOKEN = "test-gateway-token-not-a-live-credential"
 BASE = "https://gateway.example.invalid"
+FIXTURES = Path(__file__).resolve().parent / "fixtures" / "gateway"
+
+
+def fixture(name: str):
+    return json.loads((FIXTURES / name).read_text(encoding="utf-8"))
+
+
+def ok_envelope(data):
+    return {"status": "ok", "data": data}
+
+
+def run_detail(afk_run_id=RUN_ID, outcome_status="merged", **run_fields):
+    run = {"afk_run_id": afk_run_id, "outcome_status": outcome_status}
+    run.update(run_fields)
+    return ok_envelope({"run": run})
+
+
+def binding(
+    binding_id="binding-1",
+    *,
+    afk_run_id=RUN_ID,
+    job_id="job-101",
+    template_id=501,
+    outcome="completed",
+    stage="develop_loop",
+    **fields,
+):
+    item = {
+        "binding_id": binding_id,
+        "afk_run_id": afk_run_id,
+        "awx_job": {"job_id": job_id, "job_template_id": template_id},
+        "outcome": outcome,
+        "stage": stage,
+    }
+    item.update(fields)
+    return item
+
+
+def routed_handler(run_payload, bindings_payload, seen=None):
+    def handler(request):
+        if seen is not None:
+            seen.append(request)
+        if "/api/v1/afk/executions/runs/" in request.url.path:
+            return httpx.Response(200, json=bindings_payload)
+        if "/api/v1/afk/runs/" in request.url.path:
+            return httpx.Response(200, json=run_payload)
+        return httpx.Response(404, json={"status": "error", "error": {"code": "NOT_FOUND"}})
+
+    return handler
 
 
 def test_normalize_base_url_strips_trailing_slash_and_rejects_unsafe_shapes():
@@ -21,6 +80,15 @@ def test_normalize_base_url_strips_trailing_slash_and_rejects_unsafe_shapes():
     assert normalize_base_url("https://user:pass@gateway.example.invalid") is None
     assert normalize_base_url("https://gateway.example.invalid/a?x=1") is None
     assert normalize_base_url("https://gateway.example.invalid/#frag") is None
+
+
+def test_canonical_gateway_url_builders_use_real_routes_and_escape_ids():
+    assert build_run_url(BASE, "run/with.dot") == (
+        BASE + "/api/v1/afk/runs/run%2Fwith%2Edot"
+    )
+    assert build_execution_bindings_url(BASE, "run/with.dot") == (
+        BASE + "/api/v1/afk/executions/runs/run%2Fwith%2Edot"
+    )
 
 
 def test_gateway_config_repr_redacts_token():
@@ -78,17 +146,30 @@ def test_client_maps_transport_failures_and_malformed_responses_safely():
     def wrong_run_handler(request):
         return httpx.Response(
             200,
-            json={
-                "run": {"afk_run_id": "run-other", "status": "succeeded"},
-                "executions": [],
-            },
+            json=run_detail(afk_run_id="run-other", outcome_status="merged"),
         )
 
     def wrong_shape_handler(request):
         return httpx.Response(200, json=["not", "an", "object"])
 
+    def error_envelope_handler(request):
+        return httpx.Response(
+            200,
+            json={"status": "error", "error": {"code": "INTERNAL", "message": "boom"}},
+        )
+
     def forbidden_handler(request):
         return httpx.Response(403, json={"error": "forbidden"})
+
+    def bad_bindings_shape_handler(request):
+        if "/api/v1/afk/executions/runs/" in request.url.path:
+            return httpx.Response(200, json=ok_envelope({"not": "a list"}))
+        return httpx.Response(200, json=run_detail())
+
+    def bindings_not_found_handler(request):
+        if "/api/v1/afk/executions/runs/" in request.url.path:
+            return httpx.Response(404, json={"status": "error"})
+        return httpx.Response(200, json=run_detail())
 
     def fetch(handler):
         client = GatewayClient(
@@ -102,7 +183,10 @@ def test_client_maps_transport_failures_and_malformed_responses_safely():
         (invalid_json_handler, "failed", "Gateway returned a response that was not valid JSON."),
         (wrong_run_handler, "failed", "Gateway returned evidence for a different AFK run."),
         (wrong_shape_handler, "failed", "Gateway returned an unexpected response shape."),
+        (error_envelope_handler, "failed", "Gateway returned an unexpected response shape."),
         (forbidden_handler, "failed", "Gateway refused the request (HTTP 403)."),
+        (bad_bindings_shape_handler, "failed", "Gateway returned an unexpected response shape."),
+        (bindings_not_found_handler, "failed", "Gateway returned HTTP 404."),
     ]
     for handler, status, detail in cases:
         result = fetch(handler)
@@ -117,20 +201,30 @@ def test_client_maps_transport_failures_and_malformed_responses_safely():
         assert TOKEN not in repr(result)
 
 
-def test_client_encodes_run_id_path_and_uses_get_with_auth_header():
+def test_client_calls_both_canonical_routes_with_get_and_auth_header():
     seen = []
-
-    def handler(request):
-        seen.append(request)
-        return httpx.Response(
-            200,
-            json={
-                "run": {"afk_run_id": "run/with-slash", "status": "succeeded"},
-                "executions": [],
-                "execution_bindings": [],
-            },
-        )
-
+    run_payload = run_detail(
+        afk_run_id="run/with-slash", outcome_status="merged"
+    )
+    bindings_payload = ok_envelope(
+        [
+            binding(
+                "binding/1",
+                afk_run_id="run/with-slash",
+                job_id="job-1",
+                template_id=1,
+                outcome="completed",
+                stage="develop_loop",
+                external_session_id="session-1",
+                external_session_ids=["session-1", "session-2"],
+                started_at="2026-12-18T03:36:40Z",
+                finished_at="2026-12-18T03:36:59Z",
+                failure_reason=None,
+                failure_summary=None,
+            )
+        ]
+    )
+    handler = routed_handler(run_payload, bindings_payload, seen)
     client = GatewayClient(
         GatewayConfig(base_url=BASE + "/prefix/", token=TOKEN),
         transport=httpx.MockTransport(handler),
@@ -139,69 +233,221 @@ def test_client_encodes_run_id_path_and_uses_get_with_auth_header():
     result = client.fetch_run("run/with-slash")
 
     assert result.source_state == {"source": "gateway", "status": "answered_with_match"}
-    assert len(seen) == 1
-    assert seen[0].method == "GET"
-    assert "run%2Fwith-slash" in str(seen[0].url)
-    assert seen[0].headers["authorization"] == "Bearer {}".format(TOKEN)
-    assert result.evidence[0]["source_link"] == (
-        BASE + "/prefix/api/v1/afk-runs/run%2Fwith-slash"
-    )
-    assert result.evidence[0]["observed_at"] == FIXED_NOW
+    assert len(seen) == 2
+    assert [request.method for request in seen] == ["GET", "GET"]
+    assert {str(request.url) for request in seen} == {
+        BASE + "/prefix/api/v1/afk/runs/run%2Fwith-slash",
+        BASE + "/prefix/api/v1/afk/executions/runs/run%2Fwith-slash",
+    }
+    for request in seen:
+        assert request.headers["authorization"] == "Bearer {}".format(TOKEN)
+
+    run_evidence = result.evidence[0]
+    assert run_evidence == {
+        "evidence_id": "ev-gw-run",
+        "source": "gateway",
+        "source_link": BASE + "/prefix/api/v1/afk/runs/run%2Fwith-slash",
+        "identity": {"afk_run_id": "run/with-slash", "execution_id": None},
+        "observed_at": FIXED_NOW,
+        "fact_kind": "run_outcome",
+        "fact_state": "established",
+        "fact_value": "merged",
+    }
+    bindings_url = BASE + "/prefix/api/v1/afk/executions/runs/run%2Fwith-slash"
+    execution_evidence = result.evidence[1]
+    assert execution_evidence == {
+        "evidence_id": "ev-gw-execution-binding/1",
+        "source": "gateway",
+        "source_link": bindings_url + "#execution-binding%2F1",
+        "identity": {"afk_run_id": "run/with-slash", "execution_id": "binding/1"},
+        "observed_at": "2026-12-18T03:36:59Z",
+        "fact_kind": "execution_status",
+        "fact_state": "established",
+        "fact_value": "succeeded",
+    }
+    assert result.execution_bindings == [
+        {
+            "binding_id": "binding/1",
+            "afk_run_id": "run/with-slash",
+            "execution_id": "binding/1",
+            "job_id": "job-1",
+            "session_id": "session-1",
+            "status": "established",
+            "source": "gateway",
+            "source_link": bindings_url + "#binding-binding%2F1",
+            "evidence_ids": ["ev-gw-execution-binding/1"],
+            "stage": "develop_loop",
+            "outcome": "succeeded",
+            "job_template_id": 1,
+            "external_session_id": "session-1",
+            "external_session_ids": ["session-1", "session-2"],
+            "started_at": "2026-12-18T03:36:40Z",
+            "finished_at": "2026-12-18T03:36:59Z",
+            "failure_reason": None,
+            "failure_summary": None,
+        }
+    ]
 
 
-def test_client_maps_missing_statuses_and_incomplete_bindings_without_guessing():
-    def handler(request):
-        return httpx.Response(
-            200,
-            json={
-                "run": {"afk_run_id": RUN_ID, "status": "mystery"},
-                "executions": [
-                    {"execution_id": "exec-1"},
-                    {"execution_id": "exec-2", "status": "succeeded", "observed_at": "bad"},
-                ],
-                "execution_bindings": [
-                    {"binding_id": "binding-1", "execution_id": "exec-1"},
-                    {
-                        "binding_id": "binding-2",
-                        "execution_id": "exec-missing",
-                        "job_id": "job-999",
-                    },
-                ],
-            },
+def test_client_preserves_canonical_run_outcome_statuses_without_guessing():
+    for outcome_status in ("merged", "closed", "abandoned", "open"):
+        handler = routed_handler(
+            run_detail(outcome_status=outcome_status), ok_envelope([])
         )
+        result = GatewayClient(
+            GatewayConfig(base_url=BASE, token=TOKEN),
+            transport=httpx.MockTransport(handler),
+            now=lambda: FIXED_NOW,
+        ).fetch_run(RUN_ID)
+        assert result.evidence[0]["fact_kind"] == "run_outcome"
+        assert result.evidence[0]["fact_state"] == "established"
+        assert result.evidence[0]["fact_value"] == outcome_status
+        assert result.uncertainties == []
 
-    client = GatewayClient(
+
+def test_gateway_execution_outcomes_map_deterministically():
+    expected = {
+        "completed": "succeeded",
+        "failed": "failed",
+        "cancelled": "cancelled",
+        "running": "running",
+    }
+    for raw_outcome, mapped_outcome in expected.items():
+        handler = routed_handler(
+            run_detail(),
+            ok_envelope([binding("binding-1", outcome=raw_outcome)]),
+        )
+        result = GatewayClient(
+            GatewayConfig(base_url=BASE, token=TOKEN),
+            transport=httpx.MockTransport(handler),
+            now=lambda: FIXED_NOW,
+        ).fetch_run(RUN_ID)
+        assert result.source_state == {
+            "source": "gateway",
+            "status": "answered_with_match",
+        }
+        execution = result.evidence[1]
+        assert execution["evidence_id"] == "ev-gw-execution-binding-1"
+        assert execution["fact_kind"] == "execution_status"
+        assert execution["fact_state"] == "established"
+        assert execution["fact_value"] == mapped_outcome
+        assert result.execution_bindings[0]["outcome"] == mapped_outcome
+        assert result.execution_bindings[0]["status"] == "established"
+
+
+def test_client_maps_missing_and_unrecognized_outcomes_without_guessing():
+    run_payload = run_detail(outcome_status="mystery")
+    bindings_payload = ok_envelope(
+        [
+            binding("binding-1", job_id="job-1", template_id=1, outcome=None),
+            binding(
+                "binding-2",
+                job_id="job-2",
+                template_id=1,
+                outcome="mystery",
+                started_at="bad",
+                finished_at="also-bad",
+            ),
+            {
+                "binding_id": "binding-3",
+                "afk_run_id": RUN_ID,
+                "outcome": "completed",
+                "stage": "develop_loop",
+            },
+        ]
+    )
+    handler = routed_handler(run_payload, bindings_payload)
+    result = GatewayClient(
         GatewayConfig(base_url=BASE, token=TOKEN),
         transport=httpx.MockTransport(handler),
         now=lambda: FIXED_NOW,
-    )
-    result = client.fetch_run(RUN_ID)
+    ).fetch_run(RUN_ID)
 
     evidence = {item["evidence_id"]: item for item in result.evidence}
     assert evidence["ev-gw-run"]["fact_state"] == "unknown"
     assert evidence["ev-gw-run"]["fact_value"] is None
     assert evidence["ev-gw-run"]["observed_at"] == FIXED_NOW
-    assert evidence["ev-gw-execution-exec-1"]["fact_state"] == "not_established"
-    assert evidence["ev-gw-execution-exec-1"]["fact_value"] is None
-    assert evidence["ev-gw-execution-exec-2"]["fact_state"] == "established"
-    assert evidence["ev-gw-execution-exec-2"]["fact_value"] == "succeeded"
-    assert evidence["ev-gw-execution-exec-2"]["observed_at"] == FIXED_NOW
+    assert evidence["ev-gw-execution-binding-1"]["fact_state"] == "not_established"
+    assert evidence["ev-gw-execution-binding-1"]["fact_value"] is None
+    assert evidence["ev-gw-execution-binding-2"]["fact_state"] == "unknown"
+    assert evidence["ev-gw-execution-binding-2"]["fact_value"] is None
+    assert evidence["ev-gw-execution-binding-2"]["observed_at"] == FIXED_NOW
+    assert evidence["ev-gw-execution-binding-3"]["fact_state"] == "established"
+    assert evidence["ev-gw-execution-binding-3"]["fact_value"] == "succeeded"
 
     bindings = {item["binding_id"]: item for item in result.execution_bindings}
-    assert bindings["binding-1"]["status"] == "missing"
-    assert bindings["binding-1"]["job_id"] is None
-    assert bindings["binding-1"]["session_id"] is None
-    assert bindings["binding-1"]["source_link"] is None
-    assert bindings["binding-1"]["evidence_ids"] == []
-    assert bindings["binding-2"]["status"] == "unknown"
-    assert bindings["binding-2"]["job_id"] is None
-    assert bindings["binding-2"]["session_id"] is None
-    assert bindings["binding-2"]["source_link"] is None
-    assert bindings["binding-2"]["evidence_ids"] == []
+    assert bindings["binding-1"]["status"] == "established"
+    assert bindings["binding-1"]["outcome"] is None
+    assert bindings["binding-2"]["status"] == "established"
+    assert bindings["binding-2"]["outcome"] is None
+    assert bindings["binding-2"]["started_at"] is None
+    assert bindings["binding-2"]["finished_at"] is None
+    assert bindings["binding-3"]["status"] == "missing"
+    assert bindings["binding-3"]["job_id"] is None
+    assert bindings["binding-3"]["session_id"] is None
+    assert bindings["binding-3"]["source_link"] is None
+    assert bindings["binding-3"]["evidence_ids"] == []
 
     topics = {(item["topic"], item["state"]) for item in result.uncertainties}
     assert ("evidence", "unknown") in topics
     assert ("execution_outcome", "missing") in topics
+    assert ("execution_outcome", "unknown") in topics
     assert ("execution_binding", "missing") in topics
-    assert ("execution_binding", "unknown") in topics
     assert TOKEN not in repr(result)
+
+
+def test_client_rejects_wrong_run_identity_duplicate_binding_and_bad_shapes():
+    invalid_bindings = [
+        [binding("binding-1", afk_run_id="run-other")],
+        [binding("binding-1"), binding("binding-1")],
+    ]
+    for bindings_data in invalid_bindings:
+        handler = routed_handler(run_detail(), ok_envelope(bindings_data))
+        result = GatewayClient(
+            GatewayConfig(base_url=BASE, token=TOKEN),
+            transport=httpx.MockTransport(handler),
+            now=lambda: FIXED_NOW,
+        ).fetch_run(RUN_ID)
+        assert result.source_state["status"] == "failed"
+        assert result.source_state["detail"] in (
+            "Gateway returned evidence for a different AFK run.",
+            "Gateway returned duplicate binding identities.",
+        )
+        assert result.evidence == []
+        assert result.execution_bindings == []
+
+
+def test_gateway_live_verified_run_maps_bindings_for_jobs_18040_and_18042():
+    run_payload = fixture("run_live_01MA67RHF2B43E3TCM9EM43WRJ.json")
+    bindings_payload = fixture("bindings_live_01MA67RHF2B43E3TCM9EM43WRJ.json")
+    handler = routed_handler(run_payload, bindings_payload)
+    result = GatewayClient(
+        GatewayConfig(base_url=BASE, token=TOKEN),
+        transport=httpx.MockTransport(handler),
+        now=lambda: FIXED_NOW,
+    ).fetch_run(LIVE_RUN_ID)
+
+    assert result.source_state == {
+        "source": "gateway",
+        "status": "answered_with_match",
+    }
+    assert result.evidence[0]["evidence_id"] == "ev-gw-run"
+    assert result.evidence[0]["fact_kind"] == "run_outcome"
+    assert result.evidence[0]["fact_state"] == "established"
+    assert result.evidence[0]["fact_value"] == "merged"
+
+    bindings = {item["job_id"]: item for item in result.execution_bindings}
+    assert set(bindings) == {"18040", "18042"}
+    assert bindings["18040"]["stage"] == "develop_loop"
+    assert bindings["18040"]["outcome"] == "succeeded"
+    assert bindings["18040"]["status"] == "established"
+    assert bindings["18040"]["external_session_id"] == "session-18040"
+    assert bindings["18042"]["stage"] == "mr_reviewer"
+    assert bindings["18042"]["outcome"] == "succeeded"
+    assert bindings["18042"]["status"] == "established"
+    assert bindings["18042"]["external_session_id"] == "session-18042"
+    assert [item["fact_value"] for item in result.evidence[1:]] == [
+        "succeeded",
+        "succeeded",
+    ]
+    assert result.uncertainties == []

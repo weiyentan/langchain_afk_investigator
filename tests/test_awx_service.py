@@ -23,8 +23,30 @@ GATEWAY_TOKEN = "test-gateway-token-not-a-live-credential"
 AWX_TOKEN = "test-awx-token-not-a-live-credential"
 
 
+GATEWAY_BINDINGS = {
+    "run_success.json": "bindings_success.json",
+    "run_failure_recovery.json": "bindings_failure_recovery.json",
+    "run_multi_execution_sessions.json": "bindings_multi_execution_sessions.json",
+    "run_empty_evidence.json": "bindings_empty.json",
+}
+
+
 def fixture(directory: Path, name: str) -> Any:
     return json.loads((directory / name).read_text(encoding="utf-8"))
+
+
+def gateway_responder(run_name: str):
+    run_payload = fixture(GATEWAY_FIXTURES, run_name)
+    bindings_payload = fixture(GATEWAY_FIXTURES, GATEWAY_BINDINGS[run_name])
+
+    def respond(record: Dict[str, Any]) -> Tuple[Any, ...]:
+        if "/api/v1/afk/executions/runs/" in record["path"]:
+            return 200, bindings_payload
+        if "/api/v1/afk/runs/" in record["path"]:
+            return 200, run_payload
+        return 404, {"status": "error", "error": {"code": "NOT_FOUND", "message": "Not Found"}}
+
+    return respond
 
 
 class StubSource:
@@ -107,7 +129,7 @@ def post_investigation(app, payload: Dict[str, Any] = None):
 
 
 def test_combined_clean_investigation_includes_gateway_and_awx_evidence():
-    with StubSource(lambda r: (200, fixture(GATEWAY_FIXTURES, "run_success.json"))) as gw:
+    with StubSource(gateway_responder("run_success.json")) as gw:
         with StubSource(lambda r: (200, fixture(AWX_FIXTURES, "jobs_success.json"))) as awx:
             response = post_investigation(make_app(gw, awx))
 
@@ -154,8 +176,8 @@ def test_combined_clean_investigation_includes_gateway_and_awx_evidence():
             "fact_value": "succeeded",
         }
         bindings = {item["binding_id"]: item for item in body["execution_bindings"]}
-        assert bindings["binding-1"]["job_id"] == "job-101"
-        assert bindings["binding-1"]["source"] == "gateway"
+        assert bindings["exec-1"]["job_id"] == "job-101"
+        assert bindings["exec-1"]["source"] == "gateway"
         assert bindings["awx-binding-job-101"] == {
             "binding_id": "awx-binding-job-101",
             "afk_run_id": RUN_ID,
@@ -170,13 +192,17 @@ def test_combined_clean_investigation_includes_gateway_and_awx_evidence():
         assert GATEWAY_TOKEN not in response.text
         assert AWX_TOKEN not in response.text
 
-        assert len(gw.requests) == 1
-        assert gw.requests[0]["method"] == "GET"
-        assert gw.requests[0]["path"] == "/api/v1/afk-runs/{}".format(RUN_ID)
-        assert gw.requests[0]["body"] == b""
-        assert gw.requests[0]["headers"]["authorization"] == "Bearer {}".format(
-            GATEWAY_TOKEN
-        )
+        assert len(gw.requests) == 2
+        assert {request["method"] for request in gw.requests} == {"GET"}
+        assert {request["path"] for request in gw.requests} == {
+            "/api/v1/afk/runs/{}".format(RUN_ID),
+            "/api/v1/afk/executions/runs/{}".format(RUN_ID),
+        }
+        for request in gw.requests:
+            assert request["body"] == b""
+            assert request["headers"]["authorization"] == "Bearer {}".format(
+                GATEWAY_TOKEN
+            )
         assert len(awx.requests) == 1
         assert awx.requests[0]["method"] == "GET"
         assert awx.requests[0]["path"] == (
@@ -190,7 +216,7 @@ def test_combined_clean_investigation_includes_gateway_and_awx_evidence():
 
 def test_multiple_executions_keep_failed_execution_even_after_recovery():
     with StubSource(
-        lambda r: (200, fixture(GATEWAY_FIXTURES, "run_multi_execution_sessions.json"))
+        gateway_responder("run_multi_execution_sessions.json")
     ) as gw:
         with StubSource(
             lambda r: (200, fixture(AWX_FIXTURES, "jobs_multi_execution_sessions.json"))
@@ -252,7 +278,7 @@ def test_no_awx_match_keeps_gateway_evidence_and_is_not_clean_success():
         (200, fixture(AWX_FIXTURES, "jobs_foreign_run.json")),
     ):
         with StubSource(
-            lambda r: (200, fixture(GATEWAY_FIXTURES, "run_success.json"))
+            gateway_responder("run_success.json")
         ) as gw:
             with StubSource(lambda r, response=awx_response: response) as awx:
                 response = post_investigation(make_app(gw, awx))
@@ -285,7 +311,7 @@ def test_no_awx_match_keeps_gateway_evidence_and_is_not_clean_success():
 
 def test_no_awx_match_does_not_hide_known_failure_recovery():
     with StubSource(
-        lambda r: (200, fixture(GATEWAY_FIXTURES, "run_failure_recovery.json"))
+        gateway_responder("run_failure_recovery.json")
     ) as gw:
         with StubSource(lambda r: (200, fixture(AWX_FIXTURES, "jobs_empty.json"))) as awx:
             response = post_investigation(make_app(gw, awx))
@@ -299,7 +325,7 @@ def test_no_awx_match_does_not_hide_known_failure_recovery():
 
 
 def test_conflicting_awx_binding_fails_closed_to_manual_review():
-    with StubSource(lambda r: (200, fixture(GATEWAY_FIXTURES, "run_success.json"))) as gw:
+    with StubSource(gateway_responder("run_success.json")) as gw:
         with StubSource(
             lambda r: (200, fixture(AWX_FIXTURES, "jobs_conflicting_binding.json"))
         ) as awx:
@@ -319,7 +345,7 @@ def test_conflicting_awx_binding_fails_closed_to_manual_review():
             {"source": "awx", "status": "answered_with_match"},
         ]
         bindings = {item["binding_id"]: item for item in body["execution_bindings"]}
-        assert bindings["binding-1"]["job_id"] == "job-101"
+        assert bindings["exec-1"]["job_id"] == "job-101"
         assert bindings["awx-binding-job-202"]["job_id"] == "job-202"
         assert set(body["decision"]["basis_evidence_ids"]) == {
             "ev-awx-job-job-202",
@@ -328,7 +354,7 @@ def test_conflicting_awx_binding_fails_closed_to_manual_review():
 
 
 def test_missing_and_ambiguous_awx_bindings_are_not_guessed():
-    with StubSource(lambda r: (200, fixture(GATEWAY_FIXTURES, "run_success.json"))) as gw:
+    with StubSource(gateway_responder("run_success.json")) as gw:
         with StubSource(
             lambda r: (200, fixture(AWX_FIXTURES, "jobs_ambiguous_binding.json"))
         ) as awx:
@@ -353,7 +379,7 @@ def test_missing_and_ambiguous_awx_bindings_are_not_guessed():
             }
         ]
 
-    with StubSource(lambda r: (200, fixture(GATEWAY_FIXTURES, "run_success.json"))) as gw:
+    with StubSource(gateway_responder("run_success.json")) as gw:
         with StubSource(
             lambda r: (200, fixture(AWX_FIXTURES, "jobs_missing_binding.json"))
         ) as awx:
@@ -378,7 +404,7 @@ def test_missing_and_ambiguous_awx_bindings_are_not_guessed():
 
 def test_awx_credential_rejection_and_failures_are_redacted(caplog):
     echoed = {"detail": "rejected token {} and {}".format(AWX_TOKEN, GATEWAY_TOKEN)}
-    with StubSource(lambda r: (200, fixture(GATEWAY_FIXTURES, "run_success.json"))) as gw:
+    with StubSource(gateway_responder("run_success.json")) as gw:
         with StubSource(lambda r: (401, echoed)) as awx:
             with caplog.at_level(logging.DEBUG):
                 response = post_investigation(make_app(gw, awx))
@@ -419,7 +445,7 @@ def test_awx_credential_rejection_and_failures_are_redacted(caplog):
         ),
     ):
         with StubSource(
-            lambda r: (200, fixture(GATEWAY_FIXTURES, "run_success.json"))
+            gateway_responder("run_success.json")
         ) as gw:
             with StubSource(lambda r, response=awx_response: response) as awx:
                 response = post_investigation(make_app(gw, awx))
@@ -440,7 +466,7 @@ def test_awx_client_exception_is_safe_contract_response(caplog):
         def fetch_run(self, afk_run_id: str):
             raise RuntimeError("boom {}".format(AWX_TOKEN))
 
-    with StubSource(lambda r: (200, fixture(GATEWAY_FIXTURES, "run_success.json"))) as gw:
+    with StubSource(gateway_responder("run_success.json")) as gw:
         app = create_app(
             config=GatewayConfig(base_url=gw.base_url, token=GATEWAY_TOKEN),
             awx_client=ExplodingAwxClient(),
@@ -463,7 +489,7 @@ def test_awx_client_exception_is_safe_contract_response(caplog):
 
 
 def test_create_app_loads_awx_runtime_environment(monkeypatch):
-    with StubSource(lambda r: (200, fixture(GATEWAY_FIXTURES, "run_success.json"))) as gw:
+    with StubSource(gateway_responder("run_success.json")) as gw:
         with StubSource(lambda r: (200, fixture(AWX_FIXTURES, "jobs_success.json"))) as awx:
             monkeypatch.setenv("AFK_GATEWAY_BASE_URL", gw.base_url + "/")
             monkeypatch.setenv("AFK_GATEWAY_TOKEN", GATEWAY_TOKEN)
@@ -490,7 +516,7 @@ def test_create_app_loads_awx_runtime_environment(monkeypatch):
 def test_absent_awx_config_omits_awx_source_and_partial_config_fails_closed(monkeypatch):
     monkeypatch.delenv("AFK_AWX_BASE_URL", raising=False)
     monkeypatch.delenv("AFK_AWX_TOKEN", raising=False)
-    with StubSource(lambda r: (200, fixture(GATEWAY_FIXTURES, "run_success.json"))) as gw:
+    with StubSource(gateway_responder("run_success.json")) as gw:
         app = create_app(
             config=GatewayConfig(base_url=gw.base_url, token=GATEWAY_TOKEN),
             clock=lambda: FIXED_NOW,
@@ -503,7 +529,7 @@ def test_absent_awx_config_omits_awx_source_and_partial_config_fails_closed(monk
         ]
         assert "awx" not in response.text.lower()
 
-    with StubSource(lambda r: (200, fixture(GATEWAY_FIXTURES, "run_success.json"))) as gw:
+    with StubSource(gateway_responder("run_success.json")) as gw:
         app = create_app(
             config=GatewayConfig(base_url=gw.base_url, token=GATEWAY_TOKEN),
             awx_config=AwxConfig(base_url="http://127.0.0.1:9", token=None),
@@ -558,7 +584,7 @@ def test_paginated_awx_later_page_failure_is_detected_not_healthy():
         return (200, page_one)
 
     with StubSource(
-        lambda r: (200, fixture(GATEWAY_FIXTURES, "run_success.json"))
+        gateway_responder("run_success.json")
     ) as gw:
         with StubSource(awx_responder) as awx:
             response = post_investigation(make_app(gw, awx))

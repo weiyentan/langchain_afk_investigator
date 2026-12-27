@@ -45,18 +45,21 @@ FAILURE_STAGES: Tuple[str, ...] = ("gateway", "awx", "afk_run", "execution", "no
 KNOWN_SOURCES = frozenset(("gateway", "awx"))
 SUPPLEMENTAL_FACT_KINDS = frozenset(("inspection_result",))
 KNOWN_FACT_KINDS = frozenset(
-    ("run_status", "execution_status", "failure_stage")
+    ("run_status", "run_outcome", "execution_status", "failure_stage")
 ) | SUPPLEMENTAL_FACT_KINDS
 KNOWN_FACT_STATES = frozenset(
     ("established", "unknown", "not_established", "conflicting", "ambiguous")
 )
 ALLOWED_FACT_VALUES = {
     "run_status": frozenset(("succeeded", "failed", "running", "pending", "cancelled")),
+    "run_outcome": frozenset(("merged", "closed", "abandoned", "open")),
     "execution_status": frozenset(
         ("succeeded", "failed", "running", "pending", "cancelled", "timed_out")
     ),
     "failure_stage": frozenset(("gateway", "awx", "afk_run", "execution", "none")),
 }
+SUCCESS_STATUS_VALUES = frozenset(("succeeded", "merged"))
+IN_PROGRESS_STATUS_VALUES = frozenset(("running", "pending", "open"))
 KNOWN_BINDING_STATUSES = frozenset(
     ("established", "missing", "unknown", "conflicting", "ambiguous")
 )
@@ -166,7 +169,7 @@ def _build_context(
             if fact_kind == "execution_status":
                 if not _non_empty_str(execution_id):
                     unsupported = True
-            elif fact_kind == "run_status":
+            elif fact_kind in ("run_status", "run_outcome"):
                 if execution_id is not None:
                     unsupported = True
             elif execution_id is not None and not _non_empty_str(execution_id):
@@ -212,18 +215,20 @@ def _build_context(
         fact_groups.setdefault((run_id or "", execution_id, fact_kind), {}).setdefault(
             fact_value, set()
         ).add(evidence_id)
-        if fact_kind in ("run_status", "execution_status"):
+        if fact_kind in ("run_status", "run_outcome", "execution_status"):
             ctx.status_values.add(fact_value)
-            if fact_value == "succeeded":
+            if fact_value in SUCCESS_STATUS_VALUES:
                 ctx.success_status_ids.add(evidence_id)
             elif fact_value == "failed":
                 if fact_kind == "execution_status":
                     ctx.failed_execution_ids.add(evidence_id)
                 else:
                     ctx.failed_run_ids.add(evidence_id)
+            elif fact_value == "abandoned" and fact_kind == "run_outcome":
+                ctx.failed_run_ids.add(evidence_id)
             elif fact_value == "timed_out" and fact_kind == "execution_status":
                 ctx.timed_out_ids.add(evidence_id)
-            elif fact_value in ("running", "pending"):
+            elif fact_value in IN_PROGRESS_STATUS_VALUES:
                 ctx.in_progress_ids.add(evidence_id)
         elif fact_kind == "failure_stage":
             ctx.failure_stage_values.setdefault(fact_value, set()).add(evidence_id)
@@ -412,7 +417,7 @@ def _match_in_progress(ctx: _Context) -> Optional[List[str]]:
 def _match_no_failure(ctx: _Context) -> Optional[List[str]]:
     if not ctx.all_sources_answered_with_match:
         return None
-    if not ctx.status_values or not ctx.status_values.issubset({"succeeded"}):
+    if not ctx.status_values or not ctx.status_values.issubset(SUCCESS_STATUS_VALUES):
         return None
     if ctx.has_unresolved:
         return None
@@ -581,7 +586,7 @@ def derive_failure_stage(
         }
     if (
         ctx.status_values
-        and ctx.status_values.issubset({"succeeded"})
+        and ctx.status_values.issubset(SUCCESS_STATUS_VALUES)
         and ctx.all_sources_answered_with_match
         and not ctx.has_unresolved
     ):

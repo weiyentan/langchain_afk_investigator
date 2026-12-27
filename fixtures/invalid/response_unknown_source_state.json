@@ -5,7 +5,7 @@
     {
       "evidence_id": "ev-gw-run",
       "source": "gateway",
-      "source_link": "https://gateway.example.invalid/api/v1/afk-runs/run-2026-001",
+      "source_link": "https://gateway.example.invalid/api/v1/afk/runs/run-2026-001",
       "identity": {
         "afk_run_id": "run-2026-001",
         "execution_id": null
