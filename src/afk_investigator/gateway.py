@@ -201,6 +201,55 @@ def _failure(status: str, detail: str) -> GatewayFetchResult:
     )
 
 
+def _bindings_failure_with_run_evidence(
+    failure: GatewayFetchResult,
+    run_evidence: List[Dict[str, Any]],
+    run_uncertainties: List[Dict[str, Any]],
+) -> GatewayFetchResult:
+    """Keep already-mapped run evidence when the bindings lookup fails."""
+    detail = failure.source_state.get("detail")
+    uncertainty_detail = "Gateway execution-binding lookup failed."
+    if isinstance(detail, str) and detail:
+        uncertainty_detail = "Gateway execution-binding lookup failed: {}".format(
+            detail
+        )
+    return GatewayFetchResult(
+        source_state=dict(failure.source_state),
+        evidence=list(run_evidence),
+        execution_bindings=[],
+        uncertainties=list(run_uncertainties)
+        + [
+            {
+                "topic": "execution_binding",
+                "state": "missing",
+                "evidence_ids": [],
+                "detail": uncertainty_detail,
+            }
+        ],
+    )
+
+
+def _request_failure_from_exception(
+    exc: BaseException, *, asyncio_timeout: bool = False
+) -> GatewayFetchResult:
+    """Map a transport-layer exception to a fixed safe Gateway failure."""
+    if isinstance(exc, ResponseTooLargeError):
+        logger.warning("Gateway response exceeded configured byte limit")
+        return _failure(
+            "failed", "Gateway response exceeded the configured size limit."
+        )
+    if isinstance(exc, httpx.TimeoutException) or (
+        asyncio_timeout and isinstance(exc, asyncio.TimeoutError)
+    ):
+        logger.warning("Gateway request timed out")
+        return _failure("timed_out", "Gateway request timed out.")
+    if isinstance(exc, httpx.RequestError):
+        logger.warning("Gateway request failed before a response was received")
+        return _failure("unavailable", "Gateway could not be reached.")
+    logger.warning("Gateway request failed unexpectedly")
+    return _failure("failed", "Gateway request failed.")
+
+
 def valid_token(token: Any) -> bool:
     # Bearer tokens must be non-empty visible ASCII without control characters.
     return (
@@ -511,6 +560,111 @@ def _map_bindings_payload(
     return evidence, execution_bindings, uncertainties
 
 
+def _assemble_fetch_result(
+    run_evidence: List[Dict[str, Any]],
+    run_uncertainties: List[Dict[str, Any]],
+    bindings_evidence: List[Dict[str, Any]],
+    execution_bindings: List[Dict[str, Any]],
+    bindings_uncertainties: List[Dict[str, Any]],
+) -> GatewayFetchResult:
+    return GatewayFetchResult(
+        source_state={"source": "gateway", "status": "answered_with_match"},
+        evidence=list(run_evidence) + list(bindings_evidence),
+        execution_bindings=list(execution_bindings),
+        uncertainties=list(run_uncertainties) + list(bindings_uncertainties),
+    )
+
+
+class _GatewayFetchState:
+    """Shared sync/async Gateway fetch sequence and result assembly."""
+
+    def __init__(
+        self,
+        client: "GatewayClient",
+        afk_run_id: str,
+        budget: Optional[RequestBudget],
+    ) -> None:
+        self._client = client
+        self._afk_run_id = afk_run_id
+        self._budget = budget
+        self._base_url: Optional[str] = None
+        self._headers: Optional[Mapping[str, str]] = None
+        self._evidence: List[Dict[str, Any]] = []
+        self._uncertainties: List[Dict[str, Any]] = []
+        self._fallback_time = ""
+
+    def begin(
+        self,
+    ) -> Union[Tuple[str, Mapping[str, str], float], GatewayFetchResult]:
+        base_url, headers, failure, timeout_seconds = self._client._preflight(
+            self._budget
+        )
+        if failure is not None:
+            return failure
+        assert (
+            base_url is not None
+            and headers is not None
+            and timeout_seconds is not None
+        )
+        self._base_url = base_url
+        self._headers = headers
+        return (
+            build_run_url(base_url, self._afk_run_id),
+            headers,
+            timeout_seconds,
+        )
+
+    def after_run_response(
+        self, response: httpx.Response
+    ) -> Union[Tuple[str, Mapping[str, str], float], GatewayFetchResult]:
+        assert self._base_url is not None
+        mapped = self._client._map_run_response(
+            response, self._afk_run_id, self._base_url
+        )
+        if isinstance(mapped, GatewayFetchResult):
+            return mapped
+        self._evidence, self._uncertainties, self._fallback_time = mapped
+        request = self._client._prepare_bindings_request(
+            self._base_url,
+            self._afk_run_id,
+            self._budget,
+            self._evidence,
+            self._uncertainties,
+        )
+        if isinstance(request, GatewayFetchResult):
+            return request
+        assert self._headers is not None
+        url, timeout_seconds = request
+        return url, self._headers, timeout_seconds
+
+    def after_bindings_response(
+        self, response: Union[httpx.Response, GatewayFetchResult]
+    ) -> GatewayFetchResult:
+        assert self._base_url is not None
+        if isinstance(response, GatewayFetchResult):
+            return _bindings_failure_with_run_evidence(
+                response, self._evidence, self._uncertainties
+            )
+        mapped = self._client._map_bindings_response(
+            response,
+            self._afk_run_id,
+            self._base_url,
+            self._fallback_time,
+        )
+        if isinstance(mapped, GatewayFetchResult):
+            return _bindings_failure_with_run_evidence(
+                mapped, self._evidence, self._uncertainties
+            )
+        bindings_evidence, execution_bindings, bindings_uncertainties = mapped
+        return _assemble_fetch_result(
+            self._evidence,
+            self._uncertainties,
+            bindings_evidence,
+            execution_bindings,
+            bindings_uncertainties,
+        )
+
+
 class GatewayClient:
     """HTTP client for read-only Gateway run and execution-binding lookups."""
 
@@ -572,15 +726,20 @@ class GatewayClient:
                 "failed", "Gateway returned a response that was not valid JSON."
             )
 
+    def _http_client_kwargs(self, timeout_seconds: float) -> Dict[str, Any]:
+        return {
+            "transport": self._transport,
+            "timeout": httpx.Timeout(float(timeout_seconds)),
+            "follow_redirects": False,
+            "trust_env": False,
+        }
+
     def _request_sync(
         self, url: str, headers: Mapping[str, str], timeout_seconds: float
     ) -> Union[httpx.Response, GatewayFetchResult]:
         try:
             with httpx.Client(
-                transport=self._transport,
-                timeout=httpx.Timeout(float(timeout_seconds)),
-                follow_redirects=False,
-                trust_env=False,
+                **self._http_client_kwargs(timeout_seconds)
             ) as http_client:
                 with http_client.stream("GET", url, headers=headers) as response:
                     body = (
@@ -591,30 +750,15 @@ class GatewayClient:
                         else b""
                     )
                     return httpx.Response(response.status_code, content=body)
-        except ResponseTooLargeError:
-            logger.warning("Gateway response exceeded configured byte limit")
-            return _failure(
-                "failed", "Gateway response exceeded the configured size limit."
-            )
-        except httpx.TimeoutException:
-            logger.warning("Gateway request timed out")
-            return _failure("timed_out", "Gateway request timed out.")
-        except httpx.RequestError:
-            logger.warning("Gateway request failed before a response was received")
-            return _failure("unavailable", "Gateway could not be reached.")
-        except Exception:
-            logger.warning("Gateway request failed unexpectedly")
-            return _failure("failed", "Gateway request failed.")
+        except Exception as exc:
+            return _request_failure_from_exception(exc)
 
     async def _request_async(
         self, url: str, headers: Mapping[str, str], timeout_seconds: float
     ) -> Union[httpx.Response, GatewayFetchResult]:
         async def _send() -> httpx.Response:
             async with httpx.AsyncClient(
-                transport=self._transport,
-                timeout=httpx.Timeout(float(timeout_seconds)),
-                follow_redirects=False,
-                trust_env=False,
+                **self._http_client_kwargs(timeout_seconds)
             ) as http_client:
                 async with http_client.stream(
                     "GET", url, headers=headers
@@ -630,25 +774,77 @@ class GatewayClient:
 
         try:
             return await asyncio.wait_for(_send(), timeout=timeout_seconds)
-        except ResponseTooLargeError:
-            logger.warning("Gateway response exceeded configured byte limit")
-            return _failure(
-                "failed", "Gateway response exceeded the configured size limit."
-            )
-        except asyncio.TimeoutError:
-            logger.warning("Gateway request timed out")
-            return _failure("timed_out", "Gateway request timed out.")
-        except httpx.TimeoutException:
-            logger.warning("Gateway request timed out")
-            return _failure("timed_out", "Gateway request timed out.")
-        except httpx.RequestError:
-            logger.warning("Gateway request failed before a response was received")
-            return _failure("unavailable", "Gateway could not be reached.")
         except asyncio.CancelledError:
             raise
-        except Exception:
-            logger.warning("Gateway request failed unexpectedly")
-            return _failure("failed", "Gateway request failed.")
+        except Exception as exc:
+            return _request_failure_from_exception(exc, asyncio_timeout=True)
+
+    def _map_run_response(
+        self,
+        response: httpx.Response,
+        afk_run_id: str,
+        base_url: str,
+    ) -> Union[
+        Tuple[List[Dict[str, Any]], List[Dict[str, Any]], str],
+        GatewayFetchResult,
+    ]:
+        payload, failure = self._decode_response(
+            response, not_found_is_no_match=True
+        )
+        if failure is not None:
+            return failure
+        fallback_time = _safe_now(self._now)
+        try:
+            evidence, uncertainties = _map_run_payload(
+                afk_run_id, base_url, payload, fallback_time
+            )
+        except _WireError as exc:
+            return _failure("failed", str(exc))
+        return evidence, uncertainties, fallback_time
+
+    def _map_bindings_response(
+        self,
+        response: httpx.Response,
+        afk_run_id: str,
+        base_url: str,
+        fallback_time: str,
+    ) -> Union[
+        Tuple[
+            List[Dict[str, Any]],
+            List[Dict[str, Any]],
+            List[Dict[str, Any]],
+        ],
+        GatewayFetchResult,
+    ]:
+        payload, failure = self._decode_response(
+            response, not_found_is_no_match=False
+        )
+        if failure is not None:
+            return failure
+        try:
+            return _map_bindings_payload(
+                afk_run_id, base_url, payload, fallback_time
+            )
+        except _WireError as exc:
+            return _failure("failed", str(exc))
+
+    def _prepare_bindings_request(
+        self,
+        base_url: str,
+        afk_run_id: str,
+        budget: Optional[RequestBudget],
+        evidence: List[Dict[str, Any]],
+        uncertainties: List[Dict[str, Any]],
+    ) -> Union[Tuple[str, float], GatewayFetchResult]:
+        timeout_seconds = resolve_timeout(self._timeout_seconds, budget)
+        if timeout_seconds is None:
+            logger.warning("Gateway request skipped: request deadline exceeded")
+            return _bindings_failure_with_run_evidence(
+                _failure("timed_out", "Gateway request timed out."),
+                evidence,
+                uncertainties,
+            )
+        return build_execution_bindings_url(base_url, afk_run_id), timeout_seconds
 
     def _preflight(
         self, budget: Optional[RequestBudget]
@@ -690,119 +886,35 @@ class GatewayClient:
     def fetch_run(
         self, afk_run_id: str, *, budget: Optional[RequestBudget] = None
     ) -> GatewayFetchResult:
-        base_url, headers, failure, timeout_seconds = self._preflight(budget)
-        if failure is not None:
-            return failure
-        assert base_url is not None and headers is not None and timeout_seconds is not None
-
-        response = self._request_sync(
-            build_run_url(base_url, afk_run_id), headers, timeout_seconds
-        )
+        state = _GatewayFetchState(self, afk_run_id, budget)
+        request = state.begin()
+        if isinstance(request, GatewayFetchResult):
+            return request
+        url, headers, timeout_seconds = request
+        response = self._request_sync(url, headers, timeout_seconds)
         if isinstance(response, GatewayFetchResult):
             return response
-        payload, failure = self._decode_response(
-            response, not_found_is_no_match=True
-        )
-        if failure is not None:
-            return failure
-
-        fallback_time = _safe_now(self._now)
-        try:
-            evidence, uncertainties = _map_run_payload(
-                afk_run_id, base_url, payload, fallback_time
-            )
-        except _WireError as exc:
-            return _failure("failed", str(exc))
-
-        timeout_seconds = resolve_timeout(self._timeout_seconds, budget)
-        if timeout_seconds is None:
-            logger.warning("Gateway request skipped: request deadline exceeded")
-            return _failure("timed_out", "Gateway request timed out.")
-
-        response = self._request_sync(
-            build_execution_bindings_url(base_url, afk_run_id),
-            headers,
-            timeout_seconds,
-        )
-        if isinstance(response, GatewayFetchResult):
-            return response
-        payload, failure = self._decode_response(
-            response, not_found_is_no_match=False
-        )
-        if failure is not None:
-            return failure
-        try:
-            bindings_evidence, execution_bindings, bindings_uncertainties = (
-                _map_bindings_payload(
-                    afk_run_id, base_url, payload, fallback_time
-                )
-            )
-        except _WireError as exc:
-            return _failure("failed", str(exc))
-
-        return GatewayFetchResult(
-            source_state={"source": "gateway", "status": "answered_with_match"},
-            evidence=evidence + bindings_evidence,
-            execution_bindings=execution_bindings,
-            uncertainties=uncertainties + bindings_uncertainties,
-        )
+        request = state.after_run_response(response)
+        if isinstance(request, GatewayFetchResult):
+            return request
+        url, headers, timeout_seconds = request
+        response = self._request_sync(url, headers, timeout_seconds)
+        return state.after_bindings_response(response)
 
     async def fetch_run_async(
         self, afk_run_id: str, *, budget: Optional[RequestBudget] = None
     ) -> GatewayFetchResult:
-        base_url, headers, failure, timeout_seconds = self._preflight(budget)
-        if failure is not None:
-            return failure
-        assert base_url is not None and headers is not None and timeout_seconds is not None
-
-        response = await self._request_async(
-            build_run_url(base_url, afk_run_id), headers, timeout_seconds
-        )
+        state = _GatewayFetchState(self, afk_run_id, budget)
+        request = state.begin()
+        if isinstance(request, GatewayFetchResult):
+            return request
+        url, headers, timeout_seconds = request
+        response = await self._request_async(url, headers, timeout_seconds)
         if isinstance(response, GatewayFetchResult):
             return response
-        payload, failure = self._decode_response(
-            response, not_found_is_no_match=True
-        )
-        if failure is not None:
-            return failure
-
-        fallback_time = _safe_now(self._now)
-        try:
-            evidence, uncertainties = _map_run_payload(
-                afk_run_id, base_url, payload, fallback_time
-            )
-        except _WireError as exc:
-            return _failure("failed", str(exc))
-
-        timeout_seconds = resolve_timeout(self._timeout_seconds, budget)
-        if timeout_seconds is None:
-            logger.warning("Gateway request skipped: request deadline exceeded")
-            return _failure("timed_out", "Gateway request timed out.")
-
-        response = await self._request_async(
-            build_execution_bindings_url(base_url, afk_run_id),
-            headers,
-            timeout_seconds,
-        )
-        if isinstance(response, GatewayFetchResult):
-            return response
-        payload, failure = self._decode_response(
-            response, not_found_is_no_match=False
-        )
-        if failure is not None:
-            return failure
-        try:
-            bindings_evidence, execution_bindings, bindings_uncertainties = (
-                _map_bindings_payload(
-                    afk_run_id, base_url, payload, fallback_time
-                )
-            )
-        except _WireError as exc:
-            return _failure("failed", str(exc))
-
-        return GatewayFetchResult(
-            source_state={"source": "gateway", "status": "answered_with_match"},
-            evidence=evidence + bindings_evidence,
-            execution_bindings=execution_bindings,
-            uncertainties=uncertainties + bindings_uncertainties,
-        )
+        request = state.after_run_response(response)
+        if isinstance(request, GatewayFetchResult):
+            return request
+        url, headers, timeout_seconds = request
+        response = await self._request_async(url, headers, timeout_seconds)
+        return state.after_bindings_response(response)

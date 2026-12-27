@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 
 import httpx
 
+from afk_investigator.budget import RequestBudget
 from afk_investigator.gateway import (
     GatewayClient,
     GatewayConfig,
@@ -161,16 +163,6 @@ def test_client_maps_transport_failures_and_malformed_responses_safely():
     def forbidden_handler(request):
         return httpx.Response(403, json={"error": "forbidden"})
 
-    def bad_bindings_shape_handler(request):
-        if "/api/v1/afk/executions/runs/" in request.url.path:
-            return httpx.Response(200, json=ok_envelope({"not": "a list"}))
-        return httpx.Response(200, json=run_detail())
-
-    def bindings_not_found_handler(request):
-        if "/api/v1/afk/executions/runs/" in request.url.path:
-            return httpx.Response(404, json={"status": "error"})
-        return httpx.Response(200, json=run_detail())
-
     def fetch(handler):
         client = GatewayClient(
             config, transport=httpx.MockTransport(handler), now=lambda: FIXED_NOW
@@ -185,8 +177,6 @@ def test_client_maps_transport_failures_and_malformed_responses_safely():
         (wrong_shape_handler, "failed", "Gateway returned an unexpected response shape."),
         (error_envelope_handler, "failed", "Gateway returned an unexpected response shape."),
         (forbidden_handler, "failed", "Gateway refused the request (HTTP 403)."),
-        (bad_bindings_shape_handler, "failed", "Gateway returned an unexpected response shape."),
-        (bindings_not_found_handler, "failed", "Gateway returned HTTP 404."),
     ]
     for handler, status, detail in cases:
         result = fetch(handler)
@@ -199,6 +189,191 @@ def test_client_maps_transport_failures_and_malformed_responses_safely():
         assert result.execution_bindings == []
         assert result.uncertainties == []
         assert TOKEN not in repr(result)
+
+
+def _bindings_failure_handler(bindings_response):
+    def handler(request):
+        if "/api/v1/afk/executions/runs/" in request.url.path:
+            if isinstance(bindings_response, Exception):
+                raise bindings_response
+            return bindings_response
+        return httpx.Response(200, json=run_detail())
+
+    return handler
+
+
+def _fetch_bindings_outcome(handler, client=None):
+    client = client or GatewayClient(
+        GatewayConfig(base_url=BASE, token=TOKEN),
+        transport=httpx.MockTransport(handler),
+        now=lambda: FIXED_NOW,
+    )
+    return client.fetch_run(RUN_ID)
+
+
+def test_client_preserves_run_evidence_when_bindings_lookup_fails():
+    cases = [
+        (
+            _bindings_failure_handler(
+                httpx.Response(200, json=ok_envelope({"not": "a list"}))
+            ),
+            "failed",
+            "Gateway returned an unexpected response shape.",
+        ),
+        (
+            _bindings_failure_handler(httpx.Response(404, json={"status": "error"})),
+            "failed",
+            "Gateway returned HTTP 404.",
+        ),
+        (
+            _bindings_failure_handler(httpx.Response(502, json={"status": "error"})),
+            "failed",
+            "Gateway returned HTTP 502.",
+        ),
+        (
+            _bindings_failure_handler(
+                httpx.Response(
+                    200,
+                    json=ok_envelope([binding("binding-1"), binding("binding-1")]),
+                )
+            ),
+            "failed",
+            "Gateway returned duplicate binding identities.",
+        ),
+        (
+            _bindings_failure_handler(httpx.Response(200, content=b"not-json")),
+            "failed",
+            "Gateway returned a response that was not valid JSON.",
+        ),
+        (
+            _bindings_failure_handler(httpx.ReadTimeout("timed out")),
+            "timed_out",
+            "Gateway request timed out.",
+        ),
+    ]
+    for handler, status, detail in cases:
+        result = _fetch_bindings_outcome(handler)
+        assert result.source_state == {
+            "source": "gateway",
+            "status": status,
+            "detail": detail,
+        }
+        assert [item["evidence_id"] for item in result.evidence] == ["ev-gw-run"]
+        run_evidence = result.evidence[0]
+        assert run_evidence["fact_kind"] == "run_outcome"
+        assert run_evidence["fact_state"] == "established"
+        assert run_evidence["fact_value"] == "merged"
+        assert result.execution_bindings == []
+        assert result.uncertainties == [
+            {
+                "topic": "execution_binding",
+                "state": "missing",
+                "evidence_ids": [],
+                "detail": (
+                    "Gateway execution-binding lookup failed: {}".format(detail)
+                ),
+            }
+        ]
+        assert TOKEN not in repr(result)
+
+
+def test_client_preserves_run_uncertainties_and_marks_missing_bindings_on_failure():
+    def run_missing_outcome(request):
+        if "/api/v1/afk/executions/runs/" in request.url.path:
+            return httpx.Response(502, json={"status": "error"})
+        return httpx.Response(200, json=run_detail(outcome_status=None))
+
+    result = _fetch_bindings_outcome(run_missing_outcome)
+    assert result.source_state == {
+        "source": "gateway",
+        "status": "failed",
+        "detail": "Gateway returned HTTP 502.",
+    }
+    assert [item["evidence_id"] for item in result.evidence] == ["ev-gw-run"]
+    assert result.evidence[0]["fact_state"] == "not_established"
+    assert result.evidence[0]["fact_value"] is None
+    assert result.execution_bindings == []
+    topics = {(item["topic"], item["state"]): item for item in result.uncertainties}
+    assert set(topics) == {
+        ("evidence", "missing"),
+        ("execution_binding", "missing"),
+    }
+    assert topics[("evidence", "missing")]["detail"] == (
+        "Gateway did not report an outcome_status for the AFK run."
+    )
+    binding_uncertainty = topics[("execution_binding", "missing")]
+    assert binding_uncertainty["evidence_ids"] == []
+    assert binding_uncertainty["detail"] == (
+        "Gateway execution-binding lookup failed: Gateway returned HTTP 502."
+    )
+
+
+def test_client_preserves_run_evidence_when_bindings_budget_expires():
+    now = [0.0]
+
+    def handler(request):
+        if "/api/v1/afk/executions/runs/" in request.url.path:
+            raise AssertionError("bindings request must not be sent after deadline")
+        now[0] = 2.0
+        return httpx.Response(200, json=run_detail())
+
+    budget = RequestBudget(1.0, clock=lambda: now[0])
+    client = GatewayClient(
+        GatewayConfig(base_url=BASE, token=TOKEN),
+        transport=httpx.MockTransport(handler),
+        now=lambda: FIXED_NOW,
+    )
+    result = client.fetch_run(RUN_ID, budget=budget)
+    assert result.source_state == {
+        "source": "gateway",
+        "status": "timed_out",
+        "detail": "Gateway request timed out.",
+    }
+    assert [item["evidence_id"] for item in result.evidence] == ["ev-gw-run"]
+    assert result.execution_bindings == []
+    assert result.uncertainties == [
+        {
+            "topic": "execution_binding",
+            "state": "missing",
+            "evidence_ids": [],
+            "detail": (
+                "Gateway execution-binding lookup failed: Gateway request timed out."
+            ),
+        }
+    ]
+
+
+def test_async_client_preserves_run_evidence_when_bindings_lookup_fails():
+    def handler(request):
+        if "/api/v1/afk/executions/runs/" in request.url.path:
+            return httpx.Response(502, json={"status": "error"})
+        return httpx.Response(200, json=run_detail())
+
+    client = GatewayClient(
+        GatewayConfig(base_url=BASE, token=TOKEN),
+        transport=httpx.MockTransport(handler),
+        now=lambda: FIXED_NOW,
+    )
+    result = asyncio.run(client.fetch_run_async(RUN_ID))
+    assert result.source_state == {
+        "source": "gateway",
+        "status": "failed",
+        "detail": "Gateway returned HTTP 502.",
+    }
+    assert [item["evidence_id"] for item in result.evidence] == ["ev-gw-run"]
+    assert result.evidence[0]["fact_value"] == "merged"
+    assert result.execution_bindings == []
+    assert result.uncertainties == [
+        {
+            "topic": "execution_binding",
+            "state": "missing",
+            "evidence_ids": [],
+            "detail": (
+                "Gateway execution-binding lookup failed: Gateway returned HTTP 502."
+            ),
+        }
+    ]
+    assert TOKEN not in repr(result)
 
 
 def test_client_calls_both_canonical_routes_with_get_and_auth_header():
@@ -396,7 +571,7 @@ def test_client_maps_missing_and_unrecognized_outcomes_without_guessing():
     assert TOKEN not in repr(result)
 
 
-def test_client_rejects_wrong_run_identity_duplicate_binding_and_bad_shapes():
+def test_client_rejects_wrong_run_identity_and_duplicate_binding():
     invalid_bindings = [
         [binding("binding-1", afk_run_id="run-other")],
         [binding("binding-1"), binding("binding-1")],
@@ -413,8 +588,11 @@ def test_client_rejects_wrong_run_identity_duplicate_binding_and_bad_shapes():
             "Gateway returned evidence for a different AFK run.",
             "Gateway returned duplicate binding identities.",
         )
-        assert result.evidence == []
+        assert [item["evidence_id"] for item in result.evidence] == ["ev-gw-run"]
         assert result.execution_bindings == []
+        assert [
+            (item["topic"], item["state"]) for item in result.uncertainties
+        ] == [("execution_binding", "missing")]
 
 
 def test_gateway_live_verified_run_maps_bindings_for_jobs_18040_and_18042():

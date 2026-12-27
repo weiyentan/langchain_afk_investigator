@@ -22,7 +22,13 @@ remain out of scope.
 The request and error documents stay on `"schema_version": "1.0"`. Responses
 use `"schema_version": "1.1"` and carry the required versioned `summary`
 field; contract-1.0 response documents remain valid for backward
-compatibility. The authoritative JSON Schemas (Draft 2020-12) are:
+compatibility. The contract-1.0 response schema was extended in place with
+additive, optional fields for issue #34: the `run_outcome` fact kind and the
+optional Gateway execution-binding fields (`stage`, `outcome`,
+`job_template_id`, `external_session_id`, `external_session_ids`,
+`started_at`, `finished_at`, `failure_reason`, `failure_summary`). Existing
+contract-1.0 response documents remain valid. The authoritative JSON Schemas
+(Draft 2020-12) are:
 
 - `src/afk_investigator/schemas/contract-1.0.schema.json`
 - `src/afk_investigator/schemas/contract-1.1.schema.json` (response 1.1)
@@ -341,7 +347,9 @@ unsupported versions are rejected.
   state, mismatched run identity, missing error code, a conflicting evidence
   response falsely claiming `no_failure_detected`, and contract-1.1 summaries
   with unknown citations or a confirmed hypothesis.
-- `scripts/generate_fixtures.py` — deterministic fixture generator.
+- `scripts/generate_fixtures.py` — deterministic fixture generator. Response
+  fixtures use the canonical `run_outcome` fact kind; legacy `run_status`
+  acceptance remains covered by a dedicated backward-compatibility test.
 - `tests/test_contract.py` — covers every category/action, unknown and
   insufficient paths, conflicts/ambiguity/unsupported input, source-failure
   distinctions, failure-stage derivation, order-independent repeatability,

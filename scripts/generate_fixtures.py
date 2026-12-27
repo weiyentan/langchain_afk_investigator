@@ -97,8 +97,8 @@ def build_documents():
             evidence(
                 "ev-gw-run",
                 "gateway",
-                "run_status",
-                "succeeded",
+                "run_outcome",
+                "merged",
                 link="https://gateway.example.invalid/api/v1/afk/runs/{}".format(RUN_ID),
             ),
             evidence(
@@ -120,8 +120,8 @@ def build_documents():
             evidence(
                 "ev-gw-run",
                 "gateway",
-                "run_status",
-                "succeeded",
+                "run_outcome",
+                "merged",
                 link="https://gateway.example.invalid/api/v1/afk/runs/{}".format(RUN_ID),
             ),
             evidence(
@@ -173,8 +173,8 @@ def build_documents():
             evidence(
                 "ev-gw-run",
                 "gateway",
-                "run_status",
-                "running",
+                "run_outcome",
+                "open",
                 link="https://gateway.example.invalid/api/v1/afk/runs/{}".format(RUN_ID),
             ),
             evidence(
@@ -196,8 +196,8 @@ def build_documents():
             evidence(
                 "ev-gw-run",
                 "gateway",
-                "run_status",
-                "succeeded",
+                "run_outcome",
+                "merged",
                 link="https://gateway.example.invalid/api/v1/afk/runs/{}".format(RUN_ID),
             )
         ],
@@ -214,8 +214,8 @@ def build_documents():
             evidence(
                 "ev-gw-run",
                 "gateway",
-                "run_status",
-                "succeeded",
+                "run_outcome",
+                "merged",
                 link="https://gateway.example.invalid/api/v1/afk/runs/{}".format(RUN_ID),
             )
         ],

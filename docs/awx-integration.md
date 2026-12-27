@@ -133,10 +133,17 @@ Accept: application/json
 - Bound job IDs are normalized to non-empty strings (numeric AWX job IDs are
   accepted), de-duplicated and capped at `MAX_JOB_RECORDS` (`50`) before any
   AWX request. More bound jobs fail closed as `failed` with an
-  incomplete-evidence detail.
-- If Gateway exposes no bound AWX job IDs (including when Gateway failed,
-  timed out or returned no execution bindings), AWX makes no HTTP request and
-  reports `answered_no_match`.
+  incomplete-evidence detail and an explicit `missing` `execution_binding`
+  uncertainty. The graph performs the same `MAX_JOB_RECORDS` check before
+  handing Gateway bindings to the AWX client, so an oversized binding list is
+  never queried and the whole AWX source fails closed rather than truncating.
+- If Gateway answered without exposing any bound AWX job IDs (including a
+  Gateway no-match, or an `answered_with_match` Gateway result with empty
+  execution bindings), AWX makes no HTTP request and reports
+  `answered_no_match`. If the Gateway lookup failed, was unavailable or
+  timed out, AWX is not queried and reports the same
+  `failed`/`unavailable`/`timed_out` source state with a fixed detail that the
+  lookup was skipped because the Gateway prerequisite failed.
 - Redirect responses are not followed and environment proxies are ignored, so
   the bearer token cannot be forwarded to another location.
 - When a page response contains a non-null `next` link, it must be an absolute
@@ -364,6 +371,10 @@ bindings are never guessed or reassigned:
 - Returned job ID not present in Gateway bindings → ignored, never attached;
   watcher jobs carrying `afk_run_id` in `extra_vars` are not execution
   bindings.
+- Gateway-bound job ID absent from the AWX `results` response while another
+  bound job declares the requested run → `missing` `execution_binding`
+  uncertainty with no attached evidence/binding, so the absent bound job fails
+  closed through the deterministic uncertainty rules.
 - Missing/blank `extra_vars.afk_run_id` → `missing` uncertainty, no attached
   evidence/binding.
 - Different `extra_vars.afk_run_id` → ignored, never attached to the
@@ -380,21 +391,28 @@ timestamp. A failed execution remains failed even when another later execution
 succeeds, so combined failure evidence maps to `failure_detected` /
 `inspect_failure`.
 
-When Gateway exposes no bound AWX job IDs, when AWX returns no bound job with
-matching `extra_vars.afk_run_id` (empty `results`, HTTP 404, or only foreign or
-unrequested jobs), AWX reports `source_states[].status: answered_no_match`.
-The Gateway evidence remains in the response, and the existing deterministic
-rules select `insufficient_evidence` / `collect_missing_evidence`
-(`source.no_match`) when no failure is known; a known failed execution still
-takes priority (`failure_detected`). A no-match is never reported as
-`no_failure_detected`.
+When Gateway answered without exposing any bound AWX job IDs (including a
+Gateway no-match or empty execution bindings), or when AWX returns no bound job
+with matching `extra_vars.afk_run_id` (empty `results`, HTTP 404, or only
+foreign or unrequested jobs), AWX reports
+`source_states[].status: answered_no_match`. When the Gateway prerequisite
+lookup failed, was unavailable or timed out (whether the run-detail or
+execution-binding request failed), AWX is not queried and reports the
+corresponding `failed`/`unavailable`/`timed_out` source state with a fixed
+prerequisite-failure detail instead of `answered_no_match`. The Gateway
+evidence remains in the response, and the
+existing deterministic rules select `insufficient_evidence` /
+`collect_missing_evidence` (`source.no_match`) when no failure is known; a
+known failed execution still takes priority (`failure_detected`). A no-match
+is never reported as `no_failure_detected`.
 
 ## HTTP and source-state handling
 
 | AWX result | AWX source state | Notes |
 | --- | --- | --- |
-| 200 with at least one Gateway-bound job declaring the requested run | `answered_with_match` | Evidence/bindings/uncertainties mapped as above; missing/ambiguous outcome or binding details still surface via uncertainties. |
-| Gateway exposes no bound AWX job IDs | `answered_no_match` | No AWX request is issued; detail says no matching job evidence. |
+| 200 with at least one Gateway-bound job declaring the requested run | `answered_with_match` | Evidence/bindings/uncertainties mapped as above; missing/ambiguous outcome or binding details still surface via uncertainties, including a `missing` `execution_binding` uncertainty for each bound job absent from AWX `results` (fail-closed). |
+| Gateway answered without bound AWX job IDs (including Gateway `answered_no_match`, or Gateway `answered_with_match` with empty execution bindings) | `answered_no_match` | No AWX request is issued; detail says no matching job evidence. |
+| Gateway prerequisite `failed`, `unavailable` or `timed_out` | Same status propagated | No AWX request is issued; detail says the AWX lookup was skipped because the Gateway lookup failed, was unavailable or timed out. |
 | 200 with empty `results`, no matching bound job, or only foreign/unrequested jobs | `answered_no_match` | No AWX evidence attached; detail says no matching job evidence. |
 | 404 | `answered_no_match` | Detail reports HTTP 404; no raw body. |
 | 401 | `failed` | Detail says AWX rejected the configured credentials (HTTP 401); no secret echoed. |
@@ -405,7 +423,7 @@ takes priority (`failure_detected`). A no-match is never reported as
 | Missing/invalid config | `failed` | No request is made; base URL or credentials missing/invalid. |
 | 200 with invalid JSON, malformed shape, malformed `extra_vars`, duplicate IDs or wrong field types | `failed` | Generic detail; raw response/exception text is never exposed. |
 | Unsafe, malformed, repeated or bound-filter-changing `next` link | `failed` | Rejected before sending credentials to the link; fixed detail, link never echoed. |
-| Page/record/bound-job cap exceeded or final `count` larger than retrieved records | `failed` | Incomplete-evidence detail; no partial page evidence reported as healthy. |
+| Page/record/bound-job cap exceeded or final `count` larger than retrieved records | `failed` | Incomplete-evidence detail; no partial page evidence reported as healthy. A bound-job cap failure also emits a `missing` `execution_binding` uncertainty. |
 
 Baseline and supplemental inspection response bodies are streamed and capped
 at a finite limit configured by `AFK_AWX_MAX_RESPONSE_BYTES` (default 1 MiB,

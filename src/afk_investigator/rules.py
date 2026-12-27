@@ -60,6 +60,15 @@ ALLOWED_FACT_VALUES = {
 }
 SUCCESS_STATUS_VALUES = frozenset(("succeeded", "merged"))
 IN_PROGRESS_STATUS_VALUES = frozenset(("running", "pending", "open"))
+# Gateway exposes coarse execution outcomes while AWX exposes detailed job
+# statuses for the same execution. Compatible execution_status values share a
+# conflict-grouping class so cross-source observations do not fail closed.
+COMPATIBLE_EXECUTION_STATUS_CLASSES: Dict[str, str] = {
+    "running": "in_progress",
+    "pending": "in_progress",
+    "failed": "terminal_failure",
+    "timed_out": "terminal_failure",
+}
 KNOWN_BINDING_STATUSES = frozenset(
     ("established", "missing", "unknown", "conflicting", "ambiguous")
 )
@@ -90,6 +99,12 @@ def _sorted_ids(values: Iterable[Any]) -> List[str]:
         if _non_empty_str(value):
             ids.add(value)
     return sorted(ids)
+
+
+def _compatible_fact_group_value(fact_kind: Any, fact_value: Any) -> Any:
+    if fact_kind == "execution_status" and isinstance(fact_value, str):
+        return COMPATIBLE_EXECUTION_STATUS_CLASSES.get(fact_value, fact_value)
+    return fact_value
 
 
 @dataclass
@@ -213,7 +228,7 @@ def _build_context(
 
         # Established fact.
         fact_groups.setdefault((run_id or "", execution_id, fact_kind), {}).setdefault(
-            fact_value, set()
+            _compatible_fact_group_value(fact_kind, fact_value), set()
         ).add(evidence_id)
         if fact_kind in ("run_status", "run_outcome", "execution_status"):
             ctx.status_values.add(fact_value)
@@ -233,11 +248,23 @@ def _build_context(
         elif fact_kind == "failure_stage":
             ctx.failure_stage_values.setdefault(fact_value, set()).add(evidence_id)
 
-    for group in fact_groups.values():
+    for (_, _, fact_kind), group in fact_groups.items():
         if len(group) > 1:
             ctx.has_conflict = True
             for ids in group.values():
                 ctx.conflict_ids.update(ids)
+            continue
+        if fact_kind == "execution_status":
+            terminal_failure_ids = group.get(
+                COMPATIBLE_EXECUTION_STATUS_CLASSES["timed_out"]
+            )
+            if terminal_failure_ids and terminal_failure_ids & ctx.timed_out_ids:
+                # Gateway's coarse `failed` outcome and AWX's specific
+                # `timed_out` job status are compatible terminal-failure
+                # observations of the same execution; the timeout
+                # classification applies to the whole compatible group.
+                ctx.failed_execution_ids.difference_update(terminal_failure_ids)
+                ctx.timed_out_ids.update(terminal_failure_ids)
 
     distinct_non_none_stages = [
         value for value in ctx.failure_stage_values.keys() if value != "none"

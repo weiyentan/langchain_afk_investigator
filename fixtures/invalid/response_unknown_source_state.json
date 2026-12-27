@@ -11,9 +11,9 @@
         "execution_id": null
       },
       "observed_at": "2026-12-18T03:37:00Z",
-      "fact_kind": "run_status",
+      "fact_kind": "run_outcome",
       "fact_state": "established",
-      "fact_value": "succeeded"
+      "fact_value": "merged"
     },
     {
       "evidence_id": "ev-awx-exec-1",

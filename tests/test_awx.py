@@ -321,6 +321,34 @@ def test_awx_client_maps_multiple_executions_sessions_from_gateway_bindings():
     assert result.uncertainties == []
 
 
+def test_awx_client_reports_missing_bound_job_when_awx_returns_subset():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=page_payload([job_record("job-101")]))
+
+    bindings = [
+        make_binding("job-101", binding_id="exec-1"),
+        make_binding("job-102", binding_id="exec-2"),
+    ]
+    result = fetch(handler, bindings=bindings)
+
+    assert result.source_state == {"source": "awx", "status": "answered_with_match"}
+    assert len(result.evidence) == 1
+    assert result.evidence[0]["evidence_id"] == "ev-awx-job-job-101"
+    assert len(result.execution_bindings) == 1
+    assert result.execution_bindings[0]["binding_id"] == "awx-binding-job-101"
+    assert result.uncertainties == [
+        {
+            "topic": "execution_binding",
+            "state": "missing",
+            "evidence_ids": [],
+            "detail": (
+                "AWX did not return bound job job-102; "
+                "binding was not established."
+            ),
+        }
+    ]
+
+
 def test_awx_client_resolves_gateway_external_session_ids_for_session_binding():
     bindings = [
         make_binding(
@@ -507,6 +535,72 @@ def test_awx_client_requires_gateway_bindings_and_ignores_unbound_jobs():
         }
     ]
     assert ambiguous_bindings == []
+
+
+def test_awx_client_fails_closed_on_malformed_gateway_bindings():
+    malformed_bindings = [
+        {"job_id": "job-101"},
+        ["not-a-binding"],
+        [make_binding("job-101", session_id=123)],
+        [make_binding("job-101", external_session_id=123)],
+        [make_binding("job-101", external_session_ids="session-1")],
+        [make_binding("job-101", external_session_ids=[123])],
+    ]
+    for bad_bindings in malformed_bindings:
+        calls: List[httpx.Request] = []
+
+        def handler(
+            request: httpx.Request, calls: List[httpx.Request] = calls
+        ) -> httpx.Response:
+            calls.append(request)
+            return httpx.Response(200, json=fixture("jobs_success.json"))
+
+        result = fetch(handler, bindings=bad_bindings)
+        assert result.source_state == {
+            "source": "awx",
+            "status": "failed",
+            "detail": "AWX returned an unexpected response shape.",
+        }
+        assert result.evidence == []
+        assert result.execution_bindings == []
+        assert result.uncertainties == []
+        assert calls == []
+
+
+def test_awx_client_reports_conflicting_gateway_bindings_and_fails_closed():
+    calls: List[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(200, json=fixture("jobs_success.json"))
+
+    bindings = [
+        make_binding("job-101", binding_id="exec-1", session_id="session-101"),
+        make_binding("job-101", binding_id="exec-2", session_id="session-102"),
+    ]
+    result = fetch(handler, bindings=bindings)
+
+    assert result.source_state == {
+        "source": "awx",
+        "status": "answered_with_match",
+    }
+    assert len(calls) == 1
+    assert calls[0].url.params["id__in"] == "job-101"
+    assert len(result.evidence) == 1
+    assert len(result.execution_bindings) == 1
+    assert result.execution_bindings[0]["execution_id"] == "exec-1"
+    assert result.execution_bindings[0]["session_id"] == "session-101"
+    assert result.uncertainties == [
+        {
+            "topic": "execution_binding",
+            "state": "conflicting",
+            "evidence_ids": [],
+            "detail": (
+                "Gateway returned conflicting execution bindings for "
+                "AWX job job-101."
+            ),
+        }
+    ]
 
 
 def test_awx_client_ignores_watcher_jobs_and_maps_only_gateway_bound_live_jobs():
@@ -917,6 +1011,18 @@ def test_awx_client_bounds_bound_job_count_before_any_request():
     assert result.source_state["status"] == "failed"
     assert "incomplete" in result.source_state["detail"]
     assert result.evidence == []
+    assert result.execution_bindings == []
+    assert result.uncertainties == [
+        {
+            "topic": "execution_binding",
+            "state": "missing",
+            "evidence_ids": [],
+            "detail": (
+                "Gateway returned more than {} bound AWX job bindings; "
+                "bindings beyond the limit were not queried."
+            ).format(MAX_JOB_RECORDS),
+        }
+    ]
     assert calls == []
 
 

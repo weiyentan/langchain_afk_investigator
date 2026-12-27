@@ -324,7 +324,7 @@ def test_no_awx_match_does_not_hide_known_failure_recovery():
         assert body["source_states"][1]["status"] == "answered_no_match"
 
 
-def test_conflicting_awx_binding_fails_closed_to_manual_review():
+def test_gateway_and_awx_conflicting_execution_status_fails_closed_to_manual_review():
     with StubSource(gateway_responder("run_success.json")) as gw:
         with StubSource(
             lambda r: (200, fixture(AWX_FIXTURES, "jobs_conflicting_binding.json"))

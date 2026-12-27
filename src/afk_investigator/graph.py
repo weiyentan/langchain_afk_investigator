@@ -27,7 +27,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
 from langgraph.graph import END, StateGraph
 
-from .awx import AwxFetchResult
+from .awx import AwxFetchResult, bound_job_cap_failure
 from .budget import (
     DEFAULT_GRAPH_DEADLINE_SECONDS,
     RequestBudget,
@@ -768,6 +768,28 @@ def _unexpected_failure_result(source: str) -> Any:
     return AwxFetchResult(source_state=source_state)
 
 
+_GATEWAY_PREREQUISITE_FAILURE_REASONS = {
+    "failed": "failed",
+    "unavailable": "was unavailable",
+    "timed_out": "timed out",
+}
+
+
+def _gateway_prerequisite_failure_awx_result(status: str) -> AwxFetchResult:
+    normalized = (
+        status if status in _GATEWAY_PREREQUISITE_FAILURE_REASONS else "failed"
+    )
+    return AwxFetchResult(
+        source_state={
+            "source": "awx",
+            "status": normalized,
+            "detail": (
+                "AWX lookup skipped because the Gateway lookup {}."
+            ).format(_GATEWAY_PREREQUISITE_FAILURE_REASONS[normalized]),
+        }
+    )
+
+
 def _accepts_keyword(func: Any, name: str) -> bool:
     try:
         signature = inspect.signature(func)
@@ -1239,22 +1261,40 @@ class GraphInvestigator:
         if self._awx_client is not None:
             # AWX job IDs are resolved from the canonical Gateway execution
             # bindings, so AWX collection depends on the Gateway result.
+            gateway_state = self._result_parts(
+                "gateway", results.get("gateway")
+            )[0]
+            gateway_status = gateway_state.get("status")
             raw_bindings = getattr(results.get("gateway"), "execution_bindings", [])
             gateway_bindings = (
                 copy.deepcopy(raw_bindings)
                 if isinstance(raw_bindings, list)
                 else []
             )
-            remaining = self._remaining(state)
-            if remaining <= 0.0:
-                results["awx"] = _timeout_result("awx")
-            else:
-                results["awx"] = await self._fetch_source(
-                    "awx",
-                    self._awx_client,
-                    state,
-                    bindings=gateway_bindings,
+            if gateway_status in ("failed", "unavailable", "timed_out"):
+                # AWX was never queried because its Gateway prerequisite
+                # failed; do not report an unqueried source as no-match.
+                results["awx"] = _gateway_prerequisite_failure_awx_result(
+                    gateway_status
                 )
+            else:
+                remaining = self._remaining(state)
+                if remaining <= 0.0:
+                    results["awx"] = _timeout_result("awx")
+                else:
+                    cap_failure = bound_job_cap_failure(gateway_bindings)
+                    if cap_failure is not None:
+                        # Gateway bound more AWX jobs than the AWX lookup
+                        # accepts; fail closed before hand-off using the same
+                        # MAX_JOB_RECORDS limit.
+                        results["awx"] = cap_failure
+                    else:
+                        results["awx"] = await self._fetch_source(
+                            "awx",
+                            self._awx_client,
+                            state,
+                            bindings=gateway_bindings,
+                        )
 
         evidence: List[Dict[str, Any]] = []
         bindings: List[Dict[str, Any]] = []

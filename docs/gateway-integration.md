@@ -153,7 +153,14 @@ Accept: application/json
 
 - Both endpoints are `GET`-only reads; there is no code path for writes,
   launches, cancels or mutations. The bindings request is skipped when the
-  run-detail request fails or returns no match.
+  run-detail request fails or returns no match. When the run-detail request
+  succeeds but the bindings lookup fails (transport error, non-200 response,
+  invalid JSON or shape, duplicate/wrong-identity bindings, oversized response
+  or deadline expiry), the mapped run evidence and run uncertainties are
+  retained, `execution_bindings` stays empty, and a `missing`
+  `execution_binding` uncertainty records the binding lookup failure. The
+  Gateway source state still reports the failure status/detail, so
+  deterministic rules fail closed (`source.unavailable`).
 - `afk_run_id` is percent-encoded as a single path segment (including `/` and
   dots) to avoid path traversal or dot-segment normalization.
 - Redirects are not followed and environment proxies are ignored, so the
@@ -262,6 +269,11 @@ Execution bindings `GET /api/v1/afk/executions/runs/{afk_run_id}` returns
   into the run identity. For Gateway bindings the canonical `binding_id` is
   used as `execution_id` and each binding yields its own
   `ev-gw-execution-<binding_id>` evidence item.
+- The Gateway client maps every returned binding. When more than
+  `MAX_JOB_RECORDS` (`50`) unique AWX jobs are bound, the graph fails the AWX
+  lookup closed before dispatch using the same limit as the AWX client
+  (`docs/awx-integration.md`), emitting a `missing` `execution_binding`
+  uncertainty instead of truncating bindings silently.
 
 Recorded fixtures live in `tests/fixtures/gateway/` (run detail and execution
 bindings envelopes for success, failure with recovery execution, multi-session
@@ -312,14 +324,14 @@ decision, typically `insufficient_evidence` / `collect_missing_evidence`):
 | --- | --- | --- |
 | 200 mapped (run detail + bindings) | `answered_with_match` | Evidence/bindings/uncertainties as above. |
 | 404 on run detail | `answered_no_match` | No evidence; `source.no_match` rule; bindings request is skipped. |
-| 404 on execution bindings | `failed` | The run matched but bindings did not; generic `HTTP 404` detail. |
+| 404 on execution bindings | `failed` | The run matched but bindings did not; generic `HTTP 404` detail. Run evidence/uncertainties are retained with a `missing` `execution_binding` uncertainty. |
 | 401 | `failed` | Detail says credentials were rejected (HTTP 401); no secret echoed. |
 | 403 | `failed` | Detail says Gateway refused the request (HTTP 403). |
 | Other non-200 (including 5xx/3xx) | `failed` | Detail reports only the HTTP status code; response body ignored. |
 | Network error before response | `unavailable` | Generic detail; no exception text. |
 | Timeout | `timed_out` | Generic detail. |
 | Missing/invalid config | `failed` | No request is made; detail says base URL or credentials are missing/invalid. |
-| 200 with invalid JSON, error envelope, malformed shape, duplicate ids or wrong run identity | `failed` | Generic detail; raw response/exception text is never exposed. |
+| 200 with invalid JSON, error envelope, malformed shape, duplicate ids or wrong run identity | `failed` | Generic detail; raw response/exception text is never exposed. If the failure occurs on the bindings endpoint after the run matched, mapped run evidence/uncertainties are retained with a `missing` `execution_binding` uncertainty. |
 
 Response bodies are streamed and capped at a finite limit configured by
 `AFK_GATEWAY_MAX_RESPONSE_BYTES` (default 1 MiB, 1048576 bytes) or

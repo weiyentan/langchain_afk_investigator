@@ -502,26 +502,59 @@ def _binding_session_id(
     return True, None
 
 
-def _extract_bound_jobs(
+def _binding_job_id(binding: Mapping[str, Any]) -> Optional[str]:
+    raw_job_id = binding.get("job_id")
+    if raw_job_id is None:
+        awx_job = binding.get("awx_job")
+        if isinstance(awx_job, dict):
+            raw_job_id = awx_job.get("job_id")
+    return _normalize_job_id(raw_job_id)
+
+
+def _bound_job_cap_uncertainty() -> Dict[str, Any]:
+    return {
+        "topic": "execution_binding",
+        "state": "missing",
+        "evidence_ids": [],
+        "detail": (
+            "Gateway returned more than {} bound AWX job bindings; "
+            "bindings beyond the limit were not queried."
+        ).format(MAX_JOB_RECORDS),
+    }
+
+
+def _bound_job_cap_result() -> AwxFetchResult:
+    return AwxFetchResult(
+        source_state={
+            "source": "awx",
+            "status": "failed",
+            "detail": _BOUND_JOB_CAP_DETAIL,
+        },
+        uncertainties=[_bound_job_cap_uncertainty()],
+    )
+
+
+def _scan_bound_jobs(
     bindings: Any,
-) -> Tuple[List[_BoundJob], List[Dict[str, Any]], Optional[AwxFetchResult]]:
-    """Resolve unique AWX job bindings from Gateway execution bindings."""
+) -> Tuple[List[_BoundJob], List[Dict[str, Any]], Optional[str]]:
+    """Normalize, validate, de-duplicate and cap Gateway execution bindings.
+
+    Returns the accepted bound jobs in order, binding uncertainties found
+    while normalizing, and a failure marker (``"malformed"`` or ``"cap"``)
+    when the bindings must fail closed. Both the graph pre-flight check and
+    the AWX client use this single implementation of the bound-job rules.
+    """
     if bindings is None:
         return [], [], None
     if not isinstance(bindings, list):
-        return [], [], _failure("failed", _SHAPE_ERROR_DETAIL)
+        return [], [], "malformed"
     bound: List[_BoundJob] = []
     by_job_id: Dict[str, _BoundJob] = {}
     uncertainties: List[Dict[str, Any]] = []
     for binding in bindings:
         if not isinstance(binding, dict):
-            return [], [], _failure("failed", _SHAPE_ERROR_DETAIL)
-        raw_job_id = binding.get("job_id")
-        if raw_job_id is None:
-            awx_job = binding.get("awx_job")
-            if isinstance(awx_job, dict):
-                raw_job_id = awx_job.get("job_id")
-        job_id = _normalize_job_id(raw_job_id)
+            return [], [], "malformed"
+        job_id = _binding_job_id(binding)
         if job_id is None:
             continue
         raw_execution_id = binding.get("binding_id")
@@ -542,7 +575,7 @@ def _extract_bound_jobs(
             continue
         ok_session, session_id = _binding_session_id(binding)
         if not ok_session:
-            return [], [], _failure("failed", _SHAPE_ERROR_DETAIL)
+            return [], [], "malformed"
         candidate = _BoundJob(
             job_id=job_id,
             execution_id=raw_execution_id,
@@ -565,9 +598,36 @@ def _extract_bound_jobs(
             )
             continue
         if len(bound) >= MAX_JOB_RECORDS:
-            return [], [], _failure("failed", _BOUND_JOB_CAP_DETAIL)
+            return [], [_bound_job_cap_uncertainty()], "cap"
         by_job_id[job_id] = candidate
         bound.append(candidate)
+    return bound, uncertainties, None
+
+
+def bound_job_cap_failure(bindings: Any) -> Optional[AwxFetchResult]:
+    """Fail closed before AWX dispatch when bindings exceed MAX_JOB_RECORDS.
+
+    Uses the same bound-job normalization, validation and de-duplication as
+    ``_extract_bound_jobs`` so the graph can reject oversized Gateway binding
+    lists using the same limit as the AWX client. Malformed or ambiguous
+    bindings return ``None`` and are left to the AWX client's normal
+    fail-closed handling.
+    """
+    _, _, failure = _scan_bound_jobs(bindings)
+    if failure == "cap":
+        return _bound_job_cap_result()
+    return None
+
+
+def _extract_bound_jobs(
+    bindings: Any,
+) -> Tuple[List[_BoundJob], List[Dict[str, Any]], Optional[AwxFetchResult]]:
+    """Resolve unique AWX job bindings from Gateway execution bindings."""
+    bound, uncertainties, failure = _scan_bound_jobs(bindings)
+    if failure == "malformed":
+        return [], [], _failure("failed", _SHAPE_ERROR_DETAIL)
+    if failure == "cap":
+        return [], uncertainties, _failure("failed", _BOUND_JOB_CAP_DETAIL)
     return bound, uncertainties, None
 
 
@@ -627,6 +687,7 @@ def _map_wire_results(
     execution_bindings: List[Dict[str, Any]] = []
     uncertainties: List[Dict[str, Any]] = []
     saw_run_match = False
+    mapped_job_ids: Set[str] = set()
 
     for item in results:
         job_id = _normalize_job_id(item.get("id"))
@@ -636,6 +697,7 @@ def _map_wire_results(
             # Only AWX jobs bound by Gateway are execution evidence; watcher or
             # otherwise unrequested jobs are never converted into bindings.
             continue
+        mapped_job_ids.add(job_id)
         extra_vars, parse_error = _parse_extra_vars(item)
         if parse_error is not None:
             return _failure("failed", parse_error)
@@ -710,6 +772,18 @@ def _map_wire_results(
             )
 
     if saw_run_match:
+        for missing_job_id in sorted(set(bound_jobs) - mapped_job_ids):
+            uncertainties.append(
+                {
+                    "topic": "execution_binding",
+                    "state": "missing",
+                    "evidence_ids": [],
+                    "detail": (
+                        "AWX did not return bound job {}; "
+                        "binding was not established."
+                    ).format(missing_job_id),
+                }
+            )
         source_state: Dict[str, Any] = {
             "source": "awx",
             "status": "answered_with_match",
@@ -877,6 +951,10 @@ class AwxClient:
             bindings
         )
         if lookup_failure is not None:
+            if lookup_uncertainties:
+                lookup_failure.uncertainties = list(
+                    lookup_uncertainties
+                ) + list(lookup_failure.uncertainties)
             return lookup_failure
         bound_by_id = {item.job_id: item for item in bound_jobs}
         if not bound_jobs:
@@ -996,6 +1074,10 @@ class AwxClient:
             bindings
         )
         if lookup_failure is not None:
+            if lookup_uncertainties:
+                lookup_failure.uncertainties = list(
+                    lookup_uncertainties
+                ) + list(lookup_failure.uncertainties)
             return lookup_failure
         bound_by_id = {item.job_id: item for item in bound_jobs}
         if not bound_jobs:
