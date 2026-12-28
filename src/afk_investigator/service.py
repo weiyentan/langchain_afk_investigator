@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import inspect
 import logging
 import threading
 from dataclasses import dataclass
@@ -16,6 +17,11 @@ from .budget import (
     deadline_seconds_from_env,
     graph_deadline_seconds_from_env,
     normalize_deadline_seconds,
+)
+from .diagnostics import (
+    emit_provider_diagnostic,
+    ensure_correlation_id,
+    new_correlation_id,
 )
 from .explanations import ExplanationGenerator, fallback_explanation
 from .gateway import GatewayClient
@@ -311,9 +317,37 @@ class InvestigationService:
         chosen_clock = clock if clock is not None else self._monotonic_clock
         return RequestBudget(seconds, clock=chosen_clock)
 
+    async def _generate_explanation(
+        self,
+        generator: Any,
+        response: Dict[str, Any],
+        *,
+        budget: RequestBudget,
+        correlation_id: str,
+    ) -> Any:
+        generate = generator.generate
+        try:
+            parameters = inspect.signature(generate).parameters
+        except (TypeError, ValueError):
+            return await generate(response, budget=budget)
+        accepts_correlation = "correlation_id" in parameters or any(
+            parameter.kind is inspect.Parameter.VAR_KEYWORD
+            for parameter in parameters.values()
+        )
+        if accepts_correlation:
+            return await generate(
+                response, budget=budget, correlation_id=correlation_id
+            )
+        return await generate(response, budget=budget)
+
     async def _attach_explanation(
-        self, response: Dict[str, Any], budget: RequestBudget
+        self,
+        response: Dict[str, Any],
+        budget: RequestBudget,
+        *,
+        correlation_id: Optional[str] = None,
     ) -> None:
+        correlation_id = ensure_correlation_id(correlation_id)
         generator = self._explanation_generator
         deterministic_snapshot = {
             key: copy.deepcopy(value)
@@ -321,15 +355,32 @@ class InvestigationService:
             if key != "explanation"
         }
         if generator is None:
+            emit_provider_diagnostic(
+                correlation_id=correlation_id,
+                operation="explanation",
+                provider=None,
+                outcome="skipped",
+                failure_category="not_configured",
+            )
             proposal = fallback_explanation("unknown", "not_configured")
         else:
             try:
-                proposal = await generator.generate(
-                    copy.deepcopy(response), budget=budget
+                proposal = await self._generate_explanation(
+                    generator,
+                    copy.deepcopy(response),
+                    budget=budget,
+                    correlation_id=correlation_id,
                 )
             except asyncio.CancelledError:
                 raise
             except Exception:
+                emit_provider_diagnostic(
+                    correlation_id=correlation_id,
+                    operation="explanation",
+                    provider=None,
+                    outcome="failed",
+                    failure_category="unexpected_error",
+                )
                 logger.warning("Explanation generation failed unexpectedly")
                 proposal = fallback_explanation("failed", "unexpected_error")
         if not isinstance(proposal, dict):
@@ -361,6 +412,7 @@ class InvestigationService:
         self, afk_run_id: str, *, budget: Optional[RequestBudget] = None
     ) -> InvestigationContext:
         active_budget = budget if budget is not None else self.create_budget()
+        correlation_id = new_correlation_id()
         evidence: List[Dict[str, Any]] = []
         bindings: List[Dict[str, Any]] = []
         source_states: List[Dict[str, Any]] = []
@@ -377,6 +429,7 @@ class InvestigationService:
             fastapi_gateway_namespace=self._fastapi_gateway_namespace,
             fastapi_gateway_pod=self._fastapi_gateway_pod,
             fastapi_gateway_template_id=self._fastapi_gateway_template_id,
+            correlation_id=correlation_id,
         )
         graph_result = await graph.investigate(afk_run_id, active_budget)
         evidence.extend(copy.deepcopy(item) for item in graph_result.evidence)
@@ -451,7 +504,9 @@ class InvestigationService:
         except ContractValidationError:
             logger.warning("Constructed investigation response failed contract validation")
             raise
-        await self._attach_explanation(response, active_budget)
+        await self._attach_explanation(
+            response, active_budget, correlation_id=correlation_id
+        )
         return InvestigationContext(response=response, budget=active_budget)
 
     async def investigate_with_context(

@@ -33,6 +33,12 @@ from .budget import (
     RequestBudget,
     normalize_deadline_seconds,
 )
+from .diagnostics import (
+    canonical_provider,
+    emit_provider_diagnostic,
+    ensure_correlation_id,
+    extract_http_status,
+)
 from .explanations import (
     PROVIDER_ENV_NAMES,
     SUPPORTED_PROVIDERS,
@@ -1013,6 +1019,7 @@ class InvestigationState(TypedDict, total=False):
     afk_run_id: str
     budget: RequestBudget
     graph_deadline_at: float
+    correlation_id: Optional[str]
     conversation_session_id: Optional[str]
     evidence: List[Dict[str, Any]]
     execution_bindings: List[Dict[str, Any]]
@@ -1057,10 +1064,16 @@ class GraphInvestigator:
         fastapi_gateway_namespace: Optional[str] = None,
         fastapi_gateway_pod: Optional[str] = None,
         fastapi_gateway_template_id: Optional[int] = None,
+        correlation_id: Optional[str] = None,
     ) -> None:
         self._gateway_client = gateway_client
         self._awx_client = awx_client
         self._model = model
+        self._correlation_id = (
+            ensure_correlation_id(correlation_id)
+            if correlation_id is not None
+            else None
+        )
         self._graph_deadline_seconds = (
             normalize_deadline_seconds(
                 graph_deadline_seconds, default=DEFAULT_GRAPH_DEADLINE_SECONDS
@@ -1104,6 +1117,17 @@ class GraphInvestigator:
                 ):
                     secrets.append(api_key)
         return secrets
+
+    def _model_provider(self) -> Optional[str]:
+        model = self._model
+        if model is None:
+            return None
+        provider = getattr(model, "provider", None)
+        if provider is None:
+            config = getattr(model, "config", None)
+            if config is not None:
+                provider = getattr(config, "provider", None)
+        return canonical_provider(provider)
 
     def _remaining(self, state: Mapping[str, Any]) -> float:
         budget = state["budget"]
@@ -1392,9 +1416,26 @@ class GraphInvestigator:
         raise TypeError("Investigation model has no invoke method")
 
     def _model_failure(
-        self, state: Mapping[str, Any], code: str
+        self,
+        state: Mapping[str, Any],
+        code: str,
+        *,
+        http_status: Optional[int] = None,
     ) -> Dict[str, Any]:
         selected = code if code in SUMMARY_FAILURE_DETAILS else "unexpected_error"
+        outcome = (
+            "skipped"
+            if selected in ("not_configured", "deadline_exceeded")
+            else "failed"
+        )
+        emit_provider_diagnostic(
+            correlation_id=state.get("correlation_id"),
+            operation="summary",
+            provider=self._model_provider(),
+            outcome=outcome,
+            failure_category=selected,
+            http_status=http_status,
+        )
         logger.warning("Investigation summary generation failed (%s)", selected)
         return {
             "summary": unavailable_summary(selected),
@@ -1403,6 +1444,14 @@ class GraphInvestigator:
             "pending_tool_calls": [],
             "model_calls": int(state.get("model_calls", 0)) + 1,
         }
+
+    def _emit_summary_success(self, state: Mapping[str, Any]) -> None:
+        emit_provider_diagnostic(
+            correlation_id=state.get("correlation_id"),
+            operation="summary",
+            provider=self._model_provider(),
+            outcome="success",
+        )
 
     async def _node_model_decide(
         self, state: InvestigationState
@@ -1425,7 +1474,9 @@ class GraphInvestigator:
             raise
         except Exception as exc:
             _, code, _ = _map_provider_exception(exc)
-            return self._model_failure(state, code)
+            return self._model_failure(
+                state, code, http_status=extract_http_status(exc)
+            )
 
         content, raw_tool_calls = _extract_result_parts(result)
         if raw_tool_calls:
@@ -1448,6 +1499,7 @@ class GraphInvestigator:
                 > MAX_TOOL_CALLS
             ):
                 return self._model_failure(state, "tool_call_rejected")
+            self._emit_summary_success(state)
             return {
                 "summary": None,
                 "model_failed": False,
@@ -1472,6 +1524,7 @@ class GraphInvestigator:
         summary, failure_code = _parse_summary(content, known_ids, secrets)
         if failure_code is not None or summary is None:
             return self._model_failure(state, failure_code or "malformed_output")
+        self._emit_summary_success(state)
         return {
             "summary": summary,
             "model_failed": False,
@@ -1512,6 +1565,13 @@ class GraphInvestigator:
                     ungrounded = True
                     break
             if ungrounded:
+                emit_provider_diagnostic(
+                    correlation_id=state.get("correlation_id"),
+                    operation="summary",
+                    provider=self._model_provider(),
+                    outcome="failed",
+                    failure_category="ungrounded_output",
+                )
                 summary = unavailable_summary("ungrounded_output")
                 model_failed = True
                 failure_code = "ungrounded_output"
@@ -1687,6 +1747,7 @@ class GraphInvestigator:
             "afk_run_id": afk_run_id,
             "budget": budget,
             "graph_deadline_at": budget.now() + self._graph_deadline_seconds,
+            "correlation_id": ensure_correlation_id(self._correlation_id),
             "conversation_session_id": conversation_session_id,
             "evidence": [],
             "execution_bindings": [],
