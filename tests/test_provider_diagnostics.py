@@ -370,6 +370,9 @@ def test_diagnostic_event_sanitizer_is_allowlisted_and_bounded() -> None:
         outcome="failed",
         failure_category=RAW_ERROR_CANARY,
         http_status=429,
+        rejection_reason="malformed",
+        tool_name="opencode_runner",
+        tool_call_count=2,
     )
     assert event is not None
     assert set(event) == {
@@ -380,6 +383,9 @@ def test_diagnostic_event_sanitizer_is_allowlisted_and_bounded() -> None:
         "outcome",
         "failure_category",
         "http_status",
+        "rejection_reason",
+        "tool_name",
+        "tool_call_count",
     }
     assert event["event"] == "provider_diagnostic"
     assert event["operation"] == "explanation"
@@ -387,8 +393,28 @@ def test_diagnostic_event_sanitizer_is_allowlisted_and_bounded() -> None:
     assert event["outcome"] == "failed"
     assert event["failure_category"] == "unexpected_error"
     assert event["http_status"] == 429
+    assert event["rejection_reason"] is None
+    assert event["tool_name"] is None
+    assert event["tool_call_count"] is None
     assert_correlation_id(event)
     assert_redacted(json.dumps(event))
+
+    rejected = build_diagnostic_event(
+        correlation_id="a" * 32,
+        operation="summary",
+        provider="openrouter",
+        outcome="failed",
+        failure_category="tool_call_rejected",
+        rejection_reason="invalid_arguments",
+        tool_name="opencode_runner",
+        tool_call_count=1,
+    )
+    assert rejected is not None
+    assert rejected["failure_category"] == "tool_call_rejected"
+    assert rejected["rejection_reason"] == "invalid_arguments"
+    assert rejected["tool_name"] == "opencode_runner"
+    assert rejected["tool_call_count"] == 1
+    assert_redacted(json.dumps(rejected))
 
     unsafe = build_diagnostic_event(
         correlation_id=MODEL_KEY,
@@ -402,8 +428,46 @@ def test_diagnostic_event_sanitizer_is_allowlisted_and_bounded() -> None:
     assert unsafe["provider"] is None
     assert unsafe["failure_category"] == "unexpected_error"
     assert unsafe["http_status"] is None
+    assert unsafe["rejection_reason"] is None
+    assert unsafe["tool_name"] is None
+    assert unsafe["tool_call_count"] is None
     assert_correlation_id(unsafe)
     assert_redacted(json.dumps(unsafe))
+
+    for bad_tool_name in (
+        MODEL_KEY,
+        "fetch_awx_jobs",
+        "opencode_runner\n" + MODEL_KEY,
+    ):
+        unsafe_rejected = build_diagnostic_event(
+            correlation_id="b" * 32,
+            operation="summary",
+            provider="openai",
+            outcome="failed",
+            failure_category="tool_call_rejected",
+            rejection_reason=MODEL_KEY,
+            tool_name=bad_tool_name,
+            tool_call_count=10**6,
+        )
+        assert unsafe_rejected is not None
+        assert unsafe_rejected["rejection_reason"] is None
+        assert unsafe_rejected["tool_name"] is None
+        assert unsafe_rejected["tool_call_count"] is None
+        assert_redacted(json.dumps(unsafe_rejected))
+
+    for invalid_count in (True, False, 4, -1, "1", 1.0):
+        bounded = build_diagnostic_event(
+            correlation_id="c" * 32,
+            operation="summary",
+            provider="openai",
+            outcome="failed",
+            failure_category="tool_call_rejected",
+            rejection_reason="over_budget",
+            tool_name="opencode_runner",
+            tool_call_count=invalid_count,
+        )
+        assert bounded is not None
+        assert bounded["tool_call_count"] is None
 
     assert (
         build_diagnostic_event(
@@ -862,6 +926,120 @@ def test_summary_timeout_transport_and_unexpected_failures(
         assert_correlation_id(event)
         assert_redacted(caplog.text)
         assert_redacted(json.dumps(event))
+
+
+@pytest.mark.parametrize(
+    "tool_calls,expected_reason,expected_tool_name",
+    [
+        pytest.param(
+            [
+                {
+                    "name": "opencode_runner",
+                    "args": "{not-json raw-tool-argument-canary",
+                }
+            ],
+            "malformed",
+            "opencode_runner",
+            id="malformed",
+        ),
+        pytest.param(
+            [
+                {
+                    "name": MODEL_KEY,
+                    "args": {"raw-tool-argument-canary": BEARER_CANARY},
+                }
+            ],
+            "unknown_tool",
+            None,
+            id="unknown-tool",
+        ),
+        pytest.param(
+            [{"name": "cluster_overview", "args": {}}],
+            "unavailable_tool",
+            "cluster_overview",
+            id="unavailable-tool",
+        ),
+        pytest.param(
+            [{"name": "opencode_runner", "args": {"query": MODEL_KEY}}],
+            "invalid_arguments",
+            "opencode_runner",
+            id="invalid-arguments",
+        ),
+    ],
+)
+def test_summary_tool_call_rejections_report_distinct_safe_reasons(
+    caplog: pytest.LogCaptureFixture,
+    tool_calls: List[Any],
+    expected_reason: str,
+    expected_tool_name: Optional[str],
+) -> None:
+    caplog.clear()
+    model = ScriptedModel(
+        [{"content": PROMPT_CANARY, "tool_calls": tool_calls}],
+        provider="openrouter",
+    )
+    result = run_summary(model)
+
+    assert result.failure_code == "tool_call_rejected"
+    assert result.summary["status"] == "unavailable"
+    assert result.summary["failure"]["code"] == "tool_call_rejected"
+    assert result.tool_calls == 0
+    event = only_event(caplog)
+    assert event["operation"] == "summary"
+    assert event["provider"] == "openrouter"
+    assert event["outcome"] == "failed"
+    assert event["failure_category"] == "tool_call_rejected"
+    assert event["rejection_reason"] == expected_reason
+    assert event["tool_name"] == expected_tool_name
+    assert event["tool_call_count"] == 0
+    assert event["http_status"] is None
+    assert_correlation_id(event)
+    assert_redacted(caplog.text, "raw-tool-argument-canary")
+    assert_redacted(json.dumps(event), "raw-tool-argument-canary")
+
+
+def test_summary_over_budget_tool_call_reports_safe_diagnostic(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.clear()
+    model = ScriptedModel(
+        [
+            {
+                "content": PROMPT_CANARY,
+                "tool_calls": [{"name": "opencode_runner", "args": {}}],
+            }
+            for _ in range(4)
+        ],
+        provider="openrouter",
+    )
+    result = run_summary(model)
+
+    assert model.calls == 4
+    assert result.failure_code == "tool_call_rejected"
+    assert result.summary["status"] == "unavailable"
+    assert result.summary["failure"]["code"] == "tool_call_rejected"
+    assert result.tool_calls == 3
+    events = diagnostic_events(caplog)
+    rejections = [
+        item
+        for item in events
+        if item["failure_category"] == "tool_call_rejected"
+    ]
+    assert len(rejections) == 1
+    event = rejections[0]
+    assert event["operation"] == "summary"
+    assert event["provider"] == "openrouter"
+    assert event["outcome"] == "failed"
+    assert event["rejection_reason"] == "over_budget"
+    assert event["tool_name"] == "opencode_runner"
+    assert event["tool_call_count"] == 3
+    assert event["http_status"] is None
+    assert_correlation_id(event)
+    assert {item["correlation_id"] for item in events} == {
+        event["correlation_id"]
+    }
+    assert_redacted(caplog.text)
+    assert_redacted(json.dumps(event))
 
 
 def test_api_correlates_summary_and_explanation_without_extra_requests(

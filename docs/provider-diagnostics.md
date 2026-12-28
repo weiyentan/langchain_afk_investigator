@@ -65,6 +65,9 @@ than raw HTTP client logs.
 | `outcome` | `success`, `failed`, or `skipped`. |
 | `failure_category` | Sanitized category for failures/skips, `null` on success. |
 | `http_status` | Numeric upstream HTTP status (100–599) when available, otherwise `null`. Raw status text and response bodies are never copied. |
+| `rejection_reason` | Distinct bounded reason for a `tool_call_rejected` failure (`malformed`, `unknown_tool`, `unavailable_tool`, `invalid_arguments`, `over_budget`); `null` otherwise. |
+| `tool_name` | Allowlisted inspection tool name involved in a `tool_call_rejected` failure when it is one of the four known read-only tools; `null` otherwise. Arbitrary model-supplied or unknown tool names are never echoed. |
+| `tool_call_count` | Number of supplemental tool calls already used in the graph loop when a `tool_call_rejected` failure occurred (0–3); `null` otherwise. |
 
 ### Failure categories
 
@@ -80,9 +83,23 @@ than raw HTTP client logs.
 | `deadline_exceeded` | Shared budget/deadline was already exhausted before a call was attempted; outcome is `skipped`. |
 | `empty_output` | Upstream responded but returned an empty result. |
 | `malformed_output` | Upstream responded but output could not be parsed/validated. |
-| `tool_call_rejected` | Model attempted a disallowed/excessive tool call (explanations have no tools; summary tools must be available, validated and within the call limit). |
+| `tool_call_rejected` | Model attempted a disallowed/excessive tool call (explanations have no tools; summary tools must be available, validated and within the call limit). `rejection_reason` distinguishes the specific rejection path. |
 | `action_claim`, `decision_mismatch`, `ungrounded_output`, `policy_violation` | Output guardrail rejected model text/summary (for example an action claim, contradiction of deterministic fields, ungrounded citation, or leaked secret/echo). A finalize-guard `ungrounded_output` failure can follow an earlier `summary` success event for the same `correlation_id` (see Correlation semantics). |
 | `unexpected_error` | An unclassified failure occurred; raw exception text is not logged. |
+
+### Tool-call rejection reasons
+
+When `failure_category` is `tool_call_rejected`, `rejection_reason` identifies the rejected path without changing the public response contract (`summary.failure.code` remains `tool_call_rejected`):
+
+| Reason | Meaning |
+| --- | --- |
+| `malformed` | The tool call could not be normalized (for example a missing/invalid tool name, non-object arguments, or unparseable JSON arguments). |
+| `unknown_tool` | The requested tool name is not one of the four allowlisted read-only inspection tools. |
+| `unavailable_tool` | The requested allowlisted tool is not configured/available for this request. |
+| `invalid_arguments` | The requested allowlisted tool received arguments other than the fixed allowed query or no arguments. |
+| `over_budget` | The requested tool calls would exceed the shared three-call supplemental inspection limit. |
+
+`tool_name` is emitted only for one of the four allowlisted tool names; unknown or model-supplied names are replaced with `null` so a credential-shaped name cannot leak. `tool_call_count` is the bounded count of supplemental tool calls already used when the rejection occurred. Raw tool arguments, credentials, model payloads and session identifiers are never included.
 
 ## Interpreting common signals
 
@@ -160,6 +177,7 @@ Diagnostic events only contain allowlisted, bounded fields. They never include:
 - API keys, bearer tokens, `Authorization` values, or other credentials
 - raw provider error messages, response bodies, or exception text
 - generated prompts or model payloads
+- raw tool-call arguments or arbitrary model-supplied tool names (only allowlisted tool names may appear in `tool_name`)
 - OpenCode Go conversation session identifiers (`x-opencode-session`)
 - full base URLs or arbitrary provider selector strings
 - environment variable dumps or model names
