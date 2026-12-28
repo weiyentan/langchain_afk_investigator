@@ -122,6 +122,7 @@ class FakeAwx:
         cluster_context: str = CLUSTER_CONTEXT,
         baseline_result: Optional[AwxFetchResult] = None,
         launch_error: Optional[BaseException] = None,
+        status_error: Optional[BaseException] = None,
         events_error: Optional[BaseException] = None,
         events_payload: Optional[Any] = None,
         launch_status: str = "successful",
@@ -134,6 +135,7 @@ class FakeAwx:
         )
         self.baseline_result = baseline_result or awx_success_result()
         self.launch_error = launch_error
+        self.status_error = status_error
         self.events_error = events_error
         self.events_payload = (
             load_events_fixture() if events_payload is None else events_payload
@@ -164,6 +166,8 @@ class FakeAwx:
 
     async def fetch_job_status(self, job_id: str, *, budget: Any = None) -> Any:
         self.status_calls.append(str(job_id))
+        if self.status_error is not None:
+            raise self.status_error
         return {"id": job_id, "status": self.launch_status}
 
     async def fetch_job_events(self, job_id: str, *, budget: Any = None) -> Any:
@@ -466,6 +470,147 @@ def test_envelope_missing_template_malformed_unavailable_and_tool_failure_are_sa
         serialized = json.dumps(model.inputs) + response.text
         assert EXCEPTION_TEXT not in serialized, name
         assert AWX_TOKEN not in serialized, name
+
+
+@pytest.mark.parametrize(
+    "launch_status,overrides,expected_status,expected_warnings",
+    [
+        (
+            "successful",
+            {"events_error": AwxInspectionError("not_found")},
+            "unavailable",
+            ["AWX job-event data was unavailable."],
+        ),
+        (
+            "successful",
+            {"events_error": AwxInspectionError("unavailable")},
+            "unavailable",
+            ["AWX supplemental inspection was unavailable."],
+        ),
+        (
+            "successful",
+            {"events_error": AwxInspectionError("malformed_response")},
+            "error",
+            ["AWX job-event data was malformed."],
+        ),
+        (
+            "successful",
+            {"events_payload": {"results": []}},
+            "unavailable",
+            ["AWX job events contained no cluster_overview result."],
+        ),
+        (
+            "failed",
+            {"events_error": AwxInspectionError("not_found")},
+            "error",
+            [
+                "AWX job-event data was unavailable.",
+                "AWX inspection job did not complete successfully.",
+            ],
+        ),
+        (
+            "failed",
+            {"events_error": AwxInspectionError("unavailable")},
+            "error",
+            [
+                "AWX supplemental inspection was unavailable.",
+                "AWX inspection job did not complete successfully.",
+            ],
+        ),
+        (
+            "failed",
+            {"events_error": AwxInspectionError("malformed_response")},
+            "error",
+            [
+                "AWX job-event data was malformed.",
+                "AWX inspection job did not complete successfully.",
+            ],
+        ),
+        (
+            "failed",
+            {"events_payload": {"results": []}},
+            "error",
+            [
+                "AWX job events contained no cluster_overview result.",
+                "AWX inspection job did not complete successfully.",
+            ],
+        ),
+        (
+            "failed",
+            {"events_payload": {"unexpected": []}},
+            "error",
+            [
+                "AWX job-event data was malformed.",
+                "AWX inspection job did not complete successfully.",
+            ],
+        ),
+    ],
+)
+def test_supplemental_job_failure_and_event_failures_are_distinguished(
+    launch_status, overrides, expected_status, expected_warnings
+):
+    gateway = FakeGateway()
+    awx = FakeAwx(launch_status=launch_status, **overrides)
+    model = ScriptedModel([tool_call(), summary_message()])
+    response = post_investigation_timed_inner(gateway, awx, model)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert validate_document(body) == "response"
+    envelope = model.inputs[1]["tool_results"][0]
+    assert envelope["status"] == expected_status
+    assert envelope["target"] == CLUSTER_CONTEXT
+    assert envelope["evidence"] == []
+    assert envelope["warnings"] == expected_warnings
+
+
+@pytest.mark.parametrize(
+    "status_error,expected_status,expected_warning",
+    [
+        (
+            AwxInspectionError("not_found"),
+            "unavailable",
+            "AWX inspection job was unavailable.",
+        ),
+        (
+            AwxInspectionError("malformed_response"),
+            "error",
+            "AWX inspection job data was malformed.",
+        ),
+    ],
+)
+def test_job_status_lookup_failures_do_not_use_event_warnings(
+    status_error, expected_status, expected_warning
+):
+    awx = FakeAwx(launch_status="running", status_error=status_error)
+    adapter = AwxInspectionAdapter(
+        awx,
+        cluster_context=CLUSTER_CONTEXT,
+        poll_interval_seconds=0.001,
+    )
+    envelope = asyncio.run(
+        adapter.inspect_cluster_overview(RUN_ID, budget=RequestBudget(5.0))
+    )
+
+    assert envelope.status == expected_status
+    assert envelope.target == CLUSTER_CONTEXT
+    assert envelope.evidence == []
+    assert envelope.warnings == [expected_warning]
+    assert awx.events_calls == []
+
+
+def test_job_launch_malformed_response_does_not_use_event_warning():
+    awx = FakeAwx(launch_error=AwxInspectionError("malformed_response"))
+    adapter = AwxInspectionAdapter(awx, cluster_context=CLUSTER_CONTEXT)
+    envelope = asyncio.run(
+        adapter.inspect_cluster_overview(RUN_ID, budget=RequestBudget(5.0))
+    )
+
+    assert envelope.status == "error"
+    assert envelope.target == CLUSTER_CONTEXT
+    assert envelope.evidence == []
+    assert envelope.warnings == ["AWX inspection job data was malformed."]
+    assert awx.events_calls == []
 
 
 def test_envelope_partial_events_retain_valid_normalized_evidence():
@@ -779,7 +924,7 @@ def test_awx_client_inspection_methods_are_restricted_to_approved_read_only_endp
         seen.append(request)
         if request.method == "POST":
             return httpx.Response(202, json={"id": 42, "status": "successful"})
-        if request.url.path.endswith("/events/"):
+        if request.url.path.endswith("/job_events/"):
             return httpx.Response(200, json=load_events_fixture())
         return httpx.Response(200, json={"id": 42, "status": "successful"})
 
@@ -838,7 +983,7 @@ def test_awx_client_inspection_methods_are_restricted_to_approved_read_only_endp
     assert seen[1].method == "GET"
     assert seen[1].url.path == "/api/v2/jobs/42/"
     assert seen[2].method == "GET"
-    assert seen[2].url.path == "/api/v2/jobs/42/events/"
+    assert seen[2].url.path == "/api/v2/jobs/42/job_events/"
     assert all(
         request.headers["authorization"] == "Bearer {}".format(AWX_TOKEN)
         for request in seen
