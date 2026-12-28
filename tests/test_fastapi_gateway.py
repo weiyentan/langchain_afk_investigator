@@ -727,6 +727,24 @@ def test_fastapi_gateway_envelope_failures_are_sanitized_and_preserve_baseline()
             "did not complete",
         ),
         (
+            "failed_job_unavailable_events",
+            {
+                "launch_status": "failed",
+                "events_error": AwxInspectionError("unavailable"),
+            },
+            "error",
+            "did not complete",
+        ),
+        (
+            "failed_job_not_found_events",
+            {
+                "launch_status": "failed",
+                "events_error": AwxInspectionError("not_found"),
+            },
+            "error",
+            "did not complete",
+        ),
+        (
             "raw_metrics_payload",
             {
                 "events_payload": {
@@ -1248,7 +1266,7 @@ def test_awx_client_template_507_is_restricted_to_approved_read_only_endpoint():
         seen.append(request)
         if request.method == "POST":
             return httpx.Response(202, json={"id": 61, "status": "successful"})
-        if request.url.path.endswith("/events/"):
+        if request.url.path.endswith("/job_events/"):
             return httpx.Response(200, json=load_gateway_events())
         return httpx.Response(200, json={"id": 61, "status": "successful"})
 
@@ -1347,7 +1365,7 @@ def test_awx_client_template_507_is_restricted_to_approved_read_only_endpoint():
     assert seen[1].method == "GET"
     assert seen[1].url.path == "/api/v2/jobs/61/"
     assert seen[2].method == "GET"
-    assert seen[2].url.path == "/api/v2/jobs/61/events/"
+    assert seen[2].url.path == "/api/v2/jobs/61/job_events/"
     assert seen[2].url.params["page_size"] == "50"
     assert all(
         request.headers["authorization"] == "Bearer {}".format(AWX_TOKEN)

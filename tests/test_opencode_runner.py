@@ -112,6 +112,43 @@ def runner_awx_result(
     )
 
 
+def gateway_binding_result(
+    session_id: Optional[str] = SESSION_ID,
+    execution_id: str = "exec-1",
+) -> GatewayFetchResult:
+    evidence_id = "ev-gw-execution-{}".format(execution_id)
+    return GatewayFetchResult(
+        source_state={"source": "gateway", "status": "answered_with_match"},
+        evidence=[
+            make_evidence("ev-gw-run", "gateway", "run_status", "succeeded"),
+            make_evidence(
+                evidence_id,
+                "gateway",
+                "execution_status",
+                "succeeded",
+                execution_id=execution_id,
+            ),
+        ],
+        execution_bindings=[
+            {
+                "binding_id": execution_id,
+                "afk_run_id": RUN_ID,
+                "execution_id": execution_id,
+                "job_id": "101",
+                "session_id": session_id,
+                "status": "established",
+                "source": "gateway",
+                "source_link": (
+                    "https://gateway.example.invalid/executions#binding-{}".format(
+                        execution_id
+                    )
+                ),
+                "evidence_ids": [evidence_id],
+            }
+        ],
+    )
+
+
 class FakeGateway:
     def __init__(self, result: Optional[GatewayFetchResult] = None) -> None:
         self.config = GatewayConfig(
@@ -606,6 +643,64 @@ def test_opencode_runner_rejects_matching_binding_when_foreign_binding_present()
     assert awx.launch_calls == []
 
 
+def test_opencode_runner_merged_gateway_binding_does_not_poison_awx_proof():
+    gateway = FakeGateway(gateway_binding_result())
+    awx = FakeAwx()
+    model = ScriptedModel([tool_call(), summary_message()])
+    response = post_investigation(gateway, awx, model)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert validate_document(body) == "response"
+    assert len(awx.launch_calls) == 1
+    assert awx.launch_calls[0]["extra_vars"]["session_id"] == SESSION_ID
+    envelope = model.inputs[1]["tool_results"][0]
+    assert envelope["status"] == "ok"
+    assert envelope["target"] == SESSION_ID
+    assert envelope["evidence"]
+    assert body["decision"]["category"] == "no_failure_detected"
+
+
+def test_opencode_runner_gateway_only_binding_remains_unproven():
+    awx = FakeAwx()
+    adapter = AwxInspectionAdapter(awx)
+    gateway_result = gateway_binding_result()
+    envelope = asyncio.run(
+        adapter.inspect_opencode_runner(
+            RUN_ID,
+            execution_bindings=gateway_result.execution_bindings,
+            evidence=gateway_result.evidence,
+            budget=RequestBudget(5.0),
+        )
+    )
+
+    assert envelope.status == "unavailable"
+    assert envelope.target == "unproven"
+    assert envelope.evidence == []
+    assert any("not proven" in warning for warning in envelope.warnings)
+    assert awx.launch_calls == []
+
+
+def test_opencode_runner_multiple_awx_proven_sessions_remain_ambiguous():
+    awx = FakeAwx()
+    adapter = AwxInspectionAdapter(awx)
+    baseline = _ambiguous_awx_result()
+    envelope = asyncio.run(
+        adapter.inspect_opencode_runner(
+            RUN_ID,
+            execution_bindings=baseline.execution_bindings,
+            evidence=baseline.evidence,
+            budget=RequestBudget(5.0),
+        )
+    )
+
+    assert envelope.status == "error"
+    assert envelope.target == "unproven"
+    assert envelope.evidence == []
+    assert any("ambiguous" in warning for warning in envelope.warnings)
+    assert awx.launch_calls == []
+
+
 def test_opencode_runner_ignores_events_from_a_different_playbook():
     events = copy.deepcopy(load_runner_events())
     assert events["results"][0]["event_data"]["playbook"] == "runner_inspection.yml"
@@ -776,6 +871,24 @@ def test_opencode_runner_envelope_failures_are_sanitized_and_preserve_baseline()
             "partial",
             "did not complete",
         ),
+        (
+            "failed_job_unavailable_events",
+            {
+                "launch_status": "failed",
+                "events_error": AwxInspectionError("unavailable"),
+            },
+            "error",
+            "did not complete",
+        ),
+        (
+            "failed_job_not_found_events",
+            {
+                "launch_status": "failed",
+                "events_error": AwxInspectionError("not_found"),
+            },
+            "error",
+            "did not complete",
+        ),
     ]
     for name, overrides, expected_status, warning_fragment in cases:
         gateway = FakeGateway()
@@ -926,7 +1039,7 @@ def test_awx_client_template_303_is_restricted_to_approved_read_only_endpoint():
         seen.append(request)
         if request.method == "POST":
             return httpx.Response(202, json={"id": 42, "status": "successful"})
-        if request.url.path.endswith("/events/"):
+        if request.url.path.endswith("/job_events/"):
             return httpx.Response(200, json=load_runner_events())
         return httpx.Response(200, json={"id": 42, "status": "successful"})
 
@@ -993,7 +1106,7 @@ def test_awx_client_template_303_is_restricted_to_approved_read_only_endpoint():
     assert seen[1].method == "GET"
     assert seen[1].url.path == "/api/v2/jobs/42/"
     assert seen[2].method == "GET"
-    assert seen[2].url.path == "/api/v2/jobs/42/events/"
+    assert seen[2].url.path == "/api/v2/jobs/42/job_events/"
     assert all(
         request.headers["authorization"] == "Bearer {}".format(AWX_TOKEN)
         for request in seen

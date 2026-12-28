@@ -334,7 +334,7 @@ def build_template_launch_url(base_url: str, template_id: int) -> str:
 
 def build_job_events_url(base_url: str, job_id: str) -> str:
     """Build the bounded job-events URL for one inspection job."""
-    return "{}/api/v2/jobs/{}/events/?page_size=50".format(
+    return "{}/api/v2/jobs/{}/job_events/?page_size=50".format(
         base_url, _encode_segment(job_id)
     )
 
