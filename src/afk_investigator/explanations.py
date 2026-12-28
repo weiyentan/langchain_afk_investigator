@@ -26,6 +26,11 @@ from langchain_openai import ChatOpenAI
 import langchain_openai
 
 from .budget import RequestBudget
+from .diagnostics import (
+    emit_provider_diagnostic,
+    ensure_correlation_id,
+    extract_http_status,
+)
 from .gateway import normalize_base_url, valid_token
 from .rules import DECISION_CATEGORIES, FAILURE_STAGES, RECOMMENDED_ACTIONS
 from .transport import (
@@ -293,6 +298,24 @@ def _suppress_provider_transport_logs() -> Iterator[None]:
     finally:
         for name, level in previous.items():
             logging.getLogger(name).setLevel(level)
+
+
+def _emit_explanation_diagnostic(
+    correlation_id: str,
+    provider: Optional[str],
+    outcome: str,
+    failure_category: Optional[str] = None,
+    *,
+    http_status: Optional[int] = None,
+) -> None:
+    emit_provider_diagnostic(
+        correlation_id=correlation_id,
+        operation="explanation",
+        provider=provider,
+        outcome=outcome,
+        failure_category=failure_category,
+        http_status=http_status,
+    )
 
 
 def _default_chain_factory(
@@ -1871,13 +1894,24 @@ class ExplanationGenerator:
         self._chain_factory = chain_factory if chain_factory is not None else _default_chain_factory
 
     async def generate(
-        self, response: Mapping[str, Any], budget: RequestBudget
+        self,
+        response: Mapping[str, Any],
+        budget: RequestBudget,
+        *,
+        correlation_id: Optional[str] = None,
     ) -> Dict[str, Any]:
+        correlation_id = ensure_correlation_id(correlation_id)
         resolved, provider, model, config_failure = resolve_provider_config(
             self.config
         )
         if config_failure is not None:
             status, code, detail = config_failure
+            _emit_explanation_diagnostic(
+                correlation_id,
+                provider,
+                "skipped" if code == "not_configured" else "failed",
+                code,
+            )
             return fallback_explanation(
                 status,
                 code,
@@ -1888,6 +1922,9 @@ class ExplanationGenerator:
         assert resolved is not None
         remaining = budget.remaining_seconds()
         if remaining <= 0.0:
+            _emit_explanation_diagnostic(
+                correlation_id, provider, "skipped", "deadline_exceeded"
+            )
             return fallback_explanation(
                 "unknown",
                 "deadline_exceeded",
@@ -1911,6 +1948,9 @@ class ExplanationGenerator:
         except asyncio.CancelledError:
             raise
         except Exception:
+            _emit_explanation_diagnostic(
+                correlation_id, provider, "failed", "unexpected_error"
+            )
             logger.warning("Explanation generation failed (unexpected_error)")
             return fallback_explanation(
                 "failed", "unexpected_error", provider=provider, model=model
@@ -1923,12 +1963,22 @@ class ExplanationGenerator:
         except asyncio.CancelledError:
             raise
         except asyncio.TimeoutError:
+            _emit_explanation_diagnostic(
+                correlation_id, provider, "failed", "timed_out"
+            )
             logger.warning("Explanation generation failed (timed_out)")
             return fallback_explanation(
                 "failed", "timed_out", provider=provider, model=model
             )
         except Exception as exc:
             status, code, detail = _map_provider_exception(exc)
+            _emit_explanation_diagnostic(
+                correlation_id,
+                provider,
+                "failed",
+                code,
+                http_status=extract_http_status(exc),
+            )
             logger.warning("Explanation generation failed (%s)", code)
             return fallback_explanation(
                 status,
@@ -1939,6 +1989,9 @@ class ExplanationGenerator:
             )
 
         if _has_tool_calls(result):
+            _emit_explanation_diagnostic(
+                correlation_id, provider, "failed", "tool_call_rejected"
+            )
             logger.warning("Explanation generation failed (tool_call_rejected)")
             return fallback_explanation(
                 "failed", "tool_call_rejected", provider=provider, model=model
@@ -1946,26 +1999,39 @@ class ExplanationGenerator:
         text, extraction_failure = _extract_text(result, response)
         if extraction_failure is not None:
             code, detail = extraction_failure
+            _emit_explanation_diagnostic(
+                correlation_id, provider, "failed", code
+            )
             logger.warning("Explanation generation failed (%s)", code)
             return fallback_explanation(
                 "failed", code, provider=provider, model=model, detail=detail
             )
         assert text is not None
         if _action_claim(text):
+            _emit_explanation_diagnostic(
+                correlation_id, provider, "failed", "action_claim"
+            )
             logger.warning("Explanation generation failed (action_claim)")
             return fallback_explanation(
                 "failed", "action_claim", provider=provider, model=model
             )
         if _decision_mismatch(text, response):
+            _emit_explanation_diagnostic(
+                correlation_id, provider, "failed", "decision_mismatch"
+            )
             logger.warning("Explanation generation failed (decision_mismatch)")
             return fallback_explanation(
                 "failed", "decision_mismatch", provider=provider, model=model
             )
         if _ungrounded_output(text, response):
+            _emit_explanation_diagnostic(
+                correlation_id, provider, "failed", "ungrounded_output"
+            )
             logger.warning("Explanation generation failed (ungrounded_output)")
             return fallback_explanation(
                 "failed", "ungrounded_output", provider=provider, model=model
             )
+        _emit_explanation_diagnostic(correlation_id, provider, "success")
         return {
             "text": text,
             "status": "ok",
