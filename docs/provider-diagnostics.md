@@ -77,7 +77,7 @@ than raw HTTP client logs.
 | `deadline_exceeded` | Shared budget/deadline was already exhausted before a call was attempted; outcome is `skipped`. |
 | `empty_output` | Upstream responded but returned an empty result. |
 | `malformed_output` | Upstream responded but output could not be parsed/validated. |
-| `tool_call_rejected` | Summary attempted a disallowed/excessive tool call. |
+| `tool_call_rejected` | Model attempted a disallowed/excessive tool call (explanations have no tools; summary tools must be available, validated and within the call limit). |
 | `action_claim`, `decision_mismatch`, `ungrounded_output`, `policy_violation` | Output guardrail rejected model text/summary (for example an action claim, contradiction of deterministic fields, ungrounded citation, or leaked secret/echo). |
 | `unexpected_error` | An unclassified failure occurred; raw exception text is not logged. |
 
@@ -160,7 +160,8 @@ events.
 Runtime provider diagnostics show what happened to summary and explanation
 model calls during real requests (configuration skips, upstream HTTP status,
 timeouts, and transport failures) without exposing sensitive values. Offline
-provider diagnosis/configuration verification (tracked separately in issue #45
-and its `docs/provider-diagnosis.md` guide when present) complements these
-signals by checking effective deployment configuration and provider
-reachability before or outside a live investigation request.
+provider diagnosis/configuration verification in
+[`docs/provider-diagnosis.md`](provider-diagnosis.md) complements these signals
+by documenting effective provider selection/precedence, failure mapping,
+offline evidence status and the safe read-only operator verification procedure
+before or outside a live investigation request.

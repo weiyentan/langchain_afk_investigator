@@ -184,6 +184,12 @@ Failure codes: `not_configured`, `invalid_configuration`,
 `policy_violation`, `decision_mismatch`, `action_claim`,
 `tool_call_rejected`, `ungrounded_output`, `unexpected_error`.
 
+Bounded structured runtime diagnostics for explanation and summary calls
+(single-line JSON events with correlation ID, outcome, failure category and
+numeric HTTP status when available) are documented in
+`docs/provider-diagnostics.md`; effective provider selection/precedence,
+failure mapping and safe offline diagnosis are in `docs/provider-diagnosis.md`.
+
 ## Shared deadline and fallback flow
 
 1. Required baseline evidence is gathered deterministically from Gateway and,

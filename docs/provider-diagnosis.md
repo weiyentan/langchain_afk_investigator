@@ -84,8 +84,10 @@ repository evidence, offline-observed behaviour, and unconfirmed hypotheses.
 ### Recorded evidence vs hypotheses
 
 Observed facts are limited to configuration resolution and provider-call
-outcomes (fixed sanitized categories and, for the explanation path only, the
-fixed detail text stating a mapped HTTP status). The following are
+outcomes (fixed sanitized response categories and, for the explanation path
+only, the fixed response detail text stating a mapped HTTP status; runtime
+provider diagnostic events logged for both paths may include the numeric HTTP
+status — see `docs/provider-diagnostics.md`). The following are
 **hypotheses only** and are not confirmed by any response code or offline
 evidence here:
 
@@ -248,13 +250,17 @@ Response-content guardrails additionally produce `empty_output`,
 `policy_violation`, `decision_mismatch`, `action_claim`, `tool_call_rejected`
 and `ungrounded_output`; these are output checks, not provider HTTP statuses.
 
-- **HTTP status observability:** the explanation path's fixed detail includes
-  the mapped HTTP status; the summary path discards the status/detail at the
-  graph boundary and exposes only the sanitized failure code and its fixed
-  detail (and logs `Investigation summary generation failed (<code>)`).
-  Explanation logs likewise record only `Explanation generation failed
-  (<code>)`. Raw provider error bodies, exception text, base URLs, API keys
-  and session identifiers are never returned or logged, and third-party HTTP
+- **HTTP status observability:** the explanation path's fixed response detail
+  includes the mapped HTTP status; the summary path exposes only the sanitized
+  failure code and its fixed detail in the response (its fixed detail does not
+  include status text). Bounded runtime provider diagnostic events emitted on
+  the `afk_investigator.diagnostics` logger include the numeric `http_status`
+  when available for both summary and explanation calls (see
+  `docs/provider-diagnostics.md`). Existing warning logs record only
+  `Investigation summary generation failed (<code>)` or
+  `Explanation generation failed (<code>)` plus the structured diagnostic
+  event. Raw provider error bodies, exception text, base URLs, API keys and
+  session identifiers are never returned or logged, and third-party HTTP
   client logging is suppressed during model calls.
 - **Do not confuse API admission 429 with provider 429:** the investigator's
   own HTTP boundary returns HTTP 429 with fixed `invalid_request`/`rejection`
@@ -375,9 +381,11 @@ echoed): `summary.status`/`failure.code`, `explanation.status`/`failure.code`
 and explanation `failure.detail` only. Do not record raw provider bodies, API
 keys, base URLs, prompts or session identifiers. Record observed HTTP status
 only if actually captured (for example the gated live request check reports
-the status code); on the summary path status is not observable in the response
-or logs, so record the sanitized failure code and mark HTTP status
-unavailable. If the investigator's own API returns HTTP 429, classify it as
+the status code, or a runtime provider diagnostic event includes `http_status`
+— see `docs/provider-diagnostics.md`); the summary response and fixed failure
+detail do not include the numeric status, so if no diagnostic event status was
+captured record the sanitized failure code and mark HTTP status unavailable.
+If the investigator's own API returns HTTP 429, classify it as
 local admission control (no model call), not provider rate limiting. For
 OpenCode Go requests, `x-opencode-session` and the fixed application
 User-Agent may be recorded as header-name evidence only; never record the
