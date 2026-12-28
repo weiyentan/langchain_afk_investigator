@@ -187,8 +187,9 @@ Failure codes: `not_configured`, `invalid_configuration`,
 Bounded structured runtime diagnostics for explanation and summary calls
 (single-line JSON events with correlation ID, outcome, failure category and
 numeric HTTP status when available) are documented in
-`docs/provider-diagnostics.md`; effective provider selection/precedence,
-failure mapping and safe offline diagnosis are in `docs/provider-diagnosis.md`.
+[`docs/provider-diagnostics.md`](provider-diagnostics.md); effective provider
+selection/precedence, failure mapping and safe offline diagnosis are in
+[`docs/provider-diagnosis.md`](provider-diagnosis.md).
 
 ## Shared deadline and fallback flow
 

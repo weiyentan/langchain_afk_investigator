@@ -91,7 +91,12 @@ def build_diagnostic_event(
     http_status: Any = None,
 ) -> Optional[Dict[str, Any]]:
     """Build an allowlisted diagnostic event; invalid operations are dropped."""
-    if operation not in OPERATIONS or outcome not in OUTCOMES:
+    if (
+        not isinstance(operation, str)
+        or not isinstance(outcome, str)
+        or operation not in OPERATIONS
+        or outcome not in OUTCOMES
+    ):
         return None
     category: Optional[str] = None
     if outcome != "success":

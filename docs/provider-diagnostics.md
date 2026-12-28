@@ -13,6 +13,9 @@ response contract, deterministic decisions, read-only guarantees, the shared
 request budget, provider selection/precedence, or the number of provider
 requests/retries.
 
+For offline provider selection/precedence, failure mapping and safe read-only
+verification, see [`docs/provider-diagnosis.md`](provider-diagnosis.md).
+
 ## Finding the signals
 
 Events use the standard Python logger `afk_investigator.diagnostics`. Each
@@ -78,7 +81,7 @@ than raw HTTP client logs.
 | `empty_output` | Upstream responded but returned an empty result. |
 | `malformed_output` | Upstream responded but output could not be parsed/validated. |
 | `tool_call_rejected` | Model attempted a disallowed/excessive tool call (explanations have no tools; summary tools must be available, validated and within the call limit). |
-| `action_claim`, `decision_mismatch`, `ungrounded_output`, `policy_violation` | Output guardrail rejected model text/summary (for example an action claim, contradiction of deterministic fields, ungrounded citation, or leaked secret/echo). |
+| `action_claim`, `decision_mismatch`, `ungrounded_output`, `policy_violation` | Output guardrail rejected model text/summary (for example an action claim, contradiction of deterministic fields, ungrounded citation, or leaked secret/echo). A finalize-guard `ungrounded_output` failure can follow an earlier `summary` success event for the same `correlation_id` (see Correlation semantics). |
 | `unexpected_error` | An unclassified failure occurred; raw exception text is not logged. |
 
 ## Interpreting common signals
@@ -106,7 +109,12 @@ than raw HTTP client logs.
 - **Success:** `outcome: "success"` with `failure_category: null` means the
   provider call completed and its output passed the path's validation. For a
   summary investigation that uses tools, each successful model turn can emit a
-  success event before the final summary event.
+  success event before the final summary event. After an initial summary
+  success event, finalization re-validates citations against the bounded
+  evidence and can emit a second `summary` event for the same `correlation_id`
+  with `outcome: "failed"`, `failure_category: "ungrounded_output"`, the same
+  `provider` and `http_status: null` (for example after post-cap evidence
+  handling drops a referenced evidence ID).
 
 ## Correlation semantics
 
@@ -118,6 +126,13 @@ or `GraphInvestigator` generate their own identifier when no request identifier
 is supplied. The identifier is opaque, bounded, and safe to include in
 operational logs; it must not be confused with an OpenCode Go conversation
 session header or used as a credential.
+
+Multiple events can share the same `correlation_id` for the same `operation`.
+In particular, a `summary` success event can be followed by a finalize-guard
+`summary` failure event with `failure_category: "ungrounded_output"` (same
+provider and `http_status: null`) when finalization re-validates citations
+against bounded evidence and a referenced evidence ID is no longer present, for
+example after post-cap evidence handling drops it.
 
 ## Provider selection versus OpenCode Go session headers
 

@@ -19,7 +19,11 @@ from langchain_core.messages import AIMessage
 from afk_investigator.api import create_app
 from afk_investigator.awx import AwxConfig, AwxFetchResult
 from afk_investigator.budget import RequestBudget
-from afk_investigator.diagnostics import build_diagnostic_event, extract_http_status
+from afk_investigator.diagnostics import (
+    build_diagnostic_event,
+    emit_provider_diagnostic,
+    extract_http_status,
+)
 from afk_investigator.explanations import ExplanationConfig, ExplanationGenerator
 from afk_investigator.gateway import GatewayConfig, GatewayFetchResult
 from afk_investigator.graph import GraphInvestigator, LangChainInvestigationModel
@@ -427,6 +431,64 @@ def test_diagnostic_event_sanitizer_is_allowlisted_and_bounded() -> None:
     assert extract_http_status(StatusError(status_code="401")) is None
     assert extract_http_status(StatusError(status_code=999)) is None
     assert extract_http_status(StatusError()) is None
+
+
+def test_build_diagnostic_event_rejects_unhashable_operation_and_outcome() -> None:
+    invalid_operation_values = ([], {}, None, ["summary"], {"operation": "summary"})
+    for operation in invalid_operation_values:
+        assert (
+            build_diagnostic_event(
+                correlation_id="a" * 32,
+                operation=operation,
+                provider="openai",
+                outcome="failed",
+                failure_category="provider_error",
+            )
+            is None
+        )
+        assert (
+            emit_provider_diagnostic(
+                correlation_id="a" * 32,
+                operation=operation,
+                provider="openai",
+                outcome="failed",
+                failure_category="provider_error",
+            )
+            is None
+        )
+
+    invalid_outcome_values = ([], {}, None, ["success"], {"outcome": "success"})
+    for outcome in invalid_outcome_values:
+        assert (
+            build_diagnostic_event(
+                correlation_id="a" * 32,
+                operation="summary",
+                provider="openai",
+                outcome=outcome,
+                failure_category="provider_error",
+            )
+            is None
+        )
+        assert (
+            emit_provider_diagnostic(
+                correlation_id="a" * 32,
+                operation="summary",
+                provider="openai",
+                outcome=outcome,
+                failure_category="provider_error",
+            )
+            is None
+        )
+
+    valid = build_diagnostic_event(
+        correlation_id=None,
+        operation="summary",
+        provider="openai",
+        outcome="success",
+    )
+    assert valid is not None
+    assert valid["operation"] == "summary"
+    assert valid["outcome"] == "success"
 
 
 def test_explanation_unconfigured_and_invalid_config_emit_events_without_calls(

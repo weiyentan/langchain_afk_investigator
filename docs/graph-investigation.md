@@ -184,9 +184,10 @@ clean outcome. When model generation fails, is unconfigured or exceeds a limit,
 the deterministic investigation is returned unchanged and the summary is
 marked `unavailable` with a fixed sanitized failure. Bounded structured runtime
 diagnostics for model calls (failure category and numeric upstream HTTP status
-when available) are documented in `docs/provider-diagnostics.md`; provider
+when available) are documented in
+[`docs/provider-diagnostics.md`](provider-diagnostics.md); provider
 selection/precedence and safe offline diagnosis are in
-`docs/provider-diagnosis.md`.
+[`docs/provider-diagnosis.md`](provider-diagnosis.md).
 
 No remediation, mutation or recovery is permitted. In particular, there are no
 AFK/AWX/Kubernetes writes, job retries or cancellations, launches unrelated to

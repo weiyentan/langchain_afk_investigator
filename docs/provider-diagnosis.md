@@ -7,6 +7,9 @@ evidence of quota or entitlement trouble, and how an operator can verify the
 effective configuration safely and read-only. This document changes no runtime
 behaviour and adds no provider switch, retry, remediation or mutation path.
 
+For runtime structured diagnostic events emitted during requests, see
+[`docs/provider-diagnostics.md`](provider-diagnostics.md).
+
 ## Evidence status: offline environment
 
 **Deployment evidence unavailable in this offline environment.** This diagnosis
@@ -206,7 +209,8 @@ Shared resolution order in `resolve_provider_config` (used by both paths):
 | --- | --- | --- | --- |
 | Path not env-present | `unknown` / `not_configured` | `unavailable` / `not_configured` | No |
 | Explicit `none` (or `disabled`/`off`/empty) | `unknown` / `not_configured` | `unavailable` / `not_configured` | No |
-| Missing/unrecognized provider or missing/invalid model, base URL or API key | `failed` / `invalid_configuration` | `unavailable` / `invalid_configuration` | No |
+| Provider selector absent (`provider is None`) | `unknown` / `not_configured` | `unavailable` / `not_configured` | No |
+| Unrecognized provider or missing/invalid model, base URL or API key | `failed` / `invalid_configuration` | `unavailable` / `invalid_configuration` | No |
 | Config resolved | Provider call attempted | Provider call attempted | Yes, within remaining shared budget |
 
 The explanation response may include canonical `provider` and valid `model`
@@ -239,7 +243,7 @@ exception text, and returns fixed sanitized categories/details:
 | HTTP 403 | `credential_rejected` | `(HTTP 403)` | Credentials rejected; no status text |
 | HTTP 429 | `rate_limited` | `(HTTP 429)` | Rate limit exceeded; no status text |
 | Other HTTP 4xx | `provider_error` | `(HTTP <status>)` | Provider returned an error; no status text |
-| HTTP >= 500 (including 501 and 503) | `provider_error` | `(HTTP <status>)` | Provider returned an error; no status text |
+| HTTP >= 500 (including 501 and 503) | `provider_error` | `The explanation provider returned HTTP <status>.` | Provider returned an error; no status text |
 | Timeout exception/name | `timed_out` | Fixed timeout detail | Fixed timeout detail |
 | Connection/connect/network/unavailable exception name | `unavailable` | Fixed unreachable detail | Fixed unreachable detail |
 | JSON/parse/validation exception name | `malformed_output` | Fixed malformed detail | Fixed malformed detail |
@@ -256,12 +260,14 @@ and `ungrounded_output`; these are output checks, not provider HTTP statuses.
   include status text). Bounded runtime provider diagnostic events emitted on
   the `afk_investigator.diagnostics` logger include the numeric `http_status`
   when available for both summary and explanation calls (see
-  `docs/provider-diagnostics.md`). Existing warning logs record only
-  `Investigation summary generation failed (<code>)` or
-  `Explanation generation failed (<code>)` plus the structured diagnostic
-  event. Raw provider error bodies, exception text, base URLs, API keys and
-  session identifiers are never returned or logged, and third-party HTTP
-  client logging is suppressed during model calls.
+  `docs/provider-diagnostics.md`). Existing warning logs record
+  `Investigation summary generation failed (<code>)`,
+  `Explanation generation failed (<code>)` or
+  `Explanation generation failed unexpectedly` for the service unexpected-error
+  fallback, plus the structured diagnostic event. Raw provider error bodies,
+  exception text, base URLs, API keys and session identifiers are never returned
+  or logged, and third-party HTTP client logging is suppressed during model
+  calls.
 - **Do not confuse API admission 429 with provider 429:** the investigator's
   own HTTP boundary returns HTTP 429 with fixed `invalid_request`/`rejection`
   (`request`/`rate_limited` or concurrency-limited) and `Retry-After` before
