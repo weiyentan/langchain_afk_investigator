@@ -108,9 +108,12 @@ checks. Missing templates, malformed or unavailable event data, timeouts and
 tool failures become informational or partial tool statuses with sanitized
 warnings. A terminal inspection job failure always preserves the
 `AWX inspection job did not complete successfully.` warning across event
-retrieval and normalization failures and yields `error`/`partial` status; job
-launch or status lookup failures use job-specific warnings distinct from
-job-event retrieval or normalization warnings. Sanitized envelopes are
+retrieval and normalization failures and yields `error`/`partial` status. Job
+launch or status lookup `not_found`/malformed failures use job-specific
+warnings (`AWX inspection job was unavailable.` /
+`AWX inspection job data was malformed.`) instead of job-event wording; other
+launch/status failures keep the shared generic supplemental-inspection
+warnings. Sanitized envelopes are
 exposed to the model as `tool_results` and returned in the optional,
 backward-compatible response `inspections` array.
 Raw AWX payloads, credentials, sensitive command arguments, Secret data, raw

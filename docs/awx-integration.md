@@ -477,9 +477,11 @@ Findings proven from code and offline fixtures:
   is). A successful job with `not_found` or unavailable events remains
   `unavailable` with the event warning; malformed event retrieval or
   normalization remains `error`/`partial` with "AWX job-event data was
-  malformed."; launch and job-status lookup failures use job-specific warnings
-  ("AWX inspection job was unavailable." / "AWX inspection job data was
-  malformed.") instead of job-event wording.
+  malformed."; launch and job-status lookup `not_found`/malformed failures use
+  job-specific warnings ("AWX inspection job was unavailable." / "AWX
+  inspection job data was malformed.") instead of job-event wording, while
+  other launch/status failures keep the shared generic supplemental-inspection
+  warnings.
 
 Missing-data finding: no fixture or repository file contains run
 `01MAZ2M77H3C8TSHR534PA0TMW` or AWX job `18153`. Recorded live fixtures cover
