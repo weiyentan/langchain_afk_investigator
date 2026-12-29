@@ -283,3 +283,48 @@ provider diagnosis/configuration verification in
 by documenting effective provider selection/precedence, failure mapping,
 offline evidence status and the safe read-only operator verification procedure
 before or outside a live investigation request.
+
+## Live verification
+
+**Status: OPEN — NOT YET OBSERVED.** Live verification of the #56 tool-call
+diagnostics has not been performed: the verification environment lacked a paid
+OpenRouter credential, reachable AWX job visibility and a deployed #56 build.
+Nothing below is recorded; verification stays open until actually observed.
+
+### Prerequisites (names only; values never recorded)
+
+- Paid OpenRouter model: `AFK_INVESTIGATION_PROVIDER` (set to `openrouter`),
+  `AFK_INVESTIGATION_MODEL`, `OPENROUTER_BASE_URL`, `OPENROUTER_API_KEY`.
+- Read-only AWX visibility: `AFK_AWX_BASE_URL`, `AFK_AWX_TOKEN`, tool settings
+  (`AFK_AWX_CLUSTER_CONTEXT`, `AFK_AWX_OPENCODE_DATABASE_PATH`,
+  `AFK_AWX_FASTAPI_GATEWAY_URL`, `AFK_AWX_FASTAPI_GATEWAY_NAMESPACE`,
+  `AFK_AWX_FASTAPI_GATEWAY_POD`, `AFK_AWX_KUBERNETES_TEMPLATE_ID`,
+  `AFK_AWX_OPENCODE_ACTIVITY_TEMPLATE_ID`, `AFK_AWX_OPENCODE_RUNNER_TEMPLATE_ID`,
+  `AFK_AWX_FASTAPI_GATEWAY_TEMPLATE_ID`) and an authorized AWX CLI or job view.
+- Deployed endpoint and Gateway context: a #56 revision with
+  `afk_investigator.diagnostics` at `INFO`, `POST /v1/investigations`
+  reachable (`AFK_INVESTIGATOR_HOST`, `AFK_INVESTIGATOR_PORT`,
+  `AFK_API_AUTH_TOKEN` when enabled) and Gateway access
+  (`AFK_GATEWAY_BASE_URL`, `AFK_GATEWAY_TOKEN`) for an `afk_run_id`.
+
+### Procedure (all steps read-only)
+
+1. Deploy the #56 build and confirm `provider_diagnostic` events on
+   `afk_investigator.diagnostics`.
+2. Repeat the prior AFK investigation with the paid OpenRouter model; record
+   the sanitized summary event fields (`structured_output`,
+   `structured_output_reason` and the tool-call fields).
+3. Run a controlled tool-using investigation and compare
+   `tool_calls_requested`, `tool_calls_accepted`, `tool_calls_rejected`,
+   `awx_inspection_launches_executed`, `tool_names`, `rejection_reasons` with
+   actual read-only AWX inspection jobs (counts, templates, job IDs), within 3
+   calls, the 180-second graph deadline and 50 evidence records.
+4. Run a safe controlled rejection case (`unknown_tool`, `invalid_arguments`,
+   `unavailable_tool` or `over_budget`); record sanitized
+   `rejection_reason`/`rejection_reasons`, allowlisted `tool_name` behavior
+   and `tool_call_count`.
+5. Record only sanitized evidence: image revision/digest presence, diagnostic
+   JSON events, fixed response codes, numeric HTTP status and read-only AWX job
+   IDs/templates/counts. Never record credentials, tokens, prompts, model
+   payloads, raw tool arguments, unknown tool names, raw AWX payloads,
+   sensitive logs or session identifiers.
