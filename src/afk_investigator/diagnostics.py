@@ -11,7 +11,7 @@ import json
 import logging
 import re
 import uuid
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from .tool_constants import (
     ALLOWED_TOOL_NAMES,
@@ -49,6 +49,32 @@ FAILURE_CATEGORIES = frozenset(
     )
 )
 _CORRELATION_ID_PATTERN = re.compile(r"^[0-9a-f]{32}$")
+MAX_VALIDATION_REASONS = 5
+MAX_VALIDATION_REASON_LENGTH = 120
+_VALIDATION_REASON_PATTERN = re.compile(
+    r"\A[a-z][a-z0-9_]{0,39}(?:\[\d{1,3}\])?"
+    r"(?:\.[a-z][a-z0-9_]{0,39}(?:\[\d{1,3}\])?)*"
+    r":[a-z][a-z0-9_]{0,39}\Z"
+)
+_VALIDATION_FAILURE_CATEGORIES = frozenset(
+    (
+        "empty_output",
+        "malformed_output",
+        "policy_violation",
+        "ungrounded_output",
+    )
+)
+STRUCTURED_OUTPUT_MODES = frozenset(
+    ("json_schema", "json_object", "prompt_only")
+)
+STRUCTURED_OUTPUT_REASONS = frozenset(
+    (
+        "provider_unsupported",
+        "json_schema_provider_unsupported",
+        "json_schema_model_unsupported",
+        "tools_bound",
+    )
+)
 
 
 def new_correlation_id() -> str:
@@ -89,6 +115,32 @@ def _safe_tool_call_count(value: Any) -> Optional[int]:
     return None
 
 
+def _safe_validation_reasons(value: Any) -> Optional[List[str]]:
+    if not isinstance(value, (list, tuple)):
+        return None
+    reasons: List[str] = []
+    for item in value:
+        if len(reasons) >= MAX_VALIDATION_REASONS:
+            break
+        if not isinstance(item, str):
+            continue
+        if not item or len(item) > MAX_VALIDATION_REASON_LENGTH:
+            continue
+        if not _VALIDATION_REASON_PATTERN.fullmatch(item):
+            continue
+        if item not in reasons:
+            reasons.append(item)
+    return reasons or None
+
+
+def _safe_structured_output(
+    value: Any, allowed: frozenset
+) -> Optional[str]:
+    if isinstance(value, str) and value in allowed:
+        return value
+    return None
+
+
 def extract_http_status(exc: BaseException) -> Optional[int]:
     """Extract only a bounded numeric upstream HTTP status from an exception."""
     status_code = getattr(exc, "status_code", None)
@@ -111,6 +163,9 @@ def build_diagnostic_event(
     rejection_reason: Any = None,
     tool_name: Any = None,
     tool_call_count: Any = None,
+    validation_reasons: Any = None,
+    structured_output: Any = None,
+    structured_output_reason: Any = None,
 ) -> Optional[Dict[str, Any]]:
     """Build an allowlisted diagnostic event; invalid operations are dropped."""
     if (
@@ -127,6 +182,7 @@ def build_diagnostic_event(
         else:
             category = "unexpected_error"
     tool_rejected = category == "tool_call_rejected"
+    summary_operation = operation == "summary"
     return {
         "event": EVENT_NAME,
         "correlation_id": ensure_correlation_id(correlation_id),
@@ -142,6 +198,24 @@ def build_diagnostic_event(
         "tool_call_count": (
             _safe_tool_call_count(tool_call_count) if tool_rejected else None
         ),
+        "validation_reasons": (
+            _safe_validation_reasons(validation_reasons)
+            if summary_operation
+            and category in _VALIDATION_FAILURE_CATEGORIES
+            else None
+        ),
+        "structured_output": (
+            _safe_structured_output(structured_output, STRUCTURED_OUTPUT_MODES)
+            if summary_operation
+            else None
+        ),
+        "structured_output_reason": (
+            _safe_structured_output(
+                structured_output_reason, STRUCTURED_OUTPUT_REASONS
+            )
+            if summary_operation
+            else None
+        ),
     }
 
 
@@ -156,6 +230,9 @@ def emit_provider_diagnostic(
     rejection_reason: Any = None,
     tool_name: Any = None,
     tool_call_count: Any = None,
+    validation_reasons: Any = None,
+    structured_output: Any = None,
+    structured_output_reason: Any = None,
 ) -> Optional[Dict[str, Any]]:
     """Emit one bounded diagnostic event; failures/skips are WARNING, success INFO."""
     event = build_diagnostic_event(
@@ -168,6 +245,9 @@ def emit_provider_diagnostic(
         rejection_reason=rejection_reason,
         tool_name=tool_name,
         tool_call_count=tool_call_count,
+        validation_reasons=validation_reasons,
+        structured_output=structured_output,
+        structured_output_reason=structured_output_reason,
     )
     if event is None:
         return None

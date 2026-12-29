@@ -22,7 +22,7 @@ Events use the standard Python logger `afk_investigator.diagnostics`. Each
 event is a single-line JSON object:
 
 ```json
-{"correlation_id":"0123456789abcdef0123456789abcdef","event":"provider_diagnostic","failure_category":"rate_limited","http_status":429,"operation":"explanation","outcome":"failed","provider":"openai","rejection_reason":null,"tool_call_count":null,"tool_name":null}
+{"correlation_id":"0123456789abcdef0123456789abcdef","event":"provider_diagnostic","failure_category":"malformed_output","http_status":null,"operation":"summary","outcome":"failed","provider":"openrouter","rejection_reason":null,"structured_output":"prompt_only","structured_output_reason":"tools_bound","tool_call_count":null,"tool_name":null,"validation_reasons":["findings[0].evidence_ids:unknown_evidence"]}
 ```
 
 - Failed and skipped calls are logged at `WARNING`.
@@ -68,6 +68,9 @@ than raw HTTP client logs.
 | `rejection_reason` | Distinct bounded reason for a summary-graph `tool_call_rejected` failure (`malformed`, `unknown_tool`, `unavailable_tool`, `invalid_arguments`, `over_budget`); `null` otherwise, including explanation output-guardrail `tool_call_rejected` events. |
 | `tool_name` | Allowlisted inspection tool name involved in a summary-graph `tool_call_rejected` failure when it is one of the four known read-only tools; `null` otherwise. Arbitrary model-supplied or unknown tool names are never echoed. |
 | `tool_call_count` | Number of supplemental tool calls already used in the graph loop when a summary-graph `tool_call_rejected` failure occurred (0–3); `null` otherwise. |
+| `validation_reasons` | Bounded list (at most 5, each at most 120 characters) of safe `<field path>:<reason code>` strings for summary output failures (`empty_output`, `malformed_output`, `policy_violation`, `ungrounded_output`); `null` otherwise. Examples: `findings[0].evidence_ids:unknown_evidence`, `hypotheses[1].confirmed:must_be_false`, `output:invalid_json`. Only allowlisted grammar tokens are kept; model-supplied keys, text, evidence IDs and raw payloads are never included. |
+| `structured_output` | Effective summary response-format mode when known: `json_schema`, `json_object` or `prompt_only`. `null` for explanation operations and custom/scripted models. |
+| `structured_output_reason` | Fixed fallback reason when the summary could not use strict `json_schema`: `provider_unsupported`, `json_schema_provider_unsupported`, `json_schema_model_unsupported` or `tools_bound`; `null` when no fallback occurred or for non-summary operations. |
 
 ### Failure categories
 
@@ -82,7 +85,7 @@ than raw HTTP client logs.
 | `timed_out` | Model call exceeded the remaining shared request budget/timeout. |
 | `deadline_exceeded` | Shared budget/deadline was already exhausted before a call was attempted; outcome is `skipped`. |
 | `empty_output` | Upstream responded but returned an empty result. |
-| `malformed_output` | Upstream responded but output could not be parsed/validated. |
+| `malformed_output` | Upstream responded but output could not be parsed/validated. For summary operations `validation_reasons` identifies the first safe failing field path/reason (for example `output:invalid_json`, `root:unexpected_field`, `findings[0]:unexpected_field`). |
 | `tool_call_rejected` | Model attempted a disallowed/excessive tool call (explanations have no tools; summary tools must be available, validated and within the call limit). For summary-graph rejections `rejection_reason` distinguishes the specific rejection path. |
 | `action_claim`, `decision_mismatch`, `ungrounded_output`, `policy_violation` | Output guardrail rejected model text/summary (for example an action claim, contradiction of deterministic fields, ungrounded citation, or leaked secret/echo). A finalize-guard `ungrounded_output` failure can follow an earlier `summary` success event for the same `correlation_id` (see Correlation semantics). |
 | `unexpected_error` | An unclassified failure occurred; raw exception text is not logged. |
@@ -100,6 +103,32 @@ When a summary-graph tool call is rejected (`operation: "summary"`, `failure_cat
 | `over_budget` | The requested tool calls would exceed the shared three-call supplemental inspection limit. |
 
 `tool_name` is emitted only for one of the four allowlisted tool names; unknown or model-supplied names are replaced with `null` so a credential-shaped name cannot leak. When the rejected call still identifies an allowlisted tool, `tool_name` reports it; for `over_budget`, it is the first allowlisted tool in the rejected batch. `tool_call_count` is the bounded count of supplemental tool calls already used before the rejected turn when the rejection occurred. Raw tool arguments, credentials, model payloads and session identifiers are never included.
+
+### Summary field-level validation reasons and structured output
+
+For summary output failures, `validation_reasons` reports safe field-level
+validation findings without changing the public `summary.failure.code`.
+Reasons use the bounded `<field path>:<reason code>` grammar (for example
+`findings[0].evidence_ids:unknown_evidence`, `hypotheses[1].confirmed:must_be_false`,
+`next_checks[0]:must_be_string_or_object`, `findings[0].text:secret_echo`,
+`output:invalid_json`, `root:unexpected_field`). Model-supplied top-level or
+item keys are reported only as `:unexpected_field`, never echoed. The list is
+deduplicated, capped at 5 items and each item at most 120 characters; any
+value that does not match the safe grammar is dropped. The field is `null`
+for successes, non-summary operations and failure categories other than
+`empty_output`, `malformed_output`, `policy_violation` and
+`ungrounded_output`.
+
+`structured_output` and `structured_output_reason` record how the summary
+request was constrained: strict `json_schema` for supported OpenAI/OpenRouter
+models, `json_object` fallbacks for legacy OpenAI models or OpenCode Go
+(`json_schema_model_unsupported` / `json_schema_provider_unsupported`), and
+`prompt_only` with `provider_unsupported` for unsupported providers. When
+allowlisted inspection tools are bound, ChatOpenAI's strict auto-parsing path
+rejects non-strict tools, so the summary request keeps tools without a
+conflicting `response_format` and records `prompt_only` / `tools_bound`. These
+fields are informational only; they do not alter deterministic decisions,
+read-only permissions, request budgets or retry behavior.
 
 ## Interpreting common signals
 
@@ -123,6 +152,13 @@ When a summary-graph tool call is rejected (`operation: "summary"`, `failure_cat
   `http_status` when available (for example 500/503); `unavailable` indicates a
   connection/transport failure without an HTTP status; `unexpected_error`
   covers unclassified failures.
+- **Malformed summary output:** inspect `validation_reasons` to identify the
+  first safe failing field path and reason code, and inspect
+  `structured_output` / `structured_output_reason` to see whether the request
+  used strict schema constraints, JSON object mode or prompt-only fallback (for
+  example `tools_bound` when allowlisted inspection tools were attached). After
+  deployment, repeat the same investigation and record the live outcome as
+  described in `docs/graph-investigation.md`.
 - **Success:** `outcome: "success"` with `failure_category: null` means the
   provider call completed and its output passed the path's validation. For a
   summary investigation that uses tools, each successful model turn can emit a
@@ -178,6 +214,7 @@ Diagnostic events only contain allowlisted, bounded fields. They never include:
 - raw provider error messages, response bodies, or exception text
 - generated prompts or model payloads
 - raw tool-call arguments or arbitrary model-supplied tool names (only allowlisted tool names may appear in `tool_name`)
+- model-supplied summary keys, text, evidence IDs or payloads (only sanitized `validation_reasons` field paths/reason codes and allowlisted `structured_output` / `structured_output_reason` enums may appear)
 - OpenCode Go conversation session identifiers (`x-opencode-session`)
 - full base URLs or arbitrary provider selector strings
 - environment variable dumps or model names

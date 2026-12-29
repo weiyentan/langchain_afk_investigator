@@ -362,6 +362,144 @@ def run_summary(model: Any) -> Any:
     return asyncio.run(investigator.investigate(RUN_ID, RequestBudget(30.0)))
 
 
+def test_diagnostic_event_validation_reasons_and_structured_output_are_sanitized():
+    reasons = [
+        "findings[0].evidence_ids:unknown_evidence",
+        "findings[0].evidence_ids:unknown_evidence",
+        RAW_ERROR_CANARY,
+        "hypotheses[1].confirmed:must_be_false",
+        "output:invalid_json",
+        "findings:too_many_items",
+        "next_checks[0].text:too_long",
+        "findings[1].text:secret_echo",
+        "findings[0].text:unknown evidence",
+        "x" * 200,
+        123,
+    ]
+    event = build_diagnostic_event(
+        correlation_id="d" * 32,
+        operation="summary",
+        provider="openrouter",
+        outcome="failed",
+        failure_category="malformed_output",
+        validation_reasons=reasons,
+        structured_output="json_schema",
+        structured_output_reason=None,
+    )
+    assert event is not None
+    assert event["validation_reasons"] == [
+        "findings[0].evidence_ids:unknown_evidence",
+        "hypotheses[1].confirmed:must_be_false",
+        "output:invalid_json",
+        "findings:too_many_items",
+        "next_checks[0].text:too_long",
+    ]
+    assert event["structured_output"] == "json_schema"
+    assert event["structured_output_reason"] is None
+    assert_redacted(json.dumps(event))
+    assert RAW_ERROR_CANARY not in json.dumps(event)
+
+    only_unsafe_reasons = build_diagnostic_event(
+        correlation_id="e" * 32,
+        operation="summary",
+        provider="openrouter",
+        outcome="failed",
+        failure_category="ungrounded_output",
+        validation_reasons=[
+            RAW_ERROR_CANARY,
+            "findings[0].text:" + ("y" * 200),
+            "findings[0].text:",
+            ":missing_field",
+            "findings[0].text:UPPER",
+            None,
+        ],
+        structured_output=MODEL_KEY,
+        structured_output_reason=MODEL_KEY,
+    )
+    assert only_unsafe_reasons is not None
+    assert only_unsafe_reasons["validation_reasons"] is None
+    assert only_unsafe_reasons["structured_output"] is None
+    assert only_unsafe_reasons["structured_output_reason"] is None
+    assert_redacted(json.dumps(only_unsafe_reasons))
+
+    for kwargs in (
+        {
+            "operation": "explanation",
+            "outcome": "failed",
+            "failure_category": "malformed_output",
+            "validation_reasons": ["output:invalid_json"],
+            "structured_output": "json_schema",
+            "structured_output_reason": "tools_bound",
+        },
+        {
+            "operation": "summary",
+            "outcome": "success",
+            "validation_reasons": ["output:invalid_json"],
+            "structured_output": "json_schema",
+            "structured_output_reason": "tools_bound",
+        },
+        {
+            "operation": "summary",
+            "outcome": "failed",
+            "failure_category": "tool_call_rejected",
+            "validation_reasons": ["output:invalid_json"],
+            "structured_output": "json_object",
+            "structured_output_reason": "json_schema_model_unsupported",
+        },
+    ):
+        scoped = build_diagnostic_event(
+            correlation_id="f" * 32,
+            provider="openrouter",
+            **kwargs,
+        )
+        assert scoped is not None
+        assert scoped["validation_reasons"] is None
+        if kwargs["operation"] == "explanation":
+            assert scoped["structured_output"] is None
+            assert scoped["structured_output_reason"] is None
+        else:
+            assert scoped["structured_output"] in ("json_schema", "json_object")
+        assert_redacted(json.dumps(scoped))
+
+
+def test_summary_malformed_field_reason_logged_without_payload_leak(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    content = '{"findings": [{"text": "' + RAW_ERROR_CANARY + '", "evidence_ids": []'
+
+    def respond(record: Dict[str, Any]) -> Any:
+        del record
+        return 200, chat_completion(content)
+
+    with ModelStubServer(respond) as stub:
+        caplog.clear()
+        model = LangChainInvestigationModel(
+            ExplanationConfig(
+                provider="openrouter",
+                model="google/gemini-2.5-flash-lite",
+                base_url=stub.base_url + "/v1",
+                api_key=MODEL_KEY,
+            )
+        )
+        result = run_summary(model)
+
+    assert result.failure_code == "malformed_output"
+    assert result.summary["status"] == "unavailable"
+    assert result.summary["failure"]["code"] == "malformed_output"
+    event = only_event(caplog)
+    assert event["operation"] == "summary"
+    assert event["provider"] == "openrouter"
+    assert event["outcome"] == "failed"
+    assert event["failure_category"] == "malformed_output"
+    assert event["validation_reasons"] == ["output:invalid_json"]
+    assert event["structured_output"] == "prompt_only"
+    assert event["structured_output_reason"] == "tools_bound"
+    assert_redacted(caplog.text)
+    assert_redacted(json.dumps(event))
+    assert RAW_ERROR_CANARY not in caplog.text
+    assert RAW_ERROR_CANARY not in json.dumps(event)
+
+
 def test_diagnostic_event_sanitizer_is_allowlisted_and_bounded() -> None:
     event = build_diagnostic_event(
         correlation_id="x" * 500 + MODEL_KEY,
@@ -386,6 +524,9 @@ def test_diagnostic_event_sanitizer_is_allowlisted_and_bounded() -> None:
         "rejection_reason",
         "tool_name",
         "tool_call_count",
+        "validation_reasons",
+        "structured_output",
+        "structured_output_reason",
     }
     assert event["event"] == "provider_diagnostic"
     assert event["operation"] == "explanation"
@@ -396,6 +537,9 @@ def test_diagnostic_event_sanitizer_is_allowlisted_and_bounded() -> None:
     assert event["rejection_reason"] is None
     assert event["tool_name"] is None
     assert event["tool_call_count"] is None
+    assert event["validation_reasons"] is None
+    assert event["structured_output"] is None
+    assert event["structured_output_reason"] is None
     assert_correlation_id(event)
     assert_redacted(json.dumps(event))
 

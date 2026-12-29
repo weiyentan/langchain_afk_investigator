@@ -446,6 +446,94 @@ See [docs/awx-integration.md — Issue #50 investigation findings](awx-integrati
 for the canonical detailed findings, missing-data note and post-deployment
 retest checklist.
 
+## Issue #52 structured summary reliability
+
+The deployed OpenRouter Gemini Flash Lite integration returned
+`malformed_output` for the structured summary while the narrative explanation
+succeeded.  The public failure code was accurate but collapsed every shape,
+type, citation or policy rejection into one sanitized code without a field
+path.  Issue #52 makes the summary path more reliable and diagnosable without
+changing the public failure codes, deterministic decisions, read-only
+permissions or API response schema.
+
+### Best-effort schema-constrained output
+
+When the summary request has no bound inspection tools, the adapter applies a
+provider-appropriate OpenAI-compatible `response_format`:
+
+| Provider | Effective mode | Fallback reason |
+| --- | --- | --- |
+| `openai` (modern models) | strict `json_schema` (`investigation_summary`) | none |
+| `openai` legacy (`gpt-3*`, `gpt-4`, `gpt-4-*`) | `json_object` | `json_schema_model_unsupported` |
+| `openrouter` (including Gemini Flash Lite) | strict `json_schema` (`investigation_summary`) | none; legacy OpenAI slugs use `json_object` with `json_schema_model_unsupported` |
+| `opencode_go` | `json_object` | `json_schema_provider_unsupported` |
+| other/none/custom | `prompt_only` | `provider_unsupported` (or `null` for custom scripted models) |
+
+The strict schema requires `findings`, `hypotheses` and `next_checks`, forbids
+additional object properties, and fixes `hypotheses[].confirmed` to `false`.
+It does not relax server-side validation: `_parse_summary` remains
+authoritative for item/text limits, duplicate or unavailable evidence
+references and content-policy checks.
+
+When allowlisted inspection tools are bound, the request keeps the tool
+metadata and does **not** combine it with `response_format`: ChatOpenAI routes
+any `response_format` request through the OpenAI SDK strict auto-parsing path,
+which rejects the non-strict allowlisted inspection tools (their approved
+arguments are optional), and forcing a schema alongside tools can break
+tool-call responses.  Tool-bound turns therefore use `prompt_only` and record
+the bounded fallback reason `tools_bound` in the summary diagnostic event.
+Fake/offline and custom models are unaffected and never require provider
+support.
+
+### Parsing and field-level validation reasons
+
+Summary parsing still fails closed on ambiguous or invalid output, but now
+normalizes a single fenced JSON block (` ``` ` or `~~~`, optionally surrounded
+by prose), a BOM, or one JSON object embedded in introductory prose before
+strict `json.loads`.  Multiple blocks/objects, arrays, unknown top-level keys
+and invalid JSON are rejected as before.
+
+Every `_parse_summary` rejection now carries one safe structured reason using a
+bounded `<field path>:<reason code>` grammar, for example:
+
+- `output:invalid_json`, `output:not_object`, `output:empty`
+- `root:unexpected_field` (model-supplied key names are never echoed)
+- `findings[0]:unexpected_field`, `findings[0].text:too_long`
+- `findings[0].evidence_ids:unknown_evidence`, `...:duplicate`,
+  `...:must_be_non_empty_list`
+- `hypotheses[1].confirmed:must_be_false`,
+  `next_checks[0]:must_be_string_or_object`
+- `findings[0].text:secret_echo`, `...:forbidden_marker`, `...:action_claim`
+
+The public summary failure codes remain `empty_output`, `malformed_output`,
+`policy_violation` and `ungrounded_output`; finalization still re-checks
+citations and emits `ungrounded_output` with the same safe field reason when
+post-cap handling drops a cited evidence ID.  Reasons are propagated to the
+existing summary provider diagnostic event as a bounded allowlisted
+`validation_reasons` list (at most 5 items, each at most 120 characters),
+alongside `structured_output` and `structured_output_reason`.  Raw prompts,
+model payloads, model-supplied keys/evidence IDs, credentials and session
+identifiers are never included.  See
+[`docs/provider-diagnostics.md`](provider-diagnostics.md) for the event fields
+and sanitizer rules.
+
+### Post-deployment retest requirement
+
+The live provider path cannot be exercised from the offline implementation
+worktree.  After deployment, repeat the same investigation against the
+deployed OpenRouter Gemini Flash Lite integration and record the live outcome:
+
+- Confirm the response `summary.status` is `ok` (or, if still failing, the
+  fixed failure code and bounded `validation_reasons` for the failing field).
+- Inspect the `afk_investigator.diagnostics` summary event for
+  `structured_output` / `structured_output_reason` (for example `json_schema`
+  on a tool-free request, or `prompt_only` / `tools_bound` when allowlisted
+  inspection tools are attached) and confirm no raw model payload, prompt,
+  credential or session value appears in logs.
+- Confirm deterministic `decision`, `failure_stage`, evidence, bindings, source
+  states, uncertainties and read-only permissions are unchanged by the summary
+  outcome.
+
 ## Required test coverage
 
 The implementation must add or update offline API-level graph tests covering:
@@ -464,6 +552,10 @@ The implementation must add or update offline API-level graph tests covering:
   launch `POST`, bounded status polls up to `MAX_JOB_POLLS` and one bounded
   events `GET`), 180-second hard deadline, shared request budget and
   50-record cap, plus tool failures and partial/informational status;
+- Issue #52 summary reliability: provider-to-summary valid and malformed
+  responses (including fenced/prose JSON), bounded field-level validation
+  reasons and redaction, supported versus fallback structured-output modes and
+  tool-bound fallback, unchanged deterministic fields and API compatibility;
 - OpenCode Go summary transport through the local OpenAI-compatible stub:
   `x-opencode-session`, fixed application User-Agent, API-key Bearer auth,
   canonical Go base URL default and override semantics, one stable opaque
