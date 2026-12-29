@@ -19,6 +19,8 @@ from afk_investigator.awx import (
     AwxConfig,
     AwxFetchResult,
     AwxInspectionError,
+    MAX_JOB_EVENT_PAGES,
+    MAX_JOB_EVENT_RECORDS,
 )
 from afk_investigator.budget import RequestBudget
 from afk_investigator.gateway import GatewayConfig, GatewayFetchResult
@@ -41,6 +43,14 @@ EXCEPTION_TEXT = "raw exception text must not escape"
 def load_events_fixture() -> Dict[str, Any]:
     return json.loads(
         (FIXTURES / "job_events_cluster_overview.json").read_text(encoding="utf-8")
+    )
+
+
+def load_job_18165_events_fixture() -> Dict[str, Any]:
+    return json.loads(
+        (
+            FIXTURES / "job_events_cluster_overview_job_18165.json"
+        ).read_text(encoding="utf-8")
     )
 
 
@@ -378,6 +388,326 @@ def test_cluster_overview_uses_approved_template_normalizes_events_and_redacts(c
 def post_investigation_timed_inner(gateway, awx, model, **kwargs):
     with TestClient(make_app(gateway, awx, model, **kwargs)) as client:
         return client.post("/v1/investigations", json={"afk_run_id": RUN_ID})
+
+
+def test_cluster_overview_normalizes_ansible_facts_nested_job_18165_fixture():
+    awx = FakeAwx(events_payload=load_job_18165_events_fixture())
+    adapter = AwxInspectionAdapter(awx, cluster_context=CLUSTER_CONTEXT)
+    envelope = asyncio.run(
+        adapter.inspect_cluster_overview(RUN_ID, budget=RequestBudget(5.0))
+    )
+
+    assert envelope.status == "ok"
+    assert envelope.target == CLUSTER_CONTEXT
+    assert envelope.warnings == []
+    assert len(envelope.evidence) == 15
+    fact_values = {item["fact_value"] for item in envelope.evidence}
+    assert "cluster_overview[public-prod].nodes_total=3" in fact_values
+    assert "cluster_overview[public-prod].pods_running=12" in fact_values
+    assert "cluster_overview[public-prod].kubernetes_version=v1.28.3" in fact_values
+    for item in envelope.evidence:
+        assert item["source"] == "awx"
+        assert item["fact_kind"] == "inspection_result"
+        assert item["fact_state"] == "established"
+        assert item["source_link"] == AWX_BASE + "/api/v2/jobs/42/"
+        assert item["identity"] == {
+            "afk_run_id": RUN_ID,
+            "execution_id": None,
+        }
+    serialized = json.dumps(envelope.to_dict())
+    for forbidden in (
+        AWX_TOKEN,
+        RAW_EVENT_SECRET,
+        RAW_STDOUT_SECRET,
+        "ansible_facts",
+        "event_data",
+        "stdout",
+        "raw_secret",
+    ):
+        assert forbidden not in serialized
+
+
+@pytest.mark.parametrize(
+    "payload_shape",
+    ["bare_list", "ansible_facts_wrapper", "msg_wrapper", "named_var_wrapper"],
+)
+def test_cluster_overview_accepts_alternate_event_envelopes(payload_shape):
+    contract_payload = {
+        "query": "cluster_overview",
+        "cluster_context": CLUSTER_CONTEXT,
+        "facts": {
+            "nodes_total": 3,
+            "nodes_ready": 3,
+            "kubernetes_version": "  v1.28.3\n",
+        },
+    }
+    result = contract_payload
+    if payload_shape == "ansible_facts_wrapper":
+        result = {"ansible_facts": contract_payload, "changed": False}
+    elif payload_shape == "msg_wrapper":
+        result = {"msg": contract_payload, "changed": False}
+    elif payload_shape == "named_var_wrapper":
+        result = {"cluster_overview": contract_payload, "changed": False}
+    event = {
+        "id": 91,
+        "job": 42,
+        "event": "runner_on_ok",
+        "counter": 1,
+        "finished": FIXED_NOW,
+        "event_data": {"task": "cluster_overview", "res": result},
+    }
+    payload = [event] if payload_shape == "bare_list" else {"results": [event]}
+    awx = FakeAwx(events_payload=payload)
+    adapter = AwxInspectionAdapter(awx, cluster_context=CLUSTER_CONTEXT)
+    envelope = asyncio.run(
+        adapter.inspect_cluster_overview(RUN_ID, budget=RequestBudget(5.0))
+    )
+
+    assert envelope.status == "ok"
+    assert envelope.warnings == []
+    fact_values = {item["fact_value"] for item in envelope.evidence}
+    assert fact_values == {
+        "cluster_overview[public-prod].nodes_total=3",
+        "cluster_overview[public-prod].nodes_ready=3",
+        "cluster_overview[public-prod].kubernetes_version=v1.28.3",
+    }
+
+
+def test_cluster_overview_marks_incomplete_event_page_as_truncated():
+    event = load_events_fixture()["results"][0]
+    awx = FakeAwx(
+        events_payload={
+            "count": 2,
+            "next": AWX_BASE + "/api/v2/jobs/42/job_events/?page=2&page_size=50",
+            "results": [event],
+        }
+    )
+    adapter = AwxInspectionAdapter(awx, cluster_context=CLUSTER_CONTEXT)
+    envelope = asyncio.run(
+        adapter.inspect_cluster_overview(RUN_ID, budget=RequestBudget(5.0))
+    )
+
+    assert envelope.status == "partial"
+    assert envelope.evidence
+    assert "AWX job-event data was truncated." in envelope.warnings
+    assert "AWX job events contained no cluster_overview result." not in envelope.warnings
+
+
+def test_cluster_overview_restores_result_from_later_paginated_event_page():
+    seen: List[httpx.Request] = []
+    events = load_events_fixture()["results"]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if request.method == "POST":
+            return httpx.Response(202, json={"id": 42, "status": "successful"})
+        if request.url.path == "/api/v2/jobs/42/":
+            return httpx.Response(200, json={"id": 42, "status": "successful"})
+        if request.url.path == "/api/v2/jobs/42/job_events/":
+            if request.url.params.get("page") == "2":
+                return httpx.Response(
+                    200,
+                    json={"count": 2, "next": None, "results": [events[0]]},
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "count": 2,
+                    "next": (
+                        AWX_BASE
+                        + "/api/v2/jobs/42/job_events/?page=2&page_size=50"
+                    ),
+                    "results": [{"id": 90, "event": "playbook_on_start"}],
+                },
+            )
+        return httpx.Response(404, json={"detail": "Not found."})
+
+    client = AwxClient(
+        AwxConfig(
+            base_url=AWX_BASE,
+            token=AWX_TOKEN,
+            cluster_context=CLUSTER_CONTEXT,
+        ),
+        transport=httpx.MockTransport(handler),
+        now=lambda: FIXED_NOW,
+    )
+    adapter = AwxInspectionAdapter(
+        client, cluster_context=CLUSTER_CONTEXT, poll_interval_seconds=0.001
+    )
+    envelope = asyncio.run(
+        adapter.inspect_cluster_overview(RUN_ID, budget=RequestBudget(5.0))
+    )
+
+    assert envelope.status == "ok"
+    assert envelope.warnings == []
+    assert envelope.evidence
+    assert all(item["fact_value"].startswith("cluster_overview[public-prod].") for item in envelope.evidence)
+    event_requests = [
+        request
+        for request in seen
+        if request.url.path == "/api/v2/jobs/42/job_events/"
+    ]
+    assert len(event_requests) == 2
+    assert [request.url.params.get("page") for request in event_requests] == [
+        None,
+        "2",
+    ]
+    assert all(
+        request.headers["authorization"] == "Bearer {}".format(AWX_TOKEN)
+        for request in event_requests
+    )
+
+
+def test_awx_fetch_job_events_rejects_unsafe_next_link_without_credentials():
+    seen: List[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "count": 2,
+                "next": "https://evil.example.invalid/api/v2/jobs/42/job_events/?page=2",
+                "results": [load_events_fixture()["results"][0]],
+            },
+        )
+
+    client = AwxClient(
+        AwxConfig(base_url=AWX_BASE, token=AWX_TOKEN),
+        transport=httpx.MockTransport(handler),
+        now=lambda: FIXED_NOW,
+    )
+    with pytest.raises(AwxInspectionError) as exc:
+        asyncio.run(client.fetch_job_events("42"))
+
+    assert exc.value.code == "malformed_response"
+    assert len(seen) == 1
+    assert seen[0].url.host == "awx.example.invalid"
+
+
+def test_awx_fetch_job_events_is_bounded_when_pagination_never_ends():
+    seen: List[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        page = int(request.url.params.get("page", "1"))
+        return httpx.Response(
+            200,
+            json={
+                "count": 1000,
+                "next": (
+                    AWX_BASE
+                    + "/api/v2/jobs/42/job_events/?page={}&page_size=50".format(
+                        page + 1
+                    )
+                ),
+                "results": [
+                    {
+                        "id": page,
+                        "event": "playbook_on_task_start",
+                        "counter": page,
+                    }
+                ],
+            },
+        )
+
+    client = AwxClient(
+        AwxConfig(base_url=AWX_BASE, token=AWX_TOKEN),
+        transport=httpx.MockTransport(handler),
+        now=lambda: FIXED_NOW,
+    )
+    payload = asyncio.run(client.fetch_job_events("42"))
+
+    assert len(seen) <= MAX_JOB_EVENT_PAGES
+    assert len(payload["results"]) <= MAX_JOB_EVENT_RECORDS
+    assert payload["next"] is not None
+    assert payload["truncated"] is True
+
+
+@pytest.mark.parametrize(
+    "overrides,expected_status,expected_warnings",
+    [
+        (
+            {
+                "launch_status": "failed",
+                "events_payload": {
+                    "results": [
+                        {
+                            "id": 1,
+                            "job": 42,
+                            "event": "runner_on_failed",
+                            "counter": 1,
+                            "finished": FIXED_NOW,
+                            "event_data": {
+                                "task": "cluster_overview",
+                                "res": {
+                                    "failed": True,
+                                    "msg": "raw fabricator output must-not-escape",
+                                },
+                            },
+                        }
+                    ]
+                },
+            },
+            "error",
+            [
+                "AWX job events contained no cluster_overview result.",
+                "AWX inspection job did not complete successfully.",
+            ],
+        ),
+        (
+            {
+                "launch_status": "successful",
+                "events_error": AwxInspectionError("not_found"),
+            },
+            "unavailable",
+            ["AWX job-event data was unavailable."],
+        ),
+        (
+            {
+                "launch_status": "successful",
+                "events_payload": {
+                    "results": [
+                        {
+                            "id": 1,
+                            "job": 42,
+                            "event": "runner_on_ok",
+                            "counter": 1,
+                            "finished": FIXED_NOW,
+                            "event_data": {
+                                "task": "cluster_overview",
+                                "res": {
+                                    "query": "cluster_overview",
+                                    "cluster_context": CLUSTER_CONTEXT,
+                                    "facts": "not-a-mapping",
+                                },
+                            },
+                        }
+                    ]
+                },
+            },
+            "error",
+            ["AWX job-event data was malformed."],
+        ),
+    ],
+)
+def test_cluster_overview_distinguishes_template_event_and_normalization_failures(
+    overrides, expected_status, expected_warnings
+):
+    awx = FakeAwx(**overrides)
+    adapter = AwxInspectionAdapter(awx, cluster_context=CLUSTER_CONTEXT)
+    envelope = asyncio.run(
+        adapter.inspect_cluster_overview(RUN_ID, budget=RequestBudget(5.0))
+    )
+
+    assert envelope.status == expected_status
+    assert envelope.target == CLUSTER_CONTEXT
+    assert envelope.evidence == []
+    assert envelope.warnings == expected_warnings
+    serialized = json.dumps(envelope.to_dict())
+    assert AWX_TOKEN not in serialized
+    assert RAW_EVENT_SECRET not in serialized
+    assert "raw fabricator output" not in serialized
 
 
 @pytest.mark.parametrize(

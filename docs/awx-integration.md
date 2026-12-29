@@ -27,10 +27,12 @@ OpenCode activity, OpenCode runner and FastAPI Gateway). It is limited to at
 most 3 supplemental inspection tool launches per investigation, within the
 shared request budget and 180-second hard deadline, capped at 50 evidence
 records; each launch is one allowlisted launch `POST`, bounded status `GET`
-polls up to `MAX_JOB_POLLS` (`600`) and one bounded events `GET`. AWX
-job-event JSON is normalized into existing evidence contracts, and missing
-templates, malformed or unavailable event data, timeouts and tool failures are
-informational or partial (`docs/graph-investigation.md`). Supplemental
+polls up to `MAX_JOB_POLLS` (`600`) and one bounded job-events read (the first
+page plus validated same-origin `next` pages up to `MAX_JOB_EVENT_PAGES` and
+`MAX_JOB_EVENT_RECORDS`). AWX job-event JSON is normalized into existing
+evidence contracts, and missing templates, malformed or unavailable event data,
+timeouts and tool failures are informational or partial
+(`docs/graph-investigation.md`). Supplemental
 inspections never replace or alter required baseline evidence. Sanitized
 supplemental result envelopes are also returned in the optional,
 backward-compatible response `inspections` array.
@@ -48,7 +50,12 @@ remediation, mutation or recovery path. All four allowlisted read-only
 families are implemented. Each family launches only its configured AWX template through
 `POST <base>/api/v2/job_templates/<configured-template-id>/launch/`, then
 reads job status (`GET <base>/api/v2/jobs/<job_id>/`) and one bounded
-job-events page (`GET <base>/api/v2/jobs/<job_id>/job_events/?page_size=50`).
+job-events read starting at
+`GET <base>/api/v2/jobs/<job_id>/job_events/?page_size=50`; additional
+same-origin `next` pages that keep the exact job-events path and only bounded
+`page`/`page_size` parameters are followed up to `MAX_JOB_EVENT_PAGES` (`10`)
+and `MAX_JOB_EVENT_RECORDS` (`200`) rows. Unsafe, cross-origin or malformed
+next links fail closed as `malformed_response` before credentials are sent.
 The fixed query and allowed extra
 variables remain defined in code. Targets and IDs come from trusted runtime
 configuration, never from the model. OpenCode inspections require a proven
@@ -171,10 +178,12 @@ Accept: application/json
   investigation (allowlisted read-only AWX job templates), within the shared
   request budget, 180-second hard deadline and 50 evidence-record cap. Each
   launch is one allowlisted launch `POST`, bounded status `GET` polls up to
-  `MAX_JOB_POLLS` (`600`) and one bounded events `GET`. AWX job-event JSON is
-  normalized into existing evidence contracts, and sanitized result envelopes
-  are returned in the optional, backward-compatible response `inspections`
-  array (`docs/graph-investigation.md`).
+  `MAX_JOB_POLLS` (`600`) and one bounded job-events read (first page plus
+  validated same-origin next pages up to `MAX_JOB_EVENT_PAGES` and
+  `MAX_JOB_EVENT_RECORDS`). AWX job-event JSON is normalized into existing
+  evidence contracts, and sanitized result envelopes are returned in the
+  optional, backward-compatible response `inspections` array
+  (`docs/graph-investigation.md`).
 - The job-list response shape (with optional `next` pagination links) follows
   the actual AWX job wire shape, where `extra_vars` is a JSON string and
   execution/session identity is not present at the top level:
@@ -591,6 +600,73 @@ conflicting bindings should remain unavailable/unproven with no launch, and
 multiple distinct proven sessions should remain ambiguous. Until that retest is
 recorded, live job `18165` inspection outcomes remain unobserved.
 
+## Issue #54 investigation findings (job 18165 / cluster_overview)
+
+Code-level trace and confirmed contract/normalization defects:
+
+- The supplemental inspection launch path uses only the configured read-only
+  template with the fixed `query: "cluster_overview"` and trusted configured
+  `cluster_context` extra vars, followed by bounded job-status polling and a
+  bounded `GET /api/v2/jobs/<job_id>/job_events/?page_size=50`
+  (`src/afk_investigator/awx.py`, `src/afk_investigator/inspection.py`).
+- The cluster normalizer previously accepted only a top-level
+  `event_data.res` object containing `query`, `cluster_context` and `facts`.
+  AWX `runner_on_ok` events from standard Ansible task results (`set_fact`,
+  `debug`, or a named result variable) can nest the contracted object under
+  `event_data.res.ansible_facts`, `event_data.res.msg` or a named variable
+  wrapper. Such events matched the task name but were rejected as a different
+  or malformed scope, producing no cluster evidence and an error/unavailable
+  envelope even when the AWX job succeeded. The normalizer now extracts the
+  contracted object from the direct result or those standard Ansible wrappers
+  and then applies the same fixed query, configured cluster-context match, fact
+  allowlist and bounded coercion. It never reads `event_data.hosts.*` or
+  arbitrary raw event fields.
+- `fetch_job_events` accepted a bare event list while the normalizers required
+  `{"results": [...]}`. The shared event-row extractor now accepts the standard
+  paginated object or a bare list and still rejects other shapes as malformed.
+- Only the first 50 event rows were read and a non-null `next` link was ignored,
+  so a `cluster_overview` `runner_on_ok` event after the first page could never
+  be normalized. `fetch_job_events` now follows validated same-origin
+  job-events `next` pages within the shared budget/deadline,
+  `MAX_JOB_EVENT_PAGES` (`10`) and `MAX_JOB_EVENT_RECORDS` (`200`); an unsafe,
+  cross-origin or malformed `next` link fails closed as `malformed_response`
+  before credentials are sent. A remaining non-null `next`, a `truncated`
+  marker or a `count` larger than the retrieved rows is surfaced as
+  `AWX job-event data was truncated.` with `partial`/`error` status rather than
+  silently reporting clean `ok` or claiming no result.
+- String fact values are trimmed of leading/trailing whitespace and newlines
+  and then full-string allowlist matched, so values such as `" v1.28.3\n"`
+  normalize to `v1.28.3` without relaxing the bounded value allowlist.
+- Failure states remain explicit and are covered by tests: AWX terminal job
+  failure (`failed`/`error`/`canceled`/`cancelled`/`timed_out`) keeps
+  `AWX inspection job did not complete successfully.` and `error`/`partial`;
+  event retrieval `not_found`/`unavailable`/`malformed_response` keeps its
+  event-specific warning; normalization failures keep
+  `AWX job-event data was malformed.` or scope/unsupported-fact warnings.
+  Neither template execution nor normalization failures alter deterministic
+  decisions, deadlines or the read-only template allowlist.
+
+Missing-data finding: no repository file or fixture contains AWX job `18165`,
+its structured job events, template #500's external playbook source, or the
+deployed AWX job status. No live AWX service, credentials or network access
+were available in this worktree, so the live job's terminal status, event
+payload shape and whether it was specifically caused by template execution,
+event retrieval or result normalization cannot be observed here. The defects
+above are proven from source and offline tests; the representative sanitized
+`tests/fixtures/awx/job_events_cluster_overview_job_18165.json` reproduces the
+`ansible_facts`-nested event shape and is not a captured live payload.
+
+Retest status: not executed in this worktree (no deployed service, live AWX
+configuration or credentials, and no live network calls). After deployment,
+repeat the same authenticated `POST /v1/investigations` call that requested
+`cluster_overview` and record only contract statuses, warning strings, source
+links and issue states (no credentials, raw events or raw logs): the
+`inspections[]` entry for `cluster_overview` should be `ok` with source-linked
+`awx` `inspection_result` evidence when the approved template succeeds, and
+`error`/`partial`/`unavailable` with distinct job-failure, event-retrieval or
+malformed/truncated warnings when it does not. Until that retest is recorded,
+live job `18165` remains unobserved.
+
 ## Secret handling guarantees
 
 - The AWX token is read only from runtime configuration and used only in the
@@ -620,6 +696,8 @@ unrequested watcher jobs, invalid shape, the live run fixture
 `jobs_live_01MA67RHF2B43E3TCM9EM43WRJ.json` (bound jobs 18040/18042 plus
 watchers 18041/18043) and job-event fixtures for each allowlisted template
 (`job_events_cluster_overview.json` for #500,
+`job_events_cluster_overview_job_18165.json` as a representative sanitized
+`ansible_facts`-nested cluster_overview event payload,
 `job_events_opencode_activity.json` for #219,
 `job_events_opencode_runner.json` for #303 and
 `job_events_fastapi_gateway.json` for #507). Gateway fixtures in
@@ -651,7 +729,13 @@ injected/mocked transports; no live credentials are used.
 - `tests/test_inspection.py` covers the allowlisted Kubernetes
   `cluster_overview` template #500 tool, `AFK_AWX_CLUSTER_CONTEXT` gating,
   bounded facts, shared limits and sanitized failure envelopes using
-  `tests/fixtures/awx/job_events_cluster_overview.json`.
+  `tests/fixtures/awx/job_events_cluster_overview.json`; it also covers
+  `ansible_facts`/`msg`/named-variable nested event results, bare-list event
+  payloads, bounded same-origin job-events pagination, unsafe `next` rejection,
+  incomplete-event truncation, whitespace-normalized fact strings and distinct
+  template-execution, event-retrieval and normalization failures using the
+  representative sanitized
+  `tests/fixtures/awx/job_events_cluster_overview_job_18165.json` fixture.
 - `tests/test_opencode_activity.py` covers the allowlisted OpenCode activity
   template #219 tool, `AFK_AWX_OPENCODE_DATABASE_PATH` gating, proven session
   binding, 50-record activity/cost summaries, shared limits and secret

@@ -177,7 +177,7 @@ records consumed the available slots.
 
 | Limit | Value |
 | --- | --- |
-| Supplemental inspection tool launches | At most 3 per investigation across the approved inspection families. Each launch counts once and is one allowlisted launch `POST`, bounded status `GET` polls up to `MAX_JOB_POLLS` (`600`) and one bounded events `GET`. |
+| Supplemental inspection tool launches | At most 3 per investigation across the approved inspection families. Each launch counts once and is one allowlisted launch `POST`, bounded status `GET` polls up to `MAX_JOB_POLLS` (`600`) and one bounded job-events read (first page plus validated same-origin `next` pages up to `MAX_JOB_EVENT_PAGES` (`10`) and `MAX_JOB_EVENT_RECORDS` (`200`)). |
 | Evidence records | At most 50 evidence records in the response. Inspection outputs are also independently capped (for example 50 activity records or redacted pod-log lines); decision-critical baseline evidence is preserved or explicit uncertainty is reported. |
 | Deadline | The shared request budget (60-second default) is created once at request acceptance and never reset. Each supplemental inspection tool launch is bounded by the 180-second graph hard deadline, so the effective deadline is the smaller of the remaining shared request budget and 180 seconds; the investigation can finish earlier. |
 | Per-request state | In-memory only: run ID, baseline and supplemental evidence, launch/deadline/record budgets, tool status, sanitized inspection envelopes and warnings, deterministic decision fields, the OpenCode Go conversation-scoped transport session identifier when OpenCode Go is the summary provider (never returned or logged) and the final summary. There is no checkpointer, persistent store or cross-request state. |
@@ -321,10 +321,18 @@ key handling and gated live verification are in `docs/opencode-go-runbook.md`.
   AWX launch. The model never supplies URLs, template IDs, credentials or
   cluster contexts.
 - The AWX adapter launches only approved read-only template #500, polls job
-  status, and reads one bounded job-events page within the smaller of the
-  remaining shared request budget and the graph hard deadline. Missing
-  templates, malformed or unavailable events, timeouts and tool failures
-  become sanitized `ok`/`partial`/`unavailable`/`error` envelopes.
+  status, and reads bounded job-events pages (first page plus validated
+  same-origin `next` pages up to `MAX_JOB_EVENT_PAGES` and
+  `MAX_JOB_EVENT_RECORDS`) within the smaller of the remaining shared request
+  budget and the graph hard deadline. The normalizer accepts the direct
+  `event_data.res` contract object or the standard Ansible `ansible_facts`,
+  `msg` and named-variable wrappers, requires the fixed query and configured
+  cluster context to match, and accepts either a paginated `results` payload
+  or a bare event list. Incomplete pagination is surfaced as truncated rather
+  than clean. Missing templates, malformed or unavailable events, timeouts and
+  tool failures become sanitized `ok`/`partial`/`unavailable`/`error`
+  envelopes with distinct job-execution, event-retrieval and normalization
+  warnings.
 - Normalized task facts become source-linked `awx` `inspection_result`
   evidence records (a backward-compatible contract 1.1 addition). Rules ignore
   this informational kind for deterministic decisions and failure stages.
@@ -556,6 +564,27 @@ opaque strings, and conflicting bindings fail closed as `conflicting`. Missing,
 ambiguous and foreign bindings remain unavailable with no launch. Live records
 for the run/job and post-deployment retest remain unobserved in this worktree.
 
+## Issue #54 investigation findings
+
+The Kubernetes `cluster_overview` normalizer now recovers contracted result
+objects from standard AWX `runner_on_ok` `event_data.res` wrappers
+(`ansible_facts`, `msg` and named result variables), accepts bare-list event
+payloads, trims outer whitespace from allowlisted string fact values, and
+distinguishes incomplete/truncated job-events pages from clean `ok` results.
+Job-events retrieval follows bounded same-origin validated `next` pages
+(`MAX_JOB_EVENT_PAGES` / `MAX_JOB_EVENT_RECORDS`) so a result event beyond the
+first 50 rows is not lost; unsafe or malformed links fail closed. Template
+execution failure, event retrieval failure and normalization failure keep
+distinct sanitized warnings and statuses.
+
+Missing data: no live AWX job `18165` status, structured events or external
+template #500 playbook exists in this repository or was reachable from this
+worktree; live job 18165 remains unobserved and was not fabricated.
+
+See [docs/awx-integration.md — Issue #54 investigation findings](awx-integration.md#issue-54-investigation-findings-job-18165--cluster_overview)
+for the canonical code trace, confirmed defects, missing-data note and
+post-deployment retest checklist.
+
 ## Required test coverage
 
 The implementation must add or update offline API-level graph tests covering:
@@ -572,7 +601,8 @@ The implementation must add or update offline API-level graph tests covering:
   and cap handling that preserves decision-critical evidence or fails closed;
 - the limit of 3 supplemental inspection tool launches (each launch is one
   launch `POST`, bounded status polls up to `MAX_JOB_POLLS` and one bounded
-  events `GET`), 180-second hard deadline, shared request budget and
+  job-events read (first page plus validated same-origin `next` pages up to
+  `MAX_JOB_EVENT_PAGES`/`MAX_JOB_EVENT_RECORDS`)), 180-second hard deadline, shared request budget and
   50-record cap, plus tool failures and partial/informational status;
 - Issue #52 summary reliability: provider-to-summary valid and malformed
   responses (including fenced/prose JSON), bounded field-level validation

@@ -1,0 +1,91 @@
+{
+  "count": 4,
+  "next": null,
+  "results": [
+    {
+      "id": 181650,
+      "job": 18165,
+      "event": "playbook_on_start",
+      "counter": 1,
+      "event_data": {
+        "playbook": "cluster_overview.yml"
+      }
+    },
+    {
+      "id": 181651,
+      "job": 18165,
+      "event": "runner_on_ok",
+      "counter": 2,
+      "started": "2026-12-29T09:14:01Z",
+      "finished": "2026-12-29T09:14:02Z",
+      "stdout": "raw-sensitive-log: test-awx-token-not-a-live-credential",
+      "event_data": {
+        "task": "gather_cluster_counts",
+        "playbook": "cluster_overview.yml",
+        "res": {
+          "raw_secret": "must-not-escape",
+          "ansible_facts": {
+            "secret": "must-not-escape"
+          }
+        }
+      }
+    },
+    {
+      "id": 181652,
+      "job": 18165,
+      "event": "runner_on_ok",
+      "counter": 3,
+      "started": "2026-12-29T09:14:03Z",
+      "finished": "2026-12-29T09:14:04Z",
+      "stdout": "raw-sensitive-log: test-awx-token-not-a-live-credential",
+      "event_data": {
+        "task": "cluster_overview",
+        "playbook": "cluster_overview.yml",
+        "res": {
+          "ansible_facts": {
+            "query": "cluster_overview",
+            "cluster_context": "public-prod",
+            "facts": {
+              "nodes_total": 3,
+              "nodes_ready": 3,
+              "nodes_not_ready": 0,
+              "namespaces_total": 4,
+              "pods_total": 12,
+              "pods_running": 12,
+              "pods_pending": 0,
+              "pods_failed": 0,
+              "pods_succeeded": 0,
+              "services_total": 5,
+              "deployments_total": 3,
+              "deployments_unavailable": 0,
+              "daemonsets_total": 2,
+              "statefulsets_total": 1,
+              "kubernetes_version": "v1.28.3"
+            },
+            "raw_secret": "must-not-escape"
+          },
+          "changed": false,
+          "_ansible_no_log": false,
+          "raw_secret": "must-not-escape"
+        },
+        "hosts": {
+          "node-1": {
+            "ansible_facts": {
+              "secret": "must-not-escape"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": 181653,
+      "job": 18165,
+      "event": "playbook_on_stats",
+      "counter": 4,
+      "finished": "2026-12-29T09:14:05Z",
+      "event_data": {
+        "playbook": "cluster_overview.yml"
+      }
+    }
+  ]
+}

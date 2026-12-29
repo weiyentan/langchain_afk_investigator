@@ -381,10 +381,55 @@ def _coerce_fact_value(name: str, value: Any) -> Optional[str]:
         text = format(value, ".6g")
         return text if len(text) <= 32 else None
     if isinstance(value, str):
-        if _FACT_VALUE_RE.match(value):
-            return value
+        text = value.strip()
+        if _FACT_VALUE_RE.fullmatch(text):
+            return text
         return None
     return None
+
+
+_CLUSTER_OVERVIEW_PAYLOAD_KEYS = ("query", "cluster_context", "facts")
+_CLUSTER_OVERVIEW_WRAPPERS = (
+    "ansible_facts",
+    "msg",
+    KUBERNETES_CLUSTER_OVERVIEW_QUERY,
+    "cluster_overview_result",
+)
+
+
+def _looks_like_cluster_overview_payload(value: Any) -> bool:
+    return isinstance(value, Mapping) and any(
+        key in value for key in _CLUSTER_OVERVIEW_PAYLOAD_KEYS
+    )
+
+
+def _cluster_overview_result_payload(result: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Return the cluster_overview result object from an AWX event result.
+
+    AWX ``runner_on_ok`` events can expose the task result directly or wrap
+    it in the standard Ansible ``set_fact`` (``ansible_facts``) or ``debug``
+    (``msg`` / named variable) result keys.  Only the known contract keys are
+    later copied from the extracted object; unrelated event data is ignored.
+    """
+    if _looks_like_cluster_overview_payload(result):
+        return result
+    for wrapper_key in _CLUSTER_OVERVIEW_WRAPPERS:
+        wrapped = result.get(wrapper_key)
+        if _looks_like_cluster_overview_payload(wrapped):
+            return wrapped
+        if isinstance(wrapped, Mapping):
+            for inner_key in (
+                KUBERNETES_CLUSTER_OVERVIEW_QUERY,
+                "cluster_overview_result",
+                "result",
+            ):
+                inner = wrapped.get(inner_key)
+                if _looks_like_cluster_overview_payload(inner):
+                    return inner
+    for value in result.values():
+        if _looks_like_cluster_overview_payload(value):
+            return value
+    return result
 
 
 def _event_time(item: Mapping[str, Any]) -> Optional[str]:
@@ -393,6 +438,31 @@ def _event_time(item: Mapping[str, Any]) -> Optional[str]:
         if _is_valid_timestamp(value):
             return value
     return None
+
+
+def _job_event_results(payload: Any) -> Optional[List[Any]]:
+    """Return the bounded row list from an AWX job-events payload."""
+    if isinstance(payload, Mapping):
+        results = payload.get("results")
+        if isinstance(results, list):
+            return list(results)
+        return None
+    if isinstance(payload, list):
+        return list(payload)
+    return None
+
+
+def _job_event_payload_incomplete(payload: Any, results: List[Any]) -> bool:
+    if not isinstance(payload, Mapping):
+        return False
+    if payload.get("next") is not None or payload.get("truncated") is True:
+        return True
+    count = payload.get("count")
+    return (
+        isinstance(count, int)
+        and not isinstance(count, bool)
+        and count > len(results)
+    )
 
 
 def normalize_cluster_overview_events(
@@ -410,13 +480,13 @@ def normalize_cluster_overview_events(
     """
     warnings: List[str] = []
     fallback_time = _safe_now(now)
-    if not isinstance(payload, Mapping) or not isinstance(
-        payload.get("results"), list
-    ):
+    results = _job_event_results(payload)
+    if results is None:
         return [], fallback_time, ["AWX job-event data was malformed."], True, False
 
-    results = list(payload["results"])
-    malformed = False
+    malformed = _job_event_payload_incomplete(payload, results)
+    if malformed:
+        warnings.append("AWX job-event data was truncated.")
     if len(results) > MAX_EVENT_ROWS:
         results = results[:MAX_EVENT_ROWS]
         malformed = True
@@ -450,6 +520,7 @@ def normalize_cluster_overview_events(
             malformed = True
             warnings.append("AWX job-event data was malformed.")
             continue
+        result = _cluster_overview_result_payload(result)
         if (
             result.get("query") != KUBERNETES_CLUSTER_OVERVIEW_QUERY
             or result.get("cluster_context") != cluster_context
@@ -572,13 +643,13 @@ def normalize_opencode_activity_events(
     """
     warnings: List[str] = []
     fallback_time = _safe_now(now)
-    if not isinstance(payload, Mapping) or not isinstance(
-        payload.get("results"), list
-    ):
+    results = _job_event_results(payload)
+    if results is None:
         return [], fallback_time, ["AWX job-event data was malformed."], True, False
 
-    results = list(payload["results"])
-    malformed = False
+    malformed = _job_event_payload_incomplete(payload, results)
+    if malformed:
+        warnings.append("AWX job-event data was truncated.")
     if len(results) > MAX_EVENT_ROWS:
         results = results[:MAX_EVENT_ROWS]
         malformed = True
@@ -862,13 +933,13 @@ def normalize_opencode_runner_events(
     """
     warnings: List[str] = []
     fallback_time = _safe_now(now)
-    if not isinstance(payload, Mapping) or not isinstance(
-        payload.get("results"), list
-    ):
+    results = _job_event_results(payload)
+    if results is None:
         return [], fallback_time, ["AWX job-event data was malformed."], True, False
 
-    results = list(payload["results"])
-    malformed = False
+    malformed = _job_event_payload_incomplete(payload, results)
+    if malformed:
+        warnings.append("AWX job-event data was truncated.")
     if len(results) > MAX_EVENT_ROWS:
         results = results[:MAX_EVENT_ROWS]
         malformed = True
@@ -1203,13 +1274,13 @@ def normalize_fastapi_gateway_events(
     """
     warnings: List[str] = []
     fallback_time = _safe_now(now)
-    if not isinstance(payload, Mapping) or not isinstance(
-        payload.get("results"), list
-    ):
+    results = _job_event_results(payload)
+    if results is None:
         return [], fallback_time, ["AWX job-event data was malformed."], True, False
 
-    results = list(payload["results"])
-    malformed = False
+    malformed = _job_event_payload_incomplete(payload, results)
+    if malformed:
+        warnings.append("AWX job-event data was truncated.")
     if len(results) > MAX_EVENT_ROWS:
         results = results[:MAX_EVENT_ROWS]
         malformed = True
