@@ -113,7 +113,8 @@ INVESTIGATION_SYSTEM_PROMPT = (
     "any AFK, AWX or Kubernetes mutation, launch, restart, recovery or "
     "deployment. Use only the supplied sanitized evidence, source links and "
     "source states; never expect or invent credentials, raw source bodies or "
-    "exception text. When you are done, return a JSON object with separate "
+    "exception text. When you are done, return only a raw JSON object (no "
+    "markdown fences, no extra prose and no extra keys) with separate "
     "'findings' (each with 'text' and 'evidence_ids' citing evidence IDs "
     "present in the supplied evidence), 'hypotheses' (each with 'text' and "
     "\"confirmed\": false), and 'next_checks' (each with 'text', read-only "
@@ -121,6 +122,137 @@ INVESTIGATION_SYSTEM_PROMPT = (
 )
 
 SYSTEM_PROMPT = INVESTIGATION_SYSTEM_PROMPT
+
+STRUCTURED_OUTPUT_JSON_SCHEMA = "json_schema"
+STRUCTURED_OUTPUT_JSON_OBJECT = "json_object"
+STRUCTURED_OUTPUT_PROMPT_ONLY = "prompt_only"
+STRUCTURED_OUTPUT_PROVIDER_UNSUPPORTED = "provider_unsupported"
+STRUCTURED_OUTPUT_JSON_SCHEMA_PROVIDER_UNSUPPORTED = (
+    "json_schema_provider_unsupported"
+)
+STRUCTURED_OUTPUT_JSON_SCHEMA_MODEL_UNSUPPORTED = "json_schema_model_unsupported"
+STRUCTURED_OUTPUT_TOOLS_BOUND = "tools_bound"
+
+# Strict OpenAI-compatible schema for the advisory summary.  Only constructs
+# supported by strict structured-output modes are used; the bounded server-side
+# validator in _parse_summary remains authoritative for lengths, counts,
+# duplicate/unavailable evidence references and content policy.
+SUMMARY_RESPONSE_JSON_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["findings", "hypotheses", "next_checks"],
+    "properties": {
+        "findings": {
+            "type": "array",
+            "description": "Advisory findings citing supplied evidence IDs.",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["text", "evidence_ids"],
+                "properties": {
+                    "text": {"type": "string", "description": "Bounded summary text."},
+                    "evidence_ids": {
+                        "type": "array",
+                        "description": "Evidence IDs present in the supplied evidence.",
+                        "items": {"type": "string"},
+                    },
+                },
+            },
+        },
+        "hypotheses": {
+            "type": "array",
+            "description": "Unconfirmed advisory hypotheses.",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["text", "confirmed"],
+                "properties": {
+                    "text": {"type": "string", "description": "Bounded summary text."},
+                    "confirmed": {
+                        "type": "boolean",
+                        "enum": [False],
+                        "description": "Must be false; hypotheses stay unconfirmed.",
+                    },
+                },
+            },
+        },
+        "next_checks": {
+            "type": "array",
+            "description": "Read-only next inspection suggestions.",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["text"],
+                "properties": {
+                    "text": {"type": "string", "description": "Bounded summary text."}
+                },
+            },
+        },
+    },
+}
+
+
+def summary_structured_output_capability(
+    provider: Optional[str], model: Optional[str]
+) -> Tuple[str, Optional[str]]:
+    """Return the best-effort summary response-format mode and fallback reason.
+
+    OpenAI supports strict ``json_schema`` response formats for modern models
+    (legacy ``gpt-3``/``gpt-4`` families fall back to ``json_object``).
+    OpenRouter exposes OpenAI-compatible structured outputs, including for the
+    deployed Gemini Flash Lite integration.  OpenCode Go uses JSON object mode
+    because strict schema support is unverified there; unrecognized providers
+    fall back to prompt-only guidance.  The fallback reason is a fixed bounded
+    code that can be recorded in diagnostics without exposing model names or
+    provider payloads.
+    """
+    normalized = normalize_provider(provider) if provider is not None else None
+    slug = (
+        model.strip().lower().split("/", 1)[-1]
+        if isinstance(model, str)
+        else ""
+    )
+    legacy_openai = (
+        slug.startswith("gpt-3")
+        or slug.startswith("gpt-4-")
+        or slug == "gpt-4"
+    )
+    if normalized == "openai":
+        if legacy_openai:
+            return (
+                STRUCTURED_OUTPUT_JSON_OBJECT,
+                STRUCTURED_OUTPUT_JSON_SCHEMA_MODEL_UNSUPPORTED,
+            )
+        return STRUCTURED_OUTPUT_JSON_SCHEMA, None
+    if normalized == "openrouter":
+        if legacy_openai:
+            return (
+                STRUCTURED_OUTPUT_JSON_OBJECT,
+                STRUCTURED_OUTPUT_JSON_SCHEMA_MODEL_UNSUPPORTED,
+            )
+        return STRUCTURED_OUTPUT_JSON_SCHEMA, None
+    if normalized == PROVIDER_OPENCODE_GO:
+        return (
+            STRUCTURED_OUTPUT_JSON_OBJECT,
+            STRUCTURED_OUTPUT_JSON_SCHEMA_PROVIDER_UNSUPPORTED,
+        )
+    return STRUCTURED_OUTPUT_PROMPT_ONLY, STRUCTURED_OUTPUT_PROVIDER_UNSUPPORTED
+
+
+def summary_response_format(mode: str) -> Optional[Dict[str, Any]]:
+    """Build the OpenAI-compatible ``response_format`` for a capability mode."""
+    if mode == STRUCTURED_OUTPUT_JSON_SCHEMA:
+        return {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "investigation_summary",
+                "strict": True,
+                "schema": copy.deepcopy(SUMMARY_RESPONSE_JSON_SCHEMA),
+            },
+        }
+    if mode == STRUCTURED_OUTPUT_JSON_OBJECT:
+        return {"type": "json_object"}
+    return None
 
 
 class InvestigationModelError(Exception):
@@ -170,11 +302,40 @@ class LangChainInvestigationModel:
         self._provider = provider
         self._model = model
         self._failure = failure
+        (
+            self._structured_output_mode,
+            self._structured_output_reason,
+        ) = summary_structured_output_capability(provider, model)
 
     @property
     def provider(self) -> Optional[str]:
         """Return the normalized provider selected for this model."""
         return self._provider
+
+    @property
+    def structured_output_mode(self) -> str:
+        """Return the best-effort response-format mode for summary requests."""
+        return self._structured_output_mode
+
+    @property
+    def structured_output_reason(self) -> Optional[str]:
+        """Return the fixed fallback reason for the selected mode, if any."""
+        return self._structured_output_reason
+
+    def structured_output_details(
+        self, *, tools_bound: bool
+    ) -> Tuple[str, Optional[str]]:
+        """Return the effective response-format mode and fallback reason.
+
+        ChatOpenAI routes any ``response_format`` request through the OpenAI
+        SDK strict auto-parsing path, which rejects non-strict function tools.
+        The allowlisted inspection tools keep optional arguments, so schema
+        constrained output is only bound on tool-free summary requests; when
+        tools are bound the path falls back to prompt-only guidance explicitly.
+        """
+        if tools_bound:
+            return STRUCTURED_OUTPUT_PROMPT_ONLY, STRUCTURED_OUTPUT_TOOLS_BOUND
+        return self._structured_output_mode, self._structured_output_reason
 
     @property
     def uses_opencode_go_transport(self) -> bool:
@@ -223,7 +384,20 @@ class LangChainInvestigationModel:
                     ),
                 }
             )
-        bound = llm.bind_tools(tool_specs) if tool_specs else llm
+        if tool_specs:
+            # Keep tool binding free of response_format: ChatOpenAI's strict
+            # auto-parsing path rejects non-strict function tools, and the
+            # allowlisted inspection tools intentionally keep optional args.
+            bound = llm.bind_tools(tool_specs)
+        else:
+            response_format = summary_response_format(
+                self._structured_output_mode
+            )
+            bound = (
+                llm.bind(response_format=response_format)
+                if response_format is not None
+                else llm
+            )
         prompt_payload = json.dumps(
             payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
         )
@@ -903,10 +1077,27 @@ def _extract_result_parts(result: Any) -> Tuple[Any, List[Any]]:
 
 
 _FENCE_OPEN_RE = re.compile(r"\A```[A-Za-z0-9_+.-]*[ \t]*\Z")
+_FENCED_BLOCK_RE = re.compile(
+    r"(?P<fence>```|~~~)[ \t]*[A-Za-z0-9_+.-]*[ \t]*\r?\n"
+    r"(?P<body>.*?)\r?\n[ \t]*(?P=fence)[ \t]*(?=\r?\n|\Z)",
+    re.DOTALL,
+)
 
 
 def _strip_summary_fences(text: str) -> str:
     stripped = text.strip()
+    while stripped.startswith("\ufeff"):
+        stripped = stripped[1:].strip()
+    if not stripped:
+        return ""
+    blocks = [
+        match.group("body").strip()
+        for match in _FENCED_BLOCK_RE.finditer(stripped)
+    ]
+    if len(blocks) == 1:
+        return blocks[0]
+    if len(blocks) > 1:
+        return stripped
     lines = stripped.splitlines()
     if len(lines) >= 2 and _FENCE_OPEN_RE.match(lines[0].strip()):
         if lines[-1].strip() == "```":
@@ -914,110 +1105,204 @@ def _strip_summary_fences(text: str) -> str:
     return stripped
 
 
+def _summary_json_candidate(text: str) -> str:
+    """Return the best-effort JSON text candidate from model output.
+
+    A single fenced block (optionally surrounded by prose) or one JSON object
+    embedded in introductory prose is normalized before strict parsing.  The
+    extracted candidate is still parsed and fully validated; multiple objects,
+    arrays or other ambiguous shapes are left untouched so they fail closed.
+    """
+    stripped = _strip_summary_fences(text)
+    if not stripped:
+        return ""
+    try:
+        json.loads(stripped)
+        return stripped
+    except ValueError:
+        pass
+    start = stripped.find("{")
+    if start == -1:
+        return stripped
+    try:
+        parsed, end = json.JSONDecoder().raw_decode(stripped, start)
+    except ValueError:
+        return stripped
+    if not isinstance(parsed, dict):
+        return stripped
+    prefix = stripped[:start]
+    remainder = stripped[end:]
+    if any(char in prefix for char in "[]{}") or any(
+        char in remainder for char in "[]{}"
+    ):
+        return stripped
+    return stripped[start:end]
+
+
+def _clean_summary_text(value: Any) -> Tuple[Optional[str], Optional[str]]:
+    if not isinstance(value, str):
+        return None, "must_be_string"
+    if not value.strip():
+        return None, "must_not_be_empty"
+    if len(value) > MAX_SUMMARY_TEXT_CHARS:
+        return None, "too_long"
+    return value.strip(), None
+
+
 def _parse_summary(
     content: Any,
     known_evidence_ids: Set[str],
     secrets: List[str],
-) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+) -> Tuple[Optional[Dict[str, Any]], Optional[str], List[str]]:
     if isinstance(content, dict):
         parsed: Any = content
     elif isinstance(content, str):
-        text = _strip_summary_fences(content)
+        text = _summary_json_candidate(content)
         if not text:
-            return None, "empty_output"
+            return None, "empty_output", ["output:empty"]
         try:
             parsed = json.loads(text)
         except ValueError:
-            return None, "malformed_output"
+            return None, "malformed_output", ["output:invalid_json"]
     else:
-        return None, "malformed_output"
+        return None, "malformed_output", ["output:unsupported_type"]
     if not isinstance(parsed, dict):
-        return None, "malformed_output"
+        return None, "malformed_output", ["output:not_object"]
     allowed_top = {"version", "findings", "hypotheses", "next_checks"}
     if any(key not in allowed_top for key in parsed):
-        return None, "malformed_output"
+        # Never echo model-supplied keys; report only the safe field path.
+        return None, "malformed_output", ["root:unexpected_field"]
     if "version" in parsed and parsed.get("version") != SUMMARY_VERSION:
-        return None, "policy_violation"
+        return None, "policy_violation", ["version:must_equal_1"]
     findings_raw = parsed.get("findings", [])
     hypotheses_raw = parsed.get("hypotheses", [])
     next_checks_raw = parsed.get("next_checks", [])
-    if not isinstance(findings_raw, list) or not isinstance(hypotheses_raw, list):
-        return None, "malformed_output"
+    if not isinstance(findings_raw, list):
+        return None, "malformed_output", ["findings:must_be_list"]
+    if not isinstance(hypotheses_raw, list):
+        return None, "malformed_output", ["hypotheses:must_be_list"]
     if not isinstance(next_checks_raw, list):
-        return None, "malformed_output"
-    if (
-        len(findings_raw) > MAX_SUMMARY_ITEMS
-        or len(hypotheses_raw) > MAX_SUMMARY_ITEMS
-        or len(next_checks_raw) > MAX_SUMMARY_ITEMS
-    ):
-        return None, "policy_violation"
-
-    def _clean_text(value: Any) -> Optional[str]:
-        if not isinstance(value, str) or not value.strip():
-            return None
-        if len(value) > MAX_SUMMARY_TEXT_CHARS:
-            return None
-        return value.strip()
+        return None, "malformed_output", ["next_checks:must_be_list"]
+    if len(findings_raw) > MAX_SUMMARY_ITEMS:
+        return None, "policy_violation", ["findings:too_many_items"]
+    if len(hypotheses_raw) > MAX_SUMMARY_ITEMS:
+        return None, "policy_violation", ["hypotheses:too_many_items"]
+    if len(next_checks_raw) > MAX_SUMMARY_ITEMS:
+        return None, "policy_violation", ["next_checks:too_many_items"]
 
     findings: List[Dict[str, Any]] = []
-    for item in findings_raw:
-        if not isinstance(item, dict) or set(item) - {"text", "evidence_ids"}:
-            return None, "malformed_output"
-        text = _clean_text(item.get("text"))
+    for index, item in enumerate(findings_raw):
+        path = "findings[{}]".format(index)
+        if not isinstance(item, dict):
+            return None, "malformed_output", [path + ":must_be_object"]
+        if set(item) - {"text", "evidence_ids"}:
+            return None, "malformed_output", [path + ":unexpected_field"]
+        text, text_error = _clean_summary_text(item.get("text"))
+        if text_error is not None:
+            return None, "malformed_output", [path + ".text:" + text_error]
         evidence_ids = item.get("evidence_ids")
-        if text is None or not isinstance(evidence_ids, list) or not evidence_ids:
-            return None, "malformed_output"
+        if not isinstance(evidence_ids, list) or not evidence_ids:
+            return (
+                None,
+                "malformed_output",
+                [path + ".evidence_ids:must_be_non_empty_list"],
+            )
         if any(not isinstance(ref, str) or not ref for ref in evidence_ids):
-            return None, "malformed_output"
+            return (
+                None,
+                "malformed_output",
+                [path + ".evidence_ids:invalid_reference"],
+            )
         if len(set(evidence_ids)) != len(evidence_ids):
-            return None, "malformed_output"
+            return (
+                None,
+                "malformed_output",
+                [path + ".evidence_ids:duplicate"],
+            )
         if any(ref not in known_evidence_ids for ref in evidence_ids):
-            return None, "ungrounded_output"
+            return (
+                None,
+                "ungrounded_output",
+                [path + ".evidence_ids:unknown_evidence"],
+            )
+        assert text is not None
         findings.append({"text": text, "evidence_ids": list(evidence_ids)})
 
     hypotheses: List[Dict[str, Any]] = []
-    for item in hypotheses_raw:
+    for index, item in enumerate(hypotheses_raw):
+        path = "hypotheses[{}]".format(index)
         if isinstance(item, str):
-            text = _clean_text(item)
-            confirmed = False
+            text, text_error = _clean_summary_text(item)
+            confirmed: Any = False
         elif isinstance(item, dict):
             if set(item) - {"text", "confirmed"}:
-                return None, "malformed_output"
-            text = _clean_text(item.get("text"))
+                return None, "malformed_output", [path + ":unexpected_field"]
+            text, text_error = _clean_summary_text(item.get("text"))
             confirmed = item.get("confirmed", False)
         else:
-            return None, "malformed_output"
-        if text is None:
-            return None, "malformed_output"
+            return (
+                None,
+                "malformed_output",
+                [path + ":must_be_string_or_object"],
+            )
+        if text_error is not None:
+            return None, "malformed_output", [path + ".text:" + text_error]
         if confirmed is not False:
-            return None, "policy_violation"
+            return (
+                None,
+                "policy_violation",
+                [path + ".confirmed:must_be_false"],
+            )
+        assert text is not None
         hypotheses.append({"text": text, "confirmed": False})
 
     next_checks: List[Dict[str, Any]] = []
-    for item in next_checks_raw:
+    for index, item in enumerate(next_checks_raw):
+        path = "next_checks[{}]".format(index)
         if isinstance(item, str):
-            text = _clean_text(item)
+            text, text_error = _clean_summary_text(item)
         elif isinstance(item, dict):
             if set(item) - {"text"}:
-                return None, "malformed_output"
-            text = _clean_text(item.get("text"))
+                return None, "malformed_output", [path + ":unexpected_field"]
+            text, text_error = _clean_summary_text(item.get("text"))
         else:
-            return None, "malformed_output"
-        if text is None:
-            return None, "malformed_output"
+            return (
+                None,
+                "malformed_output",
+                [path + ":must_be_string_or_object"],
+            )
+        if text_error is not None:
+            return None, "malformed_output", [path + ".text:" + text_error]
+        assert text is not None
         next_checks.append({"text": text})
 
-    all_texts = [item["text"] for item in findings]
-    all_texts.extend(item["text"] for item in hypotheses)
-    all_texts.extend(item["text"] for item in next_checks)
+    tagged_texts: List[Tuple[str, str]] = []
+    for index, item in enumerate(findings):
+        tagged_texts.append(("findings[{}].text".format(index), item["text"]))
+    for index, item in enumerate(hypotheses):
+        tagged_texts.append(("hypotheses[{}].text".format(index), item["text"]))
+    for index, item in enumerate(next_checks):
+        tagged_texts.append(("next_checks[{}].text".format(index), item["text"]))
+    all_texts = [text for _path, text in tagged_texts]
     combined = "\n".join(all_texts)
     if any(secret and secret in combined for secret in secrets):
-        return None, "policy_violation"
+        path = "summary.text"
+        for candidate_path, text in tagged_texts:
+            if any(secret and secret in text for secret in secrets):
+                path = candidate_path
+                break
+        return None, "policy_violation", [path + ":secret_echo"]
     if "Traceback" in combined or "Authorization: Bearer" in combined:
-        return None, "policy_violation"
-    if any(_action_claim(text) for text in all_texts):
-        return None, "policy_violation"
-    return ok_summary(findings, hypotheses, next_checks), None
+        path = "summary.text"
+        for candidate_path, text in tagged_texts:
+            if "Traceback" in text or "Authorization: Bearer" in text:
+                path = candidate_path
+                break
+        return None, "policy_violation", [path + ":forbidden_marker"]
+    for path, text in tagged_texts:
+        if _action_claim(text):
+            return None, "policy_violation", [path + ":action_claim"]
+    return ok_summary(findings, hypotheses, next_checks), None, []
 
 
 class InvestigationState(TypedDict, total=False):
@@ -1133,6 +1418,15 @@ class GraphInvestigator:
             if config is not None:
                 provider = getattr(config, "provider", None)
         return canonical_provider(provider)
+
+    def _structured_output_details(
+        self, state: Mapping[str, Any]
+    ) -> Tuple[Optional[str], Optional[str]]:
+        model = self._model
+        if not isinstance(model, LangChainInvestigationModel):
+            return None, None
+        tools_bound = bool(self._available_tools(state))
+        return model.structured_output_details(tools_bound=tools_bound)
 
     def _remaining(self, state: Mapping[str, Any]) -> float:
         budget = state["budget"]
@@ -1420,6 +1714,34 @@ class GraphInvestigator:
             return result
         raise TypeError("Investigation model has no invoke method")
 
+    def _emit_summary_diagnostic(
+        self,
+        state: Mapping[str, Any],
+        *,
+        outcome: str,
+        failure_category: Optional[str] = None,
+        http_status: Optional[int] = None,
+        rejection_reason: Optional[str] = None,
+        tool_name: Optional[str] = None,
+        tool_call_count: Optional[int] = None,
+        validation_reasons: Optional[List[str]] = None,
+    ) -> None:
+        structured_mode, structured_reason = self._structured_output_details(state)
+        emit_provider_diagnostic(
+            correlation_id=state.get("correlation_id"),
+            operation="summary",
+            provider=self._model_provider(),
+            outcome=outcome,
+            failure_category=failure_category,
+            http_status=http_status,
+            rejection_reason=rejection_reason,
+            tool_name=tool_name,
+            tool_call_count=tool_call_count,
+            validation_reasons=validation_reasons,
+            structured_output=structured_mode,
+            structured_output_reason=structured_reason,
+        )
+
     def _model_failure(
         self,
         state: Mapping[str, Any],
@@ -1429,6 +1751,7 @@ class GraphInvestigator:
         rejection_reason: Optional[str] = None,
         tool_name: Optional[str] = None,
         tool_call_count: Optional[int] = None,
+        validation_reasons: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         selected = code if code in SUMMARY_FAILURE_DETAILS else "unexpected_error"
         outcome = (
@@ -1436,16 +1759,15 @@ class GraphInvestigator:
             if selected in ("not_configured", "deadline_exceeded")
             else "failed"
         )
-        emit_provider_diagnostic(
-            correlation_id=state.get("correlation_id"),
-            operation="summary",
-            provider=self._model_provider(),
+        self._emit_summary_diagnostic(
+            state,
             outcome=outcome,
             failure_category=selected,
             http_status=http_status,
             rejection_reason=rejection_reason,
             tool_name=tool_name,
             tool_call_count=tool_call_count,
+            validation_reasons=validation_reasons,
         )
         logger.warning("Investigation summary generation failed (%s)", selected)
         return {
@@ -1457,12 +1779,7 @@ class GraphInvestigator:
         }
 
     def _emit_summary_success(self, state: Mapping[str, Any]) -> None:
-        emit_provider_diagnostic(
-            correlation_id=state.get("correlation_id"),
-            operation="summary",
-            provider=self._model_provider(),
-            outcome="success",
-        )
+        self._emit_summary_diagnostic(state, outcome="success")
 
     async def _node_model_decide(
         self, state: InvestigationState
@@ -1485,8 +1802,16 @@ class GraphInvestigator:
             raise
         except Exception as exc:
             _, code, _ = _map_provider_exception(exc)
+            provider_parse_reasons = (
+                ["output:provider_parse_error"]
+                if code == "malformed_output"
+                else None
+            )
             return self._model_failure(
-                state, code, http_status=extract_http_status(exc)
+                state,
+                code,
+                http_status=extract_http_status(exc),
+                validation_reasons=provider_parse_reasons,
             )
 
         content, raw_tool_calls = _extract_result_parts(result)
@@ -1560,9 +1885,15 @@ class GraphInvestigator:
             and session_id not in secrets
         ):
             secrets.append(session_id)
-        summary, failure_code = _parse_summary(content, known_ids, secrets)
+        summary, failure_code, validation_reasons = _parse_summary(
+            content, known_ids, secrets
+        )
         if failure_code is not None or summary is None:
-            return self._model_failure(state, failure_code or "malformed_output")
+            return self._model_failure(
+                state,
+                failure_code or "malformed_output",
+                validation_reasons=validation_reasons,
+            )
         self._emit_summary_success(state)
         return {
             "summary": summary,
@@ -1595,21 +1926,24 @@ class GraphInvestigator:
                 for item in evidence
                 if isinstance(item, dict)
             }
-            ungrounded = False
-            for finding in summary.get("findings", []):
+            ungrounded_index: Optional[int] = None
+            for index, finding in enumerate(summary.get("findings", [])):
                 if any(
                     ref not in known_ids
                     for ref in finding.get("evidence_ids", [])
                 ):
-                    ungrounded = True
+                    ungrounded_index = index
                     break
-            if ungrounded:
-                emit_provider_diagnostic(
-                    correlation_id=state.get("correlation_id"),
-                    operation="summary",
-                    provider=self._model_provider(),
+            if ungrounded_index is not None:
+                self._emit_summary_diagnostic(
+                    state,
                     outcome="failed",
                     failure_category="ungrounded_output",
+                    validation_reasons=[
+                        "findings[{}].evidence_ids:unknown_evidence".format(
+                            ungrounded_index
+                        )
+                    ],
                 )
                 summary = unavailable_summary("ungrounded_output")
                 model_failed = True
@@ -1658,6 +1992,7 @@ class GraphInvestigator:
                             state["afk_run_id"],
                             execution_bindings=bindings,
                             evidence=evidence,
+                            uncertainties=uncertainties,
                             budget=state["budget"],
                             deadline_at=float(
                                 state.get("graph_deadline_at", 0.0)
@@ -1670,6 +2005,7 @@ class GraphInvestigator:
                             state["afk_run_id"],
                             execution_bindings=bindings,
                             evidence=evidence,
+                            uncertainties=uncertainties,
                             budget=state["budget"],
                             deadline_at=float(
                                 state.get("graph_deadline_at", 0.0)

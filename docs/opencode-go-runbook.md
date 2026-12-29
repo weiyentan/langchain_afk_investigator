@@ -272,6 +272,12 @@ Observed in this worktree on 2026-12-21 (UTC):
   section records the detailed findings, evidence scope and post-deployment
   retest checklist. The live retest remains pending deployment; do not claim
   full evidence-cited verification while #34, #35 or #37 remain open.
+- **Issue #53 retest pending (observed 2026-12-29):** the canonical
+  [docs/awx-integration.md — Issue #53 findings](awx-integration.md#issue-53-investigation-findings-run-01maz2m77h3c8tshr534pa0tmw--job-18165)
+  section records the code-level proof/mapping findings for run
+  `01MAZ2M77H3C8TSHR534PA0TMW` / supplemental job `18165`. No live Gateway/AWX
+  records or deployed retest were available in this worktree; retest remains
+  pending deployment and live outcomes must not be claimed until recorded.
 - **Secret hygiene — observed:** no credentials, session identifiers or raw
   provider error bodies were recorded here; only the documented canonical
   public Go base URL and fixed sanitized failure codes appear. Record future

@@ -1,0 +1,19 @@
+{
+  "status": "ok",
+  "data": [
+    {
+      "binding_id": "00000000-0000-4000-8000-000000018158",
+      "afk_run_id": "01MAZ2M77H3C8TSHR534PA0TMW",
+      "awx_job": {"job_id": "18158", "job_template_id": 132},
+      "external_session_id": null,
+      "external_session_ids": [],
+      "session_id": "session-101",
+      "outcome": "completed",
+      "stage": "legacy-job-stage",
+      "started_at": "2026-12-29T02:11:00Z",
+      "finished_at": "2026-12-29T02:12:00Z",
+      "failure_reason": null,
+      "failure_summary": null
+    }
+  ]
+}

@@ -2633,3 +2633,567 @@ def test_opencode_go_summary_guardrail_rejects_echoed_key_and_session(
         for leaked in (session, MODEL_KEY, model_stub.base_url):
             assert leaked not in response.text
             assert leaked not in caplog.text
+
+
+def _provider_diagnostic_events_from_caplog(caplog: Any) -> List[Dict[str, Any]]:
+    events: List[Dict[str, Any]] = []
+    for record in caplog.records:
+        if record.name != "afk_investigator.diagnostics":
+            continue
+        try:
+            parsed = json.loads(record.getMessage())
+        except ValueError:
+            continue
+        if isinstance(parsed, dict) and parsed.get("event") == "provider_diagnostic":
+            events.append(parsed)
+    return events
+
+
+def _summary_events_from_caplog(caplog: Any) -> List[Dict[str, Any]]:
+    return [
+        event
+        for event in _provider_diagnostic_events_from_caplog(caplog)
+        if event.get("operation") == "summary"
+    ]
+
+
+def test_issue52_openrouter_gemini_provider_summary_path_and_structured_output(
+    caplog,
+):
+    caplog.set_level(logging.DEBUG)
+    baseline_with_awx = post_investigation(make_app(FakeGateway(), FakeAwx())).json()
+    baseline_gateway_only = post_investigation(make_app(FakeGateway(), None)).json()
+    valid_summary = json.dumps(
+        {
+            "findings": [
+                {
+                    "text": "Gateway reports a successful run.",
+                    "evidence_ids": ["ev-gw-run"],
+                }
+            ],
+            "hypotheses": [],
+            "next_checks": [{"text": "Inspect Gateway evidence only."}],
+        }
+    )
+    contents = [
+        "Here is the structured summary:\n```json\n"
+        + valid_summary
+        + "\n```\n",
+        "Summary follows.\n" + valid_summary,
+    ]
+
+    def respond(record: Dict[str, Any]) -> Any:
+        del record
+        return 200, chat_completion(contents.pop(0))
+
+    with ModelStubServer(respond) as model_stub:
+        model = LangChainInvestigationModel(
+            ExplanationConfig(
+                provider="openrouter",
+                model="google/gemini-2.5-flash-lite",
+                base_url=model_stub.base_url + "/v1",
+                api_key=MODEL_KEY,
+            )
+        )
+        caplog.clear()
+        with_awx = post_investigation(
+            make_app(FakeGateway(), FakeAwx(), model=model)
+        )
+        with_awx_body = with_awx.json()
+        assert with_awx.status_code == 200
+        assert validate_document(with_awx_body) == "response"
+        assert with_awx_body["summary"]["status"] == "ok"
+        for field in (
+            "decision",
+            "failure_stage",
+            "evidence",
+            "execution_bindings",
+            "source_states",
+            "uncertainties",
+        ):
+            assert with_awx_body[field] == baseline_with_awx[field]
+        tools_request = json.loads(
+            model_stub.requests[-1]["body"].decode("utf-8")
+        )
+        assert "tools" in tools_request
+        assert "response_format" not in tools_request
+        tool_events = _summary_events_from_caplog(caplog)
+        assert len(tool_events) == 1
+        assert tool_events[0]["outcome"] == "success"
+        assert tool_events[0]["provider"] == "openrouter"
+        assert tool_events[0]["validation_reasons"] is None
+        assert tool_events[0]["structured_output"] == "prompt_only"
+        assert tool_events[0]["structured_output_reason"] == "tools_bound"
+
+        caplog.clear()
+        gateway_only = post_investigation(
+            make_app(FakeGateway(), None, model=model)
+        )
+        gateway_only_body = gateway_only.json()
+        assert gateway_only.status_code == 200
+        assert validate_document(gateway_only_body) == "response"
+        assert gateway_only_body["summary"]["status"] == "ok"
+        for field in (
+            "decision",
+            "failure_stage",
+            "evidence",
+            "execution_bindings",
+            "source_states",
+            "uncertainties",
+        ):
+            assert gateway_only_body[field] == baseline_gateway_only[field]
+        structured_request = json.loads(
+            model_stub.requests[-1]["body"].decode("utf-8")
+        )
+        assert "tools" not in structured_request
+        response_format = structured_request["response_format"]
+        assert response_format["type"] == "json_schema"
+        json_schema = response_format["json_schema"]
+        assert json_schema["name"] == "investigation_summary"
+        assert json_schema["strict"] is True
+        schema = json_schema["schema"]
+        assert schema["required"] == [
+            "findings",
+            "hypotheses",
+            "next_checks",
+        ]
+        assert schema["additionalProperties"] is False
+        hypothesis_schema = schema["properties"]["hypotheses"]["items"]
+        assert hypothesis_schema["properties"]["confirmed"]["enum"] == [False]
+        gateway_events = _summary_events_from_caplog(caplog)
+        assert len(gateway_events) == 1
+        assert gateway_events[0]["outcome"] == "success"
+        assert gateway_events[0]["validation_reasons"] is None
+        assert gateway_events[0]["structured_output"] == "json_schema"
+        assert gateway_events[0]["structured_output_reason"] is None
+
+
+def test_issue52_malformed_summaries_report_field_reasons_and_preserve_determinism(
+    caplog,
+):
+    caplog.set_level(logging.DEBUG)
+    canary = "raw-model-payload-canary-52"
+    baseline = post_investigation(make_app(FakeGateway(), FakeAwx())).json()
+
+    def summary_json(**overrides: Any) -> str:
+        payload: Dict[str, Any] = {
+            "findings": [
+                {
+                    "text": "Gateway reports a successful run.",
+                    "evidence_ids": ["ev-gw-run"],
+                }
+            ],
+            "hypotheses": [],
+            "next_checks": [],
+        }
+        payload.update(overrides)
+        return json.dumps(payload)
+
+    too_many_findings = [
+        {
+            "text": canary if index == 0 else "Finding {}".format(index),
+            "evidence_ids": ["ev-gw-run"],
+        }
+        for index in range(21)
+    ]
+    cases = [
+        (
+            "invalid-json",
+            '{"findings": [{"text": "' + canary,
+            "malformed_output",
+            "output:invalid_json",
+        ),
+        (
+            "not-object",
+            json.dumps([canary]),
+            "malformed_output",
+            "output:not_object",
+        ),
+        (
+            "root-extra-field",
+            summary_json(extra_canary=canary),
+            "malformed_output",
+            "root:unexpected_field",
+        ),
+        (
+            "version-mismatch",
+            summary_json(
+                version="2",
+                findings=[
+                    {"text": canary, "evidence_ids": ["ev-gw-run"]}
+                ],
+            ),
+            "policy_violation",
+            "version:must_equal_1",
+        ),
+        (
+            "finding-extra-field",
+            summary_json(
+                findings=[
+                    {
+                        "text": "Finding.",
+                        "evidence_ids": ["ev-gw-run"],
+                        "extra": canary,
+                    }
+                ]
+            ),
+            "malformed_output",
+            "findings[0]:unexpected_field",
+        ),
+        (
+            "finding-unknown-evidence",
+            summary_json(
+                findings=[
+                    {"text": canary, "evidence_ids": ["ev-ghost"]}
+                ]
+            ),
+            "ungrounded_output",
+            "findings[0].evidence_ids:unknown_evidence",
+        ),
+        (
+            "finding-duplicate-evidence",
+            summary_json(
+                findings=[
+                    {
+                        "text": canary,
+                        "evidence_ids": ["ev-gw-run", "ev-gw-run"],
+                    }
+                ]
+            ),
+            "malformed_output",
+            "findings[0].evidence_ids:duplicate",
+        ),
+        (
+            "hypothesis-confirmed",
+            summary_json(
+                hypotheses=[
+                    {"text": "Supported cause.", "confirmed": False},
+                    {"text": canary, "confirmed": True},
+                ]
+            ),
+            "policy_violation",
+            "hypotheses[1].confirmed:must_be_false",
+        ),
+        (
+            "next-check-invalid-shape",
+            summary_json(
+                findings=[{"text": canary, "evidence_ids": ["ev-gw-run"]}],
+                next_checks=[42],
+            ),
+            "malformed_output",
+            "next_checks[0]:must_be_string_or_object",
+        ),
+        (
+            "forbidden-marker",
+            summary_json(
+                findings=[
+                    {
+                        "text": "Traceback " + canary,
+                        "evidence_ids": ["ev-gw-run"],
+                    }
+                ]
+            ),
+            "policy_violation",
+            "findings[0].text:forbidden_marker",
+        ),
+        (
+            "secret-echo",
+            summary_json(
+                findings=[
+                    {
+                        "text": "Echoed credential {} {}".format(
+                            MODEL_KEY, canary
+                        ),
+                        "evidence_ids": ["ev-gw-run"],
+                    }
+                ]
+            ),
+            "policy_violation",
+            "findings[0].text:secret_echo",
+        ),
+        (
+            "too-many-findings",
+            summary_json(findings=too_many_findings),
+            "policy_violation",
+            "findings:too_many_items",
+        ),
+        ("empty-output", "   \n  ", "empty_output", "output:empty"),
+    ]
+
+    state = {"content": ""}
+
+    def respond(record: Dict[str, Any]) -> Any:
+        del record
+        return 200, chat_completion(state["content"])
+
+    with ModelStubServer(respond) as model_stub:
+        model = LangChainInvestigationModel(
+            ExplanationConfig(
+                provider="openrouter",
+                model="google/gemini-2.5-flash-lite",
+                base_url=model_stub.base_url + "/v1",
+                api_key=MODEL_KEY,
+            )
+        )
+        for label, content, expected_code, expected_reason in cases:
+            state["content"] = content
+            caplog.clear()
+            response = post_investigation(
+                make_app(FakeGateway(), FakeAwx(), model=model)
+            )
+            body = response.json()
+            assert response.status_code == 200, label
+            assert validate_document(body) == "response", label
+            assert body["summary"]["status"] == "unavailable", label
+            assert body["summary"]["failure"]["code"] == expected_code, label
+            assert body["summary"]["findings"] == [], label
+            assert body["summary"]["hypotheses"] == [], label
+            assert body["summary"]["next_checks"] == [], label
+            for field in (
+                "decision",
+                "failure_stage",
+                "evidence",
+                "execution_bindings",
+                "source_states",
+                "uncertainties",
+            ):
+                assert body[field] == baseline[field], (label, field)
+            events = _summary_events_from_caplog(caplog)
+            assert len(events) == 1, label
+            event = events[0]
+            assert event["provider"] == "openrouter", label
+            assert event["outcome"] == "failed", label
+            assert event["failure_category"] == expected_code, label
+            assert event["validation_reasons"] == [expected_reason], label
+            assert event["structured_output"] == "prompt_only", label
+            assert event["structured_output_reason"] == "tools_bound", label
+            assert canary not in response.text, label
+            assert canary not in caplog.text, label
+            assert MODEL_KEY not in response.text, label
+            assert MODEL_KEY not in caplog.text, label
+
+
+@pytest.mark.parametrize(
+    "trailing",
+    ["[]", "[1]", "{}", '{"extra": true}'],
+)
+def test_issue52_summary_candidate_rejects_trailing_arrays_and_objects(
+    trailing,
+):
+    valid_summary = json.dumps(
+        {
+            "findings": [
+                {
+                    "text": "Gateway reports a successful run.",
+                    "evidence_ids": ["ev-gw-run"],
+                }
+            ],
+            "hypotheses": [],
+            "next_checks": [],
+        }
+    )
+    text = valid_summary + trailing
+    assert graph_module._summary_json_candidate(text) == text
+    parsed, failure_code, reasons = graph_module._parse_summary(
+        text, {"ev-gw-run"}, []
+    )
+    assert parsed is None
+    assert failure_code == "malformed_output"
+    assert reasons == ["output:invalid_json"]
+
+
+def test_issue52_summary_candidate_preserves_documented_success_shapes():
+    valid_summary = json.dumps(
+        {
+            "findings": [
+                {
+                    "text": "Gateway reports a successful run.",
+                    "evidence_ids": ["ev-gw-run"],
+                }
+            ],
+            "hypotheses": [],
+            "next_checks": [],
+        }
+    )
+    cases = [
+        ("bare", valid_summary),
+        ("fenced", "```json\n" + valid_summary + "\n```"),
+        ("prose", "Summary follows.\n" + valid_summary),
+    ]
+    for label, content in cases:
+        candidate = graph_module._summary_json_candidate(content)
+        assert candidate == valid_summary, label
+        parsed, failure_code, reasons = graph_module._parse_summary(
+            content, {"ev-gw-run"}, []
+        )
+        assert failure_code is None, label
+        assert reasons == [], label
+        assert parsed is not None, label
+        assert parsed["findings"][0]["evidence_ids"] == ["ev-gw-run"], label
+
+
+def test_issue52_structured_output_capability_modes_and_fallback_reasons(caplog):
+    caplog.set_level(logging.DEBUG)
+    valid_summary = json.dumps(
+        {
+            "findings": [
+                {
+                    "text": "Gateway reports a successful run.",
+                    "evidence_ids": ["ev-gw-run"],
+                }
+            ],
+            "hypotheses": [],
+            "next_checks": [],
+        }
+    )
+
+    def respond(record: Dict[str, Any]) -> Any:
+        del record
+        return 200, chat_completion(valid_summary)
+
+    cases = [
+        (
+            "openai",
+            "gpt-4o-mini",
+            "json_schema",
+            "json_schema",
+            None,
+        ),
+        (
+            "openrouter",
+            "google/gemini-2.5-flash-lite",
+            "json_schema",
+            "json_schema",
+            None,
+        ),
+        (
+            "openai",
+            "gpt-4-turbo",
+            "json_object",
+            "json_object",
+            "json_schema_model_unsupported",
+        ),
+        (
+            "opencode_go",
+            "test-model",
+            "json_object",
+            "json_object",
+            "json_schema_provider_unsupported",
+        ),
+    ]
+    with ModelStubServer(respond) as model_stub:
+        for (
+            provider,
+            model_name,
+            expected_format,
+            expected_mode,
+            expected_reason,
+        ) in cases:
+            caplog.clear()
+            before = len(model_stub.requests)
+            model = LangChainInvestigationModel(
+                ExplanationConfig(
+                    provider=provider,
+                    model=model_name,
+                    base_url=model_stub.base_url + "/v1",
+                    api_key=MODEL_KEY,
+                )
+            )
+            response = post_investigation(
+                make_app(FakeGateway(), None, model=model)
+            )
+            body = response.json()
+            assert response.status_code == 200
+            assert validate_document(body) == "response"
+            assert body["summary"]["status"] == "ok"
+            assert len(model_stub.requests) == before + 1
+            request = json.loads(
+                model_stub.requests[-1]["body"].decode("utf-8")
+            )
+            assert "tools" not in request
+            assert request["response_format"]["type"] == expected_format
+            events = _summary_events_from_caplog(caplog)
+            assert len(events) == 1
+            assert events[0]["outcome"] == "success"
+            assert events[0]["structured_output"] == expected_mode
+            assert events[0]["structured_output_reason"] == expected_reason
+            assert events[0]["validation_reasons"] is None
+
+        caplog.clear()
+        before = len(model_stub.requests)
+        unsupported = LangChainInvestigationModel(
+            ExplanationConfig(
+                provider="none",
+                model="test-model",
+                base_url=model_stub.base_url + "/v1",
+                api_key=MODEL_KEY,
+            )
+        )
+        response = post_investigation(
+            make_app(FakeGateway(), None, model=unsupported)
+        )
+        body = response.json()
+        assert response.status_code == 200
+        assert validate_document(body) == "response"
+        assert body["summary"]["status"] == "unavailable"
+        assert body["summary"]["failure"]["code"] == "not_configured"
+        assert len(model_stub.requests) == before
+        events = _summary_events_from_caplog(caplog)
+        assert len(events) == 1
+        assert events[0]["outcome"] == "skipped"
+        assert events[0]["failure_category"] == "not_configured"
+        assert events[0]["structured_output"] == "prompt_only"
+        assert events[0]["structured_output_reason"] == "provider_unsupported"
+        assert events[0]["validation_reasons"] is None
+
+
+def test_issue52_finalize_ungrounded_reason_is_logged(caplog):
+    caplog.set_level(logging.DEBUG)
+    investigator = GraphInvestigator(FakeGateway(), None, ScriptedModel([]))
+    evidence = [
+        make_evidence(
+            "ev-gw-execution-exec-{}".format(index),
+            "gateway",
+            "execution_status",
+            "succeeded",
+            execution_id="exec-{}".format(index),
+        )
+        for index in range(60)
+    ]
+    state = {
+        "afk_run_id": RUN_ID,
+        "budget": RequestBudget(deadline_seconds=30.0),
+        "graph_deadline_at": time.monotonic() + 30.0,
+        "correlation_id": "a" * 32,
+        "evidence": evidence,
+        "execution_bindings": [],
+        "source_states": [{"source": "gateway", "status": "answered_with_match"}],
+        "uncertainties": [],
+        "tool_calls": 0,
+        "model_calls": 1,
+        "awx_fetched": False,
+        "pending_tool_calls": [],
+        "model_failed": False,
+        "failure_code": None,
+        "summary": ok_summary(
+            [
+                {
+                    "text": "Cites an evidence item dropped by the cap.",
+                    "evidence_ids": ["ev-gw-execution-exec-59"],
+                }
+            ],
+            [],
+            [],
+        ),
+    }
+    caplog.clear()
+    updates = asyncio.run(investigator._node_finalize(state))
+    assert updates["summary"]["failure"]["code"] == "ungrounded_output"
+    events = _summary_events_from_caplog(caplog)
+    assert len(events) == 1
+    assert events[0]["failure_category"] == "ungrounded_output"
+    assert events[0]["validation_reasons"] == [
+        "findings[0].evidence_ids:unknown_evidence"
+    ]
+    assert events[0]["structured_output"] is None
+    assert events[0]["structured_output_reason"] is None

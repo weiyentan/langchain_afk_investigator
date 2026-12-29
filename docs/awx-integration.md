@@ -27,10 +27,12 @@ OpenCode activity, OpenCode runner and FastAPI Gateway). It is limited to at
 most 3 supplemental inspection tool launches per investigation, within the
 shared request budget and 180-second hard deadline, capped at 50 evidence
 records; each launch is one allowlisted launch `POST`, bounded status `GET`
-polls up to `MAX_JOB_POLLS` (`600`) and one bounded events `GET`. AWX
-job-event JSON is normalized into existing evidence contracts, and missing
-templates, malformed or unavailable event data, timeouts and tool failures are
-informational or partial (`docs/graph-investigation.md`). Supplemental
+polls up to `MAX_JOB_POLLS` (`600`) and one bounded job-events read (the first
+page plus validated same-origin `next` pages up to `MAX_JOB_EVENT_PAGES` and
+`MAX_JOB_EVENT_RECORDS`). AWX job-event JSON is normalized into existing
+evidence contracts, and missing templates, malformed or unavailable event data,
+timeouts and tool failures are informational or partial
+(`docs/graph-investigation.md`). Supplemental
 inspections never replace or alter required baseline evidence. Sanitized
 supplemental result envelopes are also returned in the optional,
 backward-compatible response `inspections` array.
@@ -48,7 +50,12 @@ remediation, mutation or recovery path. All four allowlisted read-only
 families are implemented. Each family launches only its configured AWX template through
 `POST <base>/api/v2/job_templates/<configured-template-id>/launch/`, then
 reads job status (`GET <base>/api/v2/jobs/<job_id>/`) and one bounded
-job-events page (`GET <base>/api/v2/jobs/<job_id>/job_events/?page_size=50`).
+job-events read starting at
+`GET <base>/api/v2/jobs/<job_id>/job_events/?page_size=50`; additional
+same-origin `next` pages that keep the exact job-events path and only bounded
+`page`/`page_size` parameters are followed up to `MAX_JOB_EVENT_PAGES` (`10`)
+and `MAX_JOB_EVENT_RECORDS` (`200`) rows. Unsafe, cross-origin or malformed
+next links fail closed as `malformed_response` before credentials are sent.
 The fixed query and allowed extra
 variables remain defined in code. Targets and IDs come from trusted runtime
 configuration, never from the model. OpenCode inspections require a proven
@@ -171,10 +178,12 @@ Accept: application/json
   investigation (allowlisted read-only AWX job templates), within the shared
   request budget, 180-second hard deadline and 50 evidence-record cap. Each
   launch is one allowlisted launch `POST`, bounded status `GET` polls up to
-  `MAX_JOB_POLLS` (`600`) and one bounded events `GET`. AWX job-event JSON is
-  normalized into existing evidence contracts, and sanitized result envelopes
-  are returned in the optional, backward-compatible response `inspections`
-  array (`docs/graph-investigation.md`).
+  `MAX_JOB_POLLS` (`600`) and one bounded job-events read (first page plus
+  validated same-origin next pages up to `MAX_JOB_EVENT_PAGES` and
+  `MAX_JOB_EVENT_RECORDS`). AWX job-event JSON is normalized into existing
+  evidence contracts, and sanitized result envelopes are returned in the
+  optional, backward-compatible response `inspections` array
+  (`docs/graph-investigation.md`).
 - The job-list response shape (with optional `next` pagination links) follows
   the actual AWX job wire shape, where `extra_vars` is a JSON string and
   execution/session identity is not present at the top level:
@@ -226,10 +235,10 @@ Accept: application/json
   run.
 - Execution identity and session attribution come from the Gateway binding,
   not from AWX top-level fields: `execution_id` is the Gateway `binding_id`,
-  and `session_id` is the Gateway `external_session_id` (or the first entry of
-  `external_session_ids` when no singular ID is present). AWX job records are
-  not expected to contain top-level `afk_run_id`, `execution_id` or
-  `session_id`.
+  and `session_id` is the Gateway `external_session_id` (or a binding-level
+  legacy `session_id` fallback, then the first entry of `external_session_ids`
+  when no singular ID is present). AWX job records are not expected to contain
+  top-level `afk_run_id`, `execution_id` or `session_id`.
 - Optional `status`, `started`, `finished` and `observed_at` values must be
   strings or `null`. `observed_at` for mapped evidence uses the first valid
   RFC 3339 value among `finished`, `started`, `observed_at`; otherwise the
@@ -386,6 +395,17 @@ bindings are never guessed or reassigned:
   duplicated bindings disagree) → both proven pieces of evidence/bindings are
   returned and the deterministic `conflict.fail_closed` rule returns
   `conflicting_evidence` / `manual_review`.
+- A run may have several established execution bindings (for example a failed
+  attempt with no resolved session followed by a retry with a session). OpenCode
+  activity/runner proof evaluates each AWX-proven binding independently:
+  individually unproven bindings (no valid session attribution, malformed or
+  mismatched evidence) do not block a single proven `(execution_id, session_id)`
+  target, while two or more distinct proven targets remain `ambiguous`.
+  Conflicting established bindings (same execution or job with differing
+  non-null job/execution/session attribution) or a baseline `conflicting`
+  `execution_binding` uncertainty fail closed as `conflicting`; gateway-only,
+  missing, conflicting and ambiguous proof never launches an inspection and
+  never infers a session identity.
 
 Multiple AWX jobs/executions each yield their own evidence item and binding with
 source link, Gateway execution identity, Gateway session identity and
@@ -465,8 +485,9 @@ Findings proven from code and offline fixtures:
   resulting HTTP 404 mapped to `AwxInspectionError("not_found")` and an
   `unavailable` envelope warning "AWX job-event data was unavailable."
   (open blocker #37 in `docs/opencode-go-runbook.md`). The URL builder now
-  requests `/api/v2/jobs/<job_id>/job_events/?page_size=50`. Events retrieval
-  remains one bounded page; `next` pagination is not followed.
+  requests `/api/v2/jobs/<job_id>/job_events/?page_size=50`. At the time of
+  #50 events retrieval was one bounded page and `next` pagination was not
+  followed; #54 adds bounded validated same-origin `next` pagination.
 - **Job failure vs event failure distinction:** the warning "AWX inspection
   job did not complete successfully." was previously appended only on the
   events `not_found` branch or after successful normalization, and a
@@ -483,12 +504,15 @@ Findings proven from code and offline fixtures:
   other launch/status failures keep the shared generic supplemental-inspection
   warnings.
 
-Missing-data finding: no fixture or repository file contains run
-`01MAZ2M77H3C8TSHR534PA0TMW` or AWX job `18153`. Recorded live fixtures cover
-only run `01MA67RHF2B43E3TCM9EM43WRJ` (bound jobs `18040`/`18042`, watchers
-`18041`/`18043`; see
+Missing-data finding: at the time of #50 no fixture or repository file
+contained run `01MAZ2M77H3C8TSHR534PA0TMW` or AWX job `18153`. Recorded live
+fixtures cover only run `01MA67RHF2B43E3TCM9EM43WRJ` (bound jobs
+`18040`/`18042`, watchers `18041`/`18043`; see
 `tests/fixtures/awx/jobs_live_01MA67RHF2B43E3TCM9EM43WRJ.json` and
-`tests/fixtures/gateway/bindings_live_01MA67RHF2B43E3TCM9EM43WRJ.json`).
+`tests/fixtures/gateway/bindings_live_01MA67RHF2B43E3TCM9EM43WRJ.json`). #53
+adds sanitized, explicitly synthetic regression fixtures for run
+`01MAZ2M77H3C8TSHR534PA0TMW` (see below); they are not live captures and no
+fixture contains a captured live payload for AWX job `18153` or `18165`.
 Local evidence therefore cannot confirm the live Gateway bindings, session IDs
 or evidence for run `01MAZ2M77H3C8TSHR534PA0TMW`, nor whether AWX job `18153`
 completed successfully or what HTTP status its events request returned. These
@@ -506,6 +530,144 @@ sessions should remain ambiguous, events should request `/job_events/`, and a
 failed job should retain the job-failure warning with `error`/`partial` status.
 Until that retest is recorded, live inspection outcomes for the run and job
 remain unobserved.
+
+## Issue #53 investigation findings (run 01MAZ2M77H3C8TSHR534PA0TMW / job 18165)
+
+Live-state missing-data finding: no captured Gateway or AWX payload for run
+`01MAZ2M77H3C8TSHR534PA0TMW` or supplemental investigation job `18165` exists
+in this repository, and this worktree had no deployed service, runtime
+Gateway/AWX configuration, credentials or live network access. The live
+binding rows, exact warning text, job statuses and HTTP status codes for job
+`18165` therefore could not be observed or traced directly here; no live result
+is claimed. The fixtures added for this run under `tests/fixtures/` are
+sanitized, explicitly synthetic reproductions of the failure classes below, not
+raw live records.
+
+Code and upstream-contract findings that reject or omit otherwise valid proof:
+
+- **Gateway stage readback rejected whole bindings responses:** the Gateway
+  read schema exposes `stage` as a nullable persisted string (legacy or
+  forward-compatible rows may carry a value outside the canonical vocabulary),
+  but `_map_bindings_payload` raised a shape error for any non-canonical
+  string, failing the entire Gateway bindings lookup and leaving both OpenCode
+  inspections unproven. Canonical stages are still mapped; other string values
+  now map to `null` (non-string values still fail closed as a shape error).
+- **Gateway binding session/job fallback ignored:** `_map_bindings_payload`
+  read only `external_session_id`/`external_session_ids` and nested
+  `awx_job.job_id`, while AWX binding extraction already accepted a
+  binding-level `session_id` and legacy top-level `job_id`. A binding carrying
+  explicit legacy `session_id` (or top-level `job_id` when `awx_job.job_id` is
+  absent) lost its session/job attribution and could never be proven. Mapping
+  precedence is now `external_session_id`, then binding-level `session_id`,
+  then first `external_session_ids`; top-level `job_id` is used only when the
+  nested identifier is absent. Explicit fields are mapped only — no session
+  identity is inferred.
+- **One unproven binding blocked a proven retry binding:** proof returned
+  immediately on the first established AWX binding without a valid session or
+  matching evidence. A run with a failed attempt lacking a resolved session and
+  a later retry with a valid AWX-proven session therefore reported both
+  OpenCode inspections unproven. Each AWX binding is now validated
+  independently; a single proven `(execution_id, session_id)` target is used
+  when available, while no proven target still fails closed as `not proven`.
+- **Over-strict execution identifier validation:** proof required the execution
+  identity to match the AWX job-id pattern (alphanumeric with `_.:-`, max 64
+  characters), although Gateway binding ids are opaque non-empty strings and
+  the contract only requires a non-empty string. Any non-empty string execution
+  id linked to matching AWX evidence is now accepted; no session or execution
+  identity is guessed.
+- **Conflicting bindings could still prove:** conflicting established bindings
+  (same execution or job with differing non-null job/execution/session
+  attribution, or a `conflicting` `execution_binding` baseline uncertainty)
+  were not rejected by inspection proof. They now fail closed with an explicit
+  `conflicting`/`not proven` unavailable unproven envelope and no AWX launch.
+  Missing, conflicting and ambiguous bindings remain explicitly unavailable;
+  gateway-only bindings stay unproven; multiple distinct proven sessions stay
+  `ambiguous`.
+
+Regression tests/fixtures: `tests/fixtures/gateway/run_01MAZ2M77H3C8TSHR534PA0TMW.json`,
+`bindings_01MAZ2M77H3C8TSHR534PA0TMW_{proven,legacy,missing,ambiguous,conflicting}.json`,
+`tests/fixtures/awx/jobs_01MAZ2M77H3C8TSHR534PA0TMW.json`, and the matching
+`issue53` tests in `tests/test_opencode_activity.py` and
+`tests/test_opencode_runner.py`, plus legacy stage/session mapping tests in
+`tests/test_gateway.py`.
+
+Retest status: not executed in this worktree (no deployed service or live
+Gateway/AWX configuration available). After deployment, repeat the same
+investigation for run `01MAZ2M77H3C8TSHR534PA0TMW` with `opencode_activity` and
+`opencode_runner` and record only contract statuses, warnings, HTTP status
+codes and issue states (no secrets or raw payloads): a single proven execution
+binding should launch templates #219/#303 with the proven session, missing or
+conflicting bindings should remain unavailable/unproven with no launch, and
+multiple distinct proven sessions should remain ambiguous. Until that retest is
+recorded, live job `18165` inspection outcomes remain unobserved.
+
+## Issue #54 investigation findings (job 18165 / cluster_overview)
+
+Code-level trace and confirmed contract/normalization defects:
+
+- The supplemental inspection launch path uses only the configured read-only
+  template with the fixed `query: "cluster_overview"` and trusted configured
+  `cluster_context` extra vars, followed by bounded job-status polling and a
+  bounded `GET /api/v2/jobs/<job_id>/job_events/?page_size=50`
+  (`src/afk_investigator/awx.py`, `src/afk_investigator/inspection.py`).
+- The cluster normalizer previously accepted only a top-level
+  `event_data.res` object containing `query`, `cluster_context` and `facts`.
+  AWX `runner_on_ok` events from standard Ansible task results (`set_fact`,
+  `debug`, or a named result variable) can nest the contracted object under
+  `event_data.res.ansible_facts`, `event_data.res.msg` or a named variable
+  wrapper. Such events matched the task name but were rejected as a different
+  or malformed scope, producing no cluster evidence and an error/unavailable
+  envelope even when the AWX job succeeded. The normalizer now extracts the
+  contracted object from the direct result or those standard Ansible wrappers
+  and then applies the same fixed query, configured cluster-context match, fact
+  allowlist and bounded coercion. It never reads `event_data.hosts.*` or
+  arbitrary raw event fields.
+- `fetch_job_events` accepted a bare event list while the normalizers required
+  `{"results": [...]}`. The shared event-row extractor now accepts the standard
+  paginated object or a bare list and still rejects other shapes as malformed.
+- Only the first 50 event rows were read and a non-null `next` link was ignored,
+  so a `cluster_overview` `runner_on_ok` event after the first page could never
+  be normalized. `fetch_job_events` now follows validated same-origin
+  job-events `next` pages within the shared budget/deadline,
+  `MAX_JOB_EVENT_PAGES` (`10`) and `MAX_JOB_EVENT_RECORDS` (`200`); an unsafe,
+  cross-origin or malformed `next` link fails closed as `malformed_response`
+  before credentials are sent. A remaining non-null `next`, a `truncated`
+  marker or a `count` larger than the retrieved rows is surfaced as
+  `AWX job-event data was truncated.` with `partial`/`error` status rather than
+  silently reporting clean `ok` or claiming no result.
+- String fact values are trimmed of leading/trailing whitespace and newlines
+  and then full-string allowlist matched, so values such as `" v1.28.3\n"`
+  normalize to `v1.28.3` without relaxing the bounded value allowlist.
+- Failure states remain explicit and are covered by tests: AWX terminal job
+  failure (`failed`/`error`/`canceled`/`cancelled`/`timed_out`) keeps
+  `AWX inspection job did not complete successfully.` and `error`/`partial`;
+  event retrieval `not_found`/`unavailable`/`malformed_response` keeps its
+  event-specific warning; normalization failures keep
+  `AWX job-event data was malformed.` or scope/unsupported-fact warnings.
+  Neither template execution nor normalization failures alter deterministic
+  decisions, deadlines or the read-only template allowlist.
+
+Missing-data finding: no captured live payload for AWX job `18165`, its
+structured job events, template #500's external playbook source, or the
+deployed AWX job status exists in this repository. No live AWX service,
+credentials or network access were available in this worktree, so the live
+job's terminal status, event payload shape and whether it was specifically
+caused by template execution, event retrieval or result normalization cannot
+be observed here. The defects
+above are proven from source and offline tests; the representative sanitized
+`tests/fixtures/awx/job_events_cluster_overview_job_18165.json` reproduces the
+`ansible_facts`-nested event shape and is not a captured live payload.
+
+Retest status: not executed in this worktree (no deployed service, live AWX
+configuration or credentials, and no live network calls). After deployment,
+repeat the same authenticated `POST /v1/investigations` call that requested
+`cluster_overview` and record only contract statuses, warning strings, source
+links and issue states (no credentials, raw events or raw logs): the
+`inspections[]` entry for `cluster_overview` should be `ok` with source-linked
+`awx` `inspection_result` evidence when the approved template succeeds, and
+`error`/`partial`/`unavailable` with distinct job-failure, event-retrieval or
+malformed/truncated warnings when it does not. Until that retest is recorded,
+live job `18165` remains unobserved.
 
 ## Secret handling guarantees
 
@@ -536,13 +698,19 @@ unrequested watcher jobs, invalid shape, the live run fixture
 `jobs_live_01MA67RHF2B43E3TCM9EM43WRJ.json` (bound jobs 18040/18042 plus
 watchers 18041/18043) and job-event fixtures for each allowlisted template
 (`job_events_cluster_overview.json` for #500,
+`job_events_cluster_overview_job_18165.json` as a representative sanitized
+`ansible_facts`-nested cluster_overview event payload,
 `job_events_opencode_activity.json` for #219,
 `job_events_opencode_runner.json` for #303 and
 `job_events_fastapi_gateway.json` for #507). Gateway fixtures in
 `tests/fixtures/gateway/` provide the canonical binding records (including
-`bindings_live_01MA67RHF2B43E3TCM9EM43WRJ.json`). Tests use local fake HTTP
-servers on `127.0.0.1` and injected/mocked transports; no live credentials are
-used.
+`bindings_live_01MA67RHF2B43E3TCM9EM43WRJ.json`) plus sanitized synthetic #53
+regression records for run `01MAZ2M77H3C8TSHR534PA0TMW`
+(`run_01MAZ2M77H3C8TSHR534PA0TMW.json`,
+`bindings_01MAZ2M77H3C8TSHR534PA0TMW_{proven,legacy,missing,ambiguous,conflicting}.json`)
+and `tests/fixtures/awx/jobs_01MAZ2M77H3C8TSHR534PA0TMW.json`; these are not
+live captures. Tests use local fake HTTP servers on `127.0.0.1` and
+injected/mocked transports; no live credentials are used.
 
 - `tests/test_awx.py` covers runtime config, `id__in` URL building, GET-only/auth
   behaviour with no `afk_run_id`/`extra_vars__*` filters, redirects not
@@ -563,15 +731,25 @@ used.
 - `tests/test_inspection.py` covers the allowlisted Kubernetes
   `cluster_overview` template #500 tool, `AFK_AWX_CLUSTER_CONTEXT` gating,
   bounded facts, shared limits and sanitized failure envelopes using
-  `tests/fixtures/awx/job_events_cluster_overview.json`.
+  `tests/fixtures/awx/job_events_cluster_overview.json`; it also covers
+  `ansible_facts`/`msg`/named-variable nested event results, bare-list event
+  payloads, bounded same-origin job-events pagination, unsafe `next` rejection,
+  incomplete-event truncation, whitespace-normalized fact strings and distinct
+  template-execution, event-retrieval and normalization failures using the
+  representative sanitized
+  `tests/fixtures/awx/job_events_cluster_overview_job_18165.json` fixture.
 - `tests/test_opencode_activity.py` covers the allowlisted OpenCode activity
   template #219 tool, `AFK_AWX_OPENCODE_DATABASE_PATH` gating, proven session
   binding, 50-record activity/cost summaries, shared limits and secret
-  redaction using `tests/fixtures/awx/job_events_opencode_activity.json`.
+  redaction using `tests/fixtures/awx/job_events_opencode_activity.json`,
+  including #53 synthetic regression fixtures for proven retry/legacy
+  bindings, missing proof, ambiguous sessions, conflicting bindings and foreign
+  runs.
 - `tests/test_opencode_runner.py` covers the allowlisted OpenCode runner
   template #303 tool, proven session binding, bounded session/process facts
   with sensitive command arguments omitted, shared limits and secret redaction
-  using `tests/fixtures/awx/job_events_opencode_runner.json`.
+  using `tests/fixtures/awx/job_events_opencode_runner.json`, including the
+  same #53 synthetic regression cases.
 - `tests/test_fastapi_gateway.py` covers the allowlisted FastAPI Gateway
   template #507 tool, configured target gating, `/health`/`/ready`, 50-line
   redacted pod logs, `/metrics` allowlist numeric summaries, shared limits,

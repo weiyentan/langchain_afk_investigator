@@ -629,3 +629,117 @@ def test_gateway_live_verified_run_maps_bindings_for_jobs_18040_and_18042():
         "succeeded",
     ]
     assert result.uncertainties == []
+
+
+def test_client_maps_legacy_binding_session_id_and_noncanonical_stage():
+    bindings_payload = ok_envelope(
+        [
+            binding(
+                "binding-legacy",
+                job_id="job-legacy",
+                external_session_id=None,
+                external_session_ids=[],
+                session_id="session-legacy",
+                stage="legacy-job-stage",
+            ),
+            binding(
+                "binding-primary",
+                job_id="job-primary",
+                external_session_id="session-primary",
+                external_session_ids=["session-primary", "session-secondary"],
+                session_id="session-legacy",
+                stage="develop_loop",
+            ),
+        ]
+    )
+    handler = routed_handler(run_detail(), bindings_payload)
+    result = GatewayClient(
+        GatewayConfig(base_url=BASE, token=TOKEN),
+        transport=httpx.MockTransport(handler),
+        now=lambda: FIXED_NOW,
+    ).fetch_run(RUN_ID)
+
+    assert result.source_state == {
+        "source": "gateway",
+        "status": "answered_with_match",
+    }
+    bindings = {item["binding_id"]: item for item in result.execution_bindings}
+    assert bindings["binding-legacy"]["status"] == "established"
+    assert bindings["binding-legacy"]["session_id"] == "session-legacy"
+    assert bindings["binding-legacy"]["external_session_id"] is None
+    assert bindings["binding-legacy"]["external_session_ids"] == []
+    assert bindings["binding-legacy"]["stage"] is None
+    assert bindings["binding-primary"]["session_id"] == "session-primary"
+    assert bindings["binding-primary"]["external_session_id"] == "session-primary"
+    assert bindings["binding-primary"]["external_session_ids"] == [
+        "session-primary",
+        "session-secondary",
+    ]
+    assert bindings["binding-primary"]["stage"] == "develop_loop"
+
+
+def test_client_maps_legacy_top_level_job_id_fallback():
+    bindings_payload = ok_envelope(
+        [
+            {
+                "binding_id": "binding-legacy-job",
+                "afk_run_id": RUN_ID,
+                "job_id": "job-legacy",
+                "awx_job": {"job_template_id": 501},
+                "outcome": "completed",
+                "stage": "develop_loop",
+            },
+            {
+                "binding_id": "binding-top-level-job",
+                "afk_run_id": RUN_ID,
+                "job_id": "job-top-level",
+                "outcome": "completed",
+                "stage": "develop_loop",
+            },
+            {
+                "binding_id": "binding-nested-job",
+                "afk_run_id": RUN_ID,
+                "job_id": "job-top-level",
+                "awx_job": {"job_id": "job-nested", "job_template_id": 501},
+                "outcome": "completed",
+                "stage": "develop_loop",
+            },
+        ]
+    )
+    handler = routed_handler(run_detail(), bindings_payload)
+    result = GatewayClient(
+        GatewayConfig(base_url=BASE, token=TOKEN),
+        transport=httpx.MockTransport(handler),
+        now=lambda: FIXED_NOW,
+    ).fetch_run(RUN_ID)
+
+    assert result.source_state == {
+        "source": "gateway",
+        "status": "answered_with_match",
+    }
+    bindings_url = build_execution_bindings_url(BASE, RUN_ID)
+    bindings = {item["binding_id"]: item for item in result.execution_bindings}
+    legacy_job = bindings["binding-legacy-job"]
+    assert legacy_job["status"] == "established"
+    assert legacy_job["job_id"] == "job-legacy"
+    assert legacy_job["source_link"] == (
+        bindings_url + "#binding-binding-legacy-job"
+    )
+    assert legacy_job["evidence_ids"] == [
+        "ev-gw-execution-binding-legacy-job"
+    ]
+    assert bindings["binding-top-level-job"]["status"] == "established"
+    assert bindings["binding-top-level-job"]["job_id"] == "job-top-level"
+    assert bindings["binding-nested-job"]["status"] == "established"
+    assert bindings["binding-nested-job"]["job_id"] == "job-nested"
+
+    evidence = {item["evidence_id"]: item for item in result.evidence}
+    legacy_evidence = evidence["ev-gw-execution-binding-legacy-job"]
+    assert legacy_evidence["fact_kind"] == "execution_status"
+    assert legacy_evidence["fact_state"] == "established"
+    assert legacy_evidence["fact_value"] == "succeeded"
+    assert legacy_evidence["identity"] == {
+        "afk_run_id": RUN_ID,
+        "execution_id": "binding-legacy-job",
+    }
+    assert result.uncertainties == []
