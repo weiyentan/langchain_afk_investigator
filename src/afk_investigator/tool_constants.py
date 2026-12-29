@@ -8,6 +8,9 @@ OPENCODE_ACTIVITY_TOOL_NAME = "opencode_activity"
 OPENCODE_RUNNER_TOOL_NAME = "opencode_runner"
 FASTAPI_GATEWAY_TOOL_NAME = "fastapi_gateway"
 MAX_SUPPLEMENTAL_CALLS = 3
+# Diagnostics saturate at one call beyond the execution budget so a single
+# over-budget request can be distinguished while counts remain bounded.
+MAX_DIAGNOSTIC_TOOL_CALL_COUNT = MAX_SUPPLEMENTAL_CALLS + 1
 
 ALLOWED_TOOL_NAMES = frozenset(
     (

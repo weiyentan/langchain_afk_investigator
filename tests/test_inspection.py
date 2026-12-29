@@ -390,6 +390,24 @@ def post_investigation_timed_inner(gateway, awx, model, **kwargs):
         return client.post("/v1/investigations", json={"afk_run_id": RUN_ID})
 
 
+def _summary_diagnostic_events(caplog: Any) -> List[Dict[str, Any]]:
+    events: List[Dict[str, Any]] = []
+    for record in caplog.records:
+        if record.name != "afk_investigator.diagnostics":
+            continue
+        try:
+            parsed = json.loads(record.getMessage())
+        except (TypeError, ValueError):
+            continue
+        if (
+            isinstance(parsed, dict)
+            and parsed.get("event") == "provider_diagnostic"
+            and parsed.get("operation") == "summary"
+        ):
+            events.append(parsed)
+    return events
+
+
 def test_cluster_overview_normalizes_ansible_facts_nested_job_18165_fixture():
     awx = FakeAwx(events_payload=load_job_18165_events_fixture())
     adapter = AwxInspectionAdapter(awx, cluster_context=CLUSTER_CONTEXT)
@@ -1379,7 +1397,7 @@ def test_http_response_exposes_sanitized_reconciled_inspections():
         assert forbidden not in serialized
 
 
-def test_inspection_dispatch_exception_is_sanitized(monkeypatch):
+def test_inspection_dispatch_exception_is_sanitized(monkeypatch, caplog):
     secret_exception_text = "secret dispatch exception text must not escape"
 
     async def fail_dispatch(self, *args, **kwargs):
@@ -1391,7 +1409,9 @@ def test_inspection_dispatch_exception_is_sanitized(monkeypatch):
     gateway = FakeGateway()
     awx = FakeAwx()
     model = ScriptedModel([tool_call(), summary_message()])
-    response = post_investigation_timed_inner(gateway, awx, model)
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="afk_investigator.diagnostics"):
+        response = post_investigation_timed_inner(gateway, awx, model)
 
     assert response.status_code == 200
     body = response.json()
@@ -1408,3 +1428,214 @@ def test_inspection_dispatch_exception_is_sanitized(monkeypatch):
     assert body["inspections"] == [envelope]
     serialized = json.dumps(model.inputs) + response.text
     assert secret_exception_text not in serialized
+    events = _summary_diagnostic_events(caplog)
+    assert events
+    last = events[-1]
+    assert last["outcome"] == "success"
+    assert last["tool_calls_requested"] == 1
+    assert last["tool_calls_accepted"] == 1
+    assert last["tool_calls_rejected"] == 0
+    assert last["awx_inspection_launches_executed"] == 0
+    assert last["tool_names"] == ["cluster_overview"]
+    assert last["rejection_reasons"] == []
+
+
+def test_summary_diagnostics_report_no_tool_counts(caplog):
+    gateway = FakeGateway()
+    awx = FakeAwx()
+    model = ScriptedModel([summary_message()])
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="afk_investigator.diagnostics"):
+        response = post_investigation_timed_inner(gateway, awx, model)
+
+    assert response.status_code == 200
+    assert validate_document(response.json()) == "response"
+    assert awx.launch_calls == []
+    events = _summary_diagnostic_events(caplog)
+    assert len(events) == 1
+    event = events[0]
+    assert event["outcome"] == "success"
+    assert event["tool_calls_requested"] == 0
+    assert event["tool_calls_accepted"] == 0
+    assert event["tool_calls_rejected"] == 0
+    assert event["awx_inspection_launches_executed"] == 0
+    assert event["tool_names"] == []
+    assert event["rejection_reasons"] == []
+
+
+def test_summary_diagnostics_report_accepted_tool_and_launch_counts(caplog):
+    gateway = FakeGateway()
+    awx = FakeAwx()
+    model = ScriptedModel([tool_call(), summary_message()])
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="afk_investigator.diagnostics"):
+        response = post_investigation_timed_inner(gateway, awx, model)
+
+    assert response.status_code == 200
+    assert validate_document(response.json()) == "response"
+    assert len(awx.launch_calls) == 1
+    events = _summary_diagnostic_events(caplog)
+    assert len(events) == 2
+    first, last = events
+    for event in events:
+        assert event["outcome"] == "success"
+        assert event["tool_calls_requested"] == 1
+        assert event["tool_calls_accepted"] == 1
+        assert event["tool_calls_rejected"] == 0
+        assert event["tool_names"] == ["cluster_overview"]
+        assert event["rejection_reasons"] == []
+    assert first["awx_inspection_launches_executed"] == 0
+    assert last["awx_inspection_launches_executed"] == 1
+
+
+@pytest.mark.parametrize(
+    "message,expected_tool_names,expected_tool_name,expected_reason",
+    [
+        (
+            tool_call(
+                name="fetch_awx_jobs",
+                args={"token": "raw-diagnostic-args-canary"},
+            ),
+            [],
+            None,
+            "unknown_tool",
+        ),
+        (
+            tool_call(args={"query": "raw-diagnostic-args-canary"}),
+            ["cluster_overview"],
+            "cluster_overview",
+            "invalid_arguments",
+        ),
+    ],
+)
+def test_summary_diagnostics_report_safe_rejected_tool_call_counts(
+    caplog,
+    message,
+    expected_tool_names,
+    expected_tool_name,
+    expected_reason,
+):
+    gateway = FakeGateway()
+    awx = FakeAwx()
+    model = ScriptedModel([message])
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="afk_investigator.diagnostics"):
+        response = post_investigation_timed_inner(gateway, awx, model)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert validate_document(body) == "response"
+    assert body["summary"]["failure"]["code"] == "tool_call_rejected"
+    assert awx.launch_calls == []
+    events = _summary_diagnostic_events(caplog)
+    assert len(events) == 1
+    event = events[0]
+    assert event["outcome"] == "failed"
+    assert event["failure_category"] == "tool_call_rejected"
+    assert event["rejection_reason"] == expected_reason
+    assert event["tool_name"] == expected_tool_name
+    assert event["tool_call_count"] == 0
+    assert event["tool_calls_requested"] == 1
+    assert event["tool_calls_accepted"] == 0
+    assert event["tool_calls_rejected"] == 1
+    assert event["awx_inspection_launches_executed"] == 0
+    assert event["tool_names"] == expected_tool_names
+    assert event["rejection_reasons"] == [expected_reason]
+    assert "raw-diagnostic-args-canary" not in caplog.text
+    assert "raw-diagnostic-args-canary" not in json.dumps(event)
+    assert "raw-diagnostic-args-canary" not in response.text
+
+
+def test_summary_diagnostics_report_failed_inspection_launch_counts(caplog):
+    gateway = FakeGateway()
+    awx = FakeAwx(launch_error=RuntimeError(EXCEPTION_TEXT + " " + AWX_TOKEN))
+    model = ScriptedModel([tool_call(), summary_message()])
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="afk_investigator.diagnostics"):
+        response = post_investigation_timed_inner(gateway, awx, model)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert validate_document(body) == "response"
+    assert len(awx.launch_calls) == 1
+    assert body["inspections"][0]["status"] == "error"
+    events = _summary_diagnostic_events(caplog)
+    assert len(events) == 2
+    last = events[-1]
+    assert last["outcome"] == "success"
+    assert last["tool_calls_requested"] == 1
+    assert last["tool_calls_accepted"] == 1
+    assert last["tool_calls_rejected"] == 0
+    assert last["awx_inspection_launches_executed"] == 1
+    assert last["tool_names"] == ["cluster_overview"]
+    assert last["rejection_reasons"] == []
+    assert EXCEPTION_TEXT not in caplog.text
+    assert AWX_TOKEN not in caplog.text
+
+
+def test_summary_diagnostics_report_over_budget_counts(caplog):
+    gateway = FakeGateway()
+    awx = FakeAwx()
+    model = ScriptedModel([tool_call() for _ in range(4)])
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="afk_investigator.diagnostics"):
+        response = post_investigation_timed_inner(gateway, awx, model)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert validate_document(body) == "response"
+    assert body["summary"]["failure"]["code"] == "tool_call_rejected"
+    assert len(awx.launch_calls) == 3
+    events = _summary_diagnostic_events(caplog)
+    assert len(events) == 4
+    assert events[0]["outcome"] == "success"
+    assert events[0]["awx_inspection_launches_executed"] == 0
+    event = events[-1]
+    assert event["outcome"] == "failed"
+    assert event["failure_category"] == "tool_call_rejected"
+    assert event["rejection_reason"] == "over_budget"
+    assert event["tool_name"] == "cluster_overview"
+    assert event["tool_call_count"] == 3
+    assert event["tool_calls_requested"] == 4
+    assert event["tool_calls_accepted"] == 3
+    assert event["tool_calls_rejected"] == 1
+    assert event["awx_inspection_launches_executed"] == 3
+    assert event["tool_names"] == ["cluster_overview"]
+    assert event["rejection_reasons"] == ["over_budget"]
+
+
+def test_summary_diagnostics_saturate_tool_call_counts(caplog):
+    gateway = FakeGateway()
+    awx = FakeAwx()
+    batch = AIMessage(
+        content="",
+        tool_calls=[
+            {
+                "name": "cluster_overview",
+                "args": {},
+                "id": "call-{}".format(index),
+                "type": "tool_call",
+            }
+            for index in range(6)
+        ],
+    )
+    model = ScriptedModel([batch])
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="afk_investigator.diagnostics"):
+        response = post_investigation_timed_inner(gateway, awx, model)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert validate_document(body) == "response"
+    assert body["summary"]["failure"]["code"] == "tool_call_rejected"
+    assert awx.launch_calls == []
+    events = _summary_diagnostic_events(caplog)
+    assert len(events) == 1
+    event = events[0]
+    assert event["rejection_reason"] == "over_budget"
+    assert event["tool_calls_requested"] == 4
+    assert event["tool_calls_accepted"] == 0
+    assert event["tool_calls_rejected"] == 4
+    assert event["awx_inspection_launches_executed"] == 0
+    assert event["tool_names"] == ["cluster_overview"]
+    assert event["rejection_reasons"] == ["over_budget"]

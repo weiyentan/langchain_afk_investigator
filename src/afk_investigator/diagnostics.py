@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Optional
 
 from .tool_constants import (
     ALLOWED_TOOL_NAMES,
+    MAX_DIAGNOSTIC_TOOL_CALL_COUNT,
     MAX_SUPPLEMENTAL_CALLS,
     TOOL_CALL_REJECTION_REASONS,
     safe_tool_name,
@@ -115,6 +116,43 @@ def _safe_tool_call_count(value: Any) -> Optional[int]:
     return None
 
 
+def _safe_diagnostic_tool_call_count(value: Any) -> Optional[int]:
+    if (
+        type(value) is int
+        and 0 <= value <= MAX_DIAGNOSTIC_TOOL_CALL_COUNT
+    ):
+        return value
+    return None
+
+
+def _safe_tool_names(value: Any) -> Optional[List[str]]:
+    if not isinstance(value, (list, tuple)):
+        return None
+    names: List[str] = []
+    for item in value:
+        if len(names) >= len(ALLOWED_TOOL_NAMES):
+            break
+        safe = safe_tool_name(item)
+        if safe is None or safe in names:
+            continue
+        names.append(safe)
+    return names
+
+
+def _safe_rejection_reasons(value: Any) -> Optional[List[str]]:
+    if not isinstance(value, (list, tuple)):
+        return None
+    reasons: List[str] = []
+    for item in value:
+        if len(reasons) >= len(TOOL_CALL_REJECTION_REASONS):
+            break
+        if not isinstance(item, str) or item not in TOOL_CALL_REJECTION_REASONS:
+            continue
+        if item not in reasons:
+            reasons.append(item)
+    return reasons
+
+
 def _safe_validation_reasons(value: Any) -> Optional[List[str]]:
     if not isinstance(value, (list, tuple)):
         return None
@@ -163,6 +201,12 @@ def build_diagnostic_event(
     rejection_reason: Any = None,
     tool_name: Any = None,
     tool_call_count: Any = None,
+    tool_calls_requested: Any = None,
+    tool_calls_accepted: Any = None,
+    tool_calls_rejected: Any = None,
+    awx_inspection_launches_executed: Any = None,
+    tool_names: Any = None,
+    rejection_reasons: Any = None,
     validation_reasons: Any = None,
     structured_output: Any = None,
     structured_output_reason: Any = None,
@@ -183,7 +227,7 @@ def build_diagnostic_event(
             category = "unexpected_error"
     tool_rejected = category == "tool_call_rejected"
     summary_operation = operation == "summary"
-    return {
+    event = {
         "event": EVENT_NAME,
         "correlation_id": ensure_correlation_id(correlation_id),
         "operation": operation,
@@ -217,6 +261,30 @@ def build_diagnostic_event(
             else None
         ),
     }
+    if summary_operation:
+        event.update(
+            {
+                "tool_calls_requested": _safe_diagnostic_tool_call_count(
+                    tool_calls_requested
+                ),
+                "tool_calls_accepted": _safe_diagnostic_tool_call_count(
+                    tool_calls_accepted
+                ),
+                "tool_calls_rejected": _safe_diagnostic_tool_call_count(
+                    tool_calls_rejected
+                ),
+                "awx_inspection_launches_executed": (
+                    _safe_diagnostic_tool_call_count(
+                        awx_inspection_launches_executed
+                    )
+                ),
+                "tool_names": _safe_tool_names(tool_names),
+                "rejection_reasons": _safe_rejection_reasons(
+                    rejection_reasons
+                ),
+            }
+        )
+    return event
 
 
 def emit_provider_diagnostic(
@@ -230,6 +298,12 @@ def emit_provider_diagnostic(
     rejection_reason: Any = None,
     tool_name: Any = None,
     tool_call_count: Any = None,
+    tool_calls_requested: Any = None,
+    tool_calls_accepted: Any = None,
+    tool_calls_rejected: Any = None,
+    awx_inspection_launches_executed: Any = None,
+    tool_names: Any = None,
+    rejection_reasons: Any = None,
     validation_reasons: Any = None,
     structured_output: Any = None,
     structured_output_reason: Any = None,
@@ -245,6 +319,12 @@ def emit_provider_diagnostic(
         rejection_reason=rejection_reason,
         tool_name=tool_name,
         tool_call_count=tool_call_count,
+        tool_calls_requested=tool_calls_requested,
+        tool_calls_accepted=tool_calls_accepted,
+        tool_calls_rejected=tool_calls_rejected,
+        awx_inspection_launches_executed=awx_inspection_launches_executed,
+        tool_names=tool_names,
+        rejection_reasons=rejection_reasons,
         validation_reasons=validation_reasons,
         structured_output=structured_output,
         structured_output_reason=structured_output_reason,

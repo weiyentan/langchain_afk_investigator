@@ -56,6 +56,7 @@ def test_tool_constants_expose_allowlisted_names_reasons_and_budget() -> None:
     assert tool_constants.OPENCODE_RUNNER_TOOL_NAME == "opencode_runner"
     assert tool_constants.FASTAPI_GATEWAY_TOOL_NAME == "fastapi_gateway"
     assert tool_constants.MAX_SUPPLEMENTAL_CALLS == 3
+    assert tool_constants.MAX_DIAGNOSTIC_TOOL_CALL_COUNT == 4
     assert tool_constants.ALLOWED_TOOL_NAMES == frozenset(
         {
             "cluster_overview",
@@ -101,6 +102,87 @@ def test_safe_tool_name_accepts_only_allowlisted_strings() -> None:
         assert tool_constants.safe_tool_name(bad) is None
 
 
+def test_summary_diagnostic_tool_call_counts_are_bounded_and_safe() -> None:
+    event = diagnostics.build_diagnostic_event(
+        correlation_id="a" * 32,
+        operation="summary",
+        provider="openrouter",
+        outcome="failed",
+        failure_category="tool_call_rejected",
+        rejection_reason="over_budget",
+        tool_name="cluster_overview",
+        tool_call_count=3,
+        tool_calls_requested=4,
+        tool_calls_accepted=3,
+        tool_calls_rejected=1,
+        awx_inspection_launches_executed=3,
+        tool_names=[
+            "cluster_overview",
+            "fetch_awx_jobs",
+            "cluster_overview",
+            "opencode_runner",
+            "opencode_runner\nsecret",
+        ],
+        rejection_reasons=["over_budget", "made_up", "over_budget"],
+    )
+    assert event is not None
+    assert event["tool_calls_requested"] == 4
+    assert event["tool_calls_accepted"] == 3
+    assert event["tool_calls_rejected"] == 1
+    assert event["awx_inspection_launches_executed"] == 3
+    assert event["tool_names"] == ["cluster_overview", "opencode_runner"]
+    assert event["rejection_reasons"] == ["over_budget"]
+
+    explanation = diagnostics.build_diagnostic_event(
+        correlation_id="b" * 32,
+        operation="explanation",
+        provider="openrouter",
+        outcome="success",
+        tool_calls_requested=1,
+        tool_names=["cluster_overview"],
+        rejection_reasons=["over_budget"],
+    )
+    assert explanation is not None
+    assert "tool_calls_requested" not in explanation
+    assert "tool_names" not in explanation
+    assert "rejection_reasons" not in explanation
+
+    for invalid_count in (5, -1, True, False, "1", 1.0):
+        unsafe = diagnostics.build_diagnostic_event(
+            correlation_id="c" * 32,
+            operation="summary",
+            provider="openrouter",
+            outcome="failed",
+            failure_category="tool_call_rejected",
+            rejection_reason="over_budget",
+            tool_calls_requested=invalid_count,
+            tool_calls_accepted=invalid_count,
+            tool_calls_rejected=invalid_count,
+            awx_inspection_launches_executed=invalid_count,
+            tool_names=["fetch_awx_jobs", "opencode_runner; rm -rf /"],
+            rejection_reasons=["made_up", "over_budget\nsecret"],
+        )
+        assert unsafe is not None
+        assert unsafe["tool_calls_requested"] is None
+        assert unsafe["tool_calls_accepted"] is None
+        assert unsafe["tool_calls_rejected"] is None
+        assert unsafe["awx_inspection_launches_executed"] is None
+        assert unsafe["tool_names"] == []
+        assert unsafe["rejection_reasons"] == []
+
+    non_list = diagnostics.build_diagnostic_event(
+        correlation_id="d" * 32,
+        operation="summary",
+        provider="openrouter",
+        outcome="success",
+        tool_names="cluster_overview",
+        rejection_reasons="over_budget",
+    )
+    assert non_list is not None
+    assert non_list["tool_names"] is None
+    assert non_list["rejection_reasons"] is None
+
+
 def test_diagnostics_does_not_import_inspection_awx_gateway_or_httpx() -> None:
     targets = _imported_targets(SOURCE_ROOT / "diagnostics.py")
     assert targets.isdisjoint({"inspection", "awx", "gateway", "httpx"})
@@ -129,6 +211,12 @@ def test_shared_constants_and_sanitizer_are_consistent() -> None:
         == tool_constants.TOOL_CALL_REJECTION_REASONS
     )
     assert graph.MAX_TOOL_CALLS == inspection.MAX_SUPPLEMENTAL_CALLS == 3
+    assert (
+        diagnostics.MAX_DIAGNOSTIC_TOOL_CALL_COUNT
+        == graph.MAX_DIAGNOSTIC_TOOL_CALL_COUNT
+        == tool_constants.MAX_DIAGNOSTIC_TOOL_CALL_COUNT
+        == 4
+    )
     assert diagnostics.safe_tool_name is tool_constants.safe_tool_name
     assert graph.safe_tool_name is tool_constants.safe_tool_name
     assert not hasattr(diagnostics, "_safe_tool_name")

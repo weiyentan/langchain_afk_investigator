@@ -191,8 +191,10 @@ not replace baseline evidence or turn an unresolved required source into a
 clean outcome. When model generation fails, is unconfigured or exceeds a limit,
 the deterministic investigation is returned unchanged and the summary is
 marked `unavailable` with a fixed sanitized failure. Bounded structured runtime
-diagnostics for model calls (failure category and numeric upstream HTTP status
-when available) are documented in
+diagnostics for model calls (failure category, numeric upstream HTTP status
+when available, and cumulative tool-call counts for requested, accepted and
+rejected calls plus executed AWX inspection launches, safe allowlisted tool
+names and rejection reasons) are documented in
 [`docs/provider-diagnostics.md`](provider-diagnostics.md); provider
 selection/precedence and safe offline diagnosis are in
 [`docs/provider-diagnosis.md`](provider-diagnosis.md).
@@ -546,6 +548,12 @@ deployed OpenRouter Gemini Flash Lite integration and record the live outcome:
   on a tool-free request, or `prompt_only` / `tools_bound` when allowlisted
   inspection tools are attached) and confirm no raw model payload, prompt,
   credential or session value appears in logs.
+- Inspect the same summary event's bounded `tool_calls_requested`,
+  `tool_calls_accepted`, `tool_calls_rejected`,
+  `awx_inspection_launches_executed`, `tool_names` and `rejection_reasons`
+  fields to distinguish a model that requested no tools from rejected calls
+  or failed inspections. Definitions and saturation bounds are in
+  [`docs/provider-diagnostics.md`](provider-diagnostics.md#tool-call-count-definitions).
 - Confirm deterministic `decision`, `failure_stage`, evidence, bindings, source
   states, uncertainties and read-only permissions are unchanged by the summary
   outcome.
