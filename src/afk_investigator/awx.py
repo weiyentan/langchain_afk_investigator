@@ -332,11 +332,69 @@ def build_template_launch_url(base_url: str, template_id: int) -> str:
     return "{}/api/v2/job_templates/{}/launch/".format(base_url, template_id)
 
 
+MAX_JOB_EVENT_PAGES = 10
+MAX_JOB_EVENT_RECORDS = 200
+
+
 def build_job_events_url(base_url: str, job_id: str) -> str:
     """Build the bounded job-events URL for one inspection job."""
     return "{}/api/v2/jobs/{}/job_events/?page_size=50".format(
         base_url, _encode_segment(job_id)
     )
+
+
+def _validate_job_events_next_url(
+    next_url: Any, base_url: str, job_id: str
+) -> Optional[str]:
+    """Validate an AWX job-events next link before attaching credentials."""
+    if not isinstance(next_url, str):
+        return None
+    raw = next_url.strip()
+    if not raw or any(
+        ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw
+    ):
+        return None
+    if "\\" in raw:
+        return None
+    try:
+        parsed = urlsplit(raw)
+        base = urlsplit(base_url)
+    except ValueError:
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    if "@" in parsed.netloc or parsed.fragment:
+        return None
+    base_origin = _origin_parts(base)
+    if base_origin is None:
+        return None
+    if parsed.scheme or parsed.netloc:
+        if _origin_parts(parsed) != base_origin:
+            return None
+        absolute = raw
+    else:
+        if not raw.startswith("/") or raw.startswith("//"):
+            return None
+        absolute = "{}://{}{}".format(base.scheme, base.netloc, raw)
+    try:
+        absolute_parsed = urlsplit(absolute)
+    except ValueError:
+        return None
+    expected_path = "{}/api/v2/jobs/{}/job_events/".format(
+        base.path.rstrip("/"), _encode_segment(job_id)
+    )
+    if absolute_parsed.path != expected_path:
+        return None
+    try:
+        params = parse_qs(absolute_parsed.query, keep_blank_values=True)
+    except ValueError:
+        return None
+    for key, values in params.items():
+        if key not in ("page", "page_size"):
+            return None
+        if len(values) != 1 or not values[0].isascii() or not values[0].isdigit():
+            return None
+    return absolute
 
 
 class AwxInspectionError(Exception):
@@ -1398,9 +1456,56 @@ class AwxClient:
         base_url = normalize_base_url(self.config.base_url)
         if base_url is None:
             raise AwxInspectionError("unavailable")
+        first_url = build_job_events_url(base_url, job_id)
         payload = await self._inspection_request_json(
-            "GET", build_job_events_url(base_url, job_id), budget=budget
+            "GET", first_url, budget=budget
         )
-        if not isinstance(payload, (dict, list)):
+        if isinstance(payload, list):
+            return payload
+        if not isinstance(payload, dict):
             raise AwxInspectionError("malformed_response")
-        return payload
+        first_results = payload.get("results")
+        if not isinstance(first_results, list):
+            return payload
+        collected = list(first_results)
+        truncated = False
+        if len(collected) > MAX_JOB_EVENT_RECORDS:
+            collected = collected[:MAX_JOB_EVENT_RECORDS]
+            truncated = True
+        next_link = payload.get("next")
+        pages = 1
+        seen_urls = {first_url}
+        while next_link is not None:
+            if pages >= MAX_JOB_EVENT_PAGES or len(collected) >= MAX_JOB_EVENT_RECORDS:
+                truncated = True
+                break
+            next_url = _validate_job_events_next_url(
+                next_link, base_url, job_id
+            )
+            if next_url is None or next_url in seen_urls:
+                raise AwxInspectionError("malformed_response")
+            seen_urls.add(next_url)
+            page_payload = await self._inspection_request_json(
+                "GET", next_url, budget=budget
+            )
+            if (
+                not isinstance(page_payload, dict)
+                or not isinstance(page_payload.get("results"), list)
+            ):
+                raise AwxInspectionError("malformed_response")
+            page_results = list(page_payload["results"])
+            remaining = MAX_JOB_EVENT_RECORDS - len(collected)
+            if len(page_results) > remaining:
+                page_results = page_results[:remaining]
+                truncated = True
+            collected.extend(page_results)
+            pages += 1
+            next_link = page_payload.get("next")
+        aggregate = dict(payload)
+        aggregate["results"] = collected
+        aggregate["next"] = None if not truncated else (
+            next_link if next_link is not None else "truncated"
+        )
+        if truncated:
+            aggregate["truncated"] = True
+        return aggregate

@@ -148,7 +148,7 @@ the shared budget and the configurable 180-second default graph hard cap:
   allowlisted inspection families (OpenCode activity template #219, OpenCode
   runner #303, FastAPI Gateway read-only template #501, and Kubernetes #500);
   each launch is one allowlisted launch `POST`, bounded status `GET` polls up to
-  `MAX_JOB_POLLS` (`600`) and one bounded events `GET`, and requests beyond the
+  `MAX_JOB_POLLS` (`600`) and one bounded job-events read (first page plus validated same-origin `next` pages up to `MAX_JOB_EVENT_PAGES`/`MAX_JOB_EVENT_RECORDS`), and requests beyond the
   limit are rejected.
 - The response `evidence` list is capped at 50 records. Decision-critical
   baseline evidence is preserved or the result reports explicit uncertainty

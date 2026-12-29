@@ -287,7 +287,7 @@ timeout or tool choice cannot change those fields. The bounded graph may only
 request allowlisted, narrowly scoped, read-only supplemental AWX job templates
 within at most 3 supplemental inspection tool launches (each launch is one
 allowlisted launch `POST`, bounded status `GET` polls up to `MAX_JOB_POLLS` and
-one bounded events `GET`), a 180-second hard deadline and 50 evidence records,
+one bounded job-events read (first page plus validated same-origin `next` pages up to `MAX_JOB_EVENT_PAGES`/`MAX_JOB_EVENT_RECORDS`)), a 180-second hard deadline and 50 evidence records,
 and draft the advisory `summary`; AWX job-event JSON is normalized into existing
 evidence contracts, and failures are informational or partial. The `explanation`
 slot is optional in the schema (may be absent, null, or a
