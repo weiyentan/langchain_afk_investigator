@@ -344,10 +344,14 @@ key handling and gated live verification are in `docs/opencode-go-runbook.md`.
   requested `afk_run_id` whose referenced baseline AWX evidence matches the
   binding's execution identity and that identifies exactly one proven session.
   Gateway-sourced bindings merged into the baseline are ignored for proof
-  rather than poisoning it, so a gateway-only binding remains not proven;
-  multiple distinct AWX-proven sessions remain an explicit ambiguous error.
-  Missing, ambiguous or foreign bindings are rejected with a sanitized
-  envelope warning and no AWX launch.
+  rather than poisoning it, so a gateway-only binding remains not proven.
+  Each AWX-sourced binding is validated independently: individually unproven
+  bindings (for example a failed attempt without a resolved session) do not
+  block a single proven execution binding, while multiple distinct
+  AWX-proven sessions remain an explicit ambiguous error. Conflicting
+  established bindings or a baseline conflicting `execution_binding`
+  uncertainty fail closed as conflicting; missing, ambiguous or foreign
+  bindings are rejected with a sanitized envelope warning and no AWX launch.
 - Only template #219 with the fixed `query`, configured `database_path` and
   proven `session_id` extra vars is launched, within the shared limit of 3
   supplemental inspection tool launches, 180-second graph hard deadline and
@@ -372,10 +376,14 @@ key handling and gated live verification are in `docs/opencode-go-runbook.md`.
   requested `afk_run_id` whose referenced baseline AWX evidence matches the
   binding's execution identity and that identifies exactly one proven session.
   Gateway-sourced bindings merged into the baseline are ignored for proof
-  rather than poisoning it, so a gateway-only binding remains not proven;
-  multiple distinct AWX-proven sessions remain an explicit ambiguous error.
-  Missing, ambiguous or foreign bindings are rejected with a sanitized
-  envelope warning and no AWX launch.
+  rather than poisoning it, so a gateway-only binding remains not proven.
+  Each AWX-sourced binding is validated independently: individually unproven
+  bindings (for example a failed attempt without a resolved session) do not
+  block a single proven execution binding, while multiple distinct
+  AWX-proven sessions remain an explicit ambiguous error. Conflicting
+  established bindings or a baseline conflicting `execution_binding`
+  uncertainty fail closed as conflicting; missing, ambiguous or foreign
+  bindings are rejected with a sanitized envelope warning and no AWX launch.
 - Only template #303 with the fixed `query` and proven `session_id` extra vars
   is launched, within the shared limit of 3 supplemental inspection tool
   launches, 180-second graph hard deadline and 50-record response cap. Forced
@@ -533,6 +541,20 @@ deployed OpenRouter Gemini Flash Lite integration and record the live outcome:
 - Confirm deterministic `decision`, `failure_stage`, evidence, bindings, source
   states, uncertainties and read-only permissions are unchanged by the summary
   outcome.
+
+## Issue #53 investigation findings
+
+Issue #53 records the follow-up trace for run
+`01MAZ2M77H3C8TSHR534PA0TMW` / supplemental job `18165` in the canonical
+[Issue #53 findings section](awx-integration.md#issue-53-investigation-findings-run-01maz2m77h3c8tshr534pa0tmw--job-18165):
+legacy/non-canonical Gateway `stage` readback no longer fails the entire
+bindings lookup (maps to `null`), explicit binding-level legacy `session_id`
+and top-level `job_id` fallbacks are mapped without inference, proof validates
+each AWX binding independently so one unproven failed-attempt binding cannot
+block a single proven retry binding, execution ids are validated as non-empty
+opaque strings, and conflicting bindings fail closed as `conflicting`. Missing,
+ambiguous and foreign bindings remain unavailable with no launch. Live records
+for the run/job and post-deployment retest remain unobserved in this worktree.
 
 ## Required test coverage
 

@@ -629,3 +629,50 @@ def test_gateway_live_verified_run_maps_bindings_for_jobs_18040_and_18042():
         "succeeded",
     ]
     assert result.uncertainties == []
+
+
+def test_client_maps_legacy_binding_session_id_and_noncanonical_stage():
+    bindings_payload = ok_envelope(
+        [
+            binding(
+                "binding-legacy",
+                job_id="job-legacy",
+                external_session_id=None,
+                external_session_ids=[],
+                session_id="session-legacy",
+                stage="legacy-job-stage",
+            ),
+            binding(
+                "binding-primary",
+                job_id="job-primary",
+                external_session_id="session-primary",
+                external_session_ids=["session-primary", "session-secondary"],
+                session_id="session-legacy",
+                stage="develop_loop",
+            ),
+        ]
+    )
+    handler = routed_handler(run_detail(), bindings_payload)
+    result = GatewayClient(
+        GatewayConfig(base_url=BASE, token=TOKEN),
+        transport=httpx.MockTransport(handler),
+        now=lambda: FIXED_NOW,
+    ).fetch_run(RUN_ID)
+
+    assert result.source_state == {
+        "source": "gateway",
+        "status": "answered_with_match",
+    }
+    bindings = {item["binding_id"]: item for item in result.execution_bindings}
+    assert bindings["binding-legacy"]["status"] == "established"
+    assert bindings["binding-legacy"]["session_id"] == "session-legacy"
+    assert bindings["binding-legacy"]["external_session_id"] is None
+    assert bindings["binding-legacy"]["external_session_ids"] == []
+    assert bindings["binding-legacy"]["stage"] is None
+    assert bindings["binding-primary"]["session_id"] == "session-primary"
+    assert bindings["binding-primary"]["external_session_id"] == "session-primary"
+    assert bindings["binding-primary"]["external_session_ids"] == [
+        "session-primary",
+        "session-secondary",
+    ]
+    assert bindings["binding-primary"]["stage"] == "develop_loop"

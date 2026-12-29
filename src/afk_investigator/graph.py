@@ -1992,6 +1992,7 @@ class GraphInvestigator:
                             state["afk_run_id"],
                             execution_bindings=bindings,
                             evidence=evidence,
+                            uncertainties=uncertainties,
                             budget=state["budget"],
                             deadline_at=float(
                                 state.get("graph_deadline_at", 0.0)
@@ -2004,6 +2005,7 @@ class GraphInvestigator:
                             state["afk_run_id"],
                             execution_bindings=bindings,
                             evidence=evidence,
+                            uncertainties=uncertainties,
                             budget=state["budget"],
                             deadline_at=float(
                                 state.get("graph_deadline_at", 0.0)

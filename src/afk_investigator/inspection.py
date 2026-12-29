@@ -1872,6 +1872,7 @@ class AwxInspectionAdapter:
         evidence: Optional[List[Mapping[str, Any]]],
         *,
         label: str = "OpenCode activity",
+        uncertainties: Optional[List[Mapping[str, Any]]] = None,
     ) -> Tuple[Optional[str], Optional[str], Optional[str]]:
         bindings = execution_bindings if isinstance(execution_bindings, list) else []
         matching: List[Mapping[str, Any]] = []
@@ -1898,6 +1899,14 @@ class AwxInspectionAdapter:
                 "{} session binding was not established for "
                 "the requested AFK run.".format(label),
             )
+        if self._bindings_conflict(matching, uncertainties):
+            return (
+                None,
+                None,
+                "{} session binding was conflicting and was not proven.".format(
+                    label
+                ),
+            )
         if not isinstance(evidence, list):
             return None, None, "{} session binding was not proven.".format(label)
         evidence_by_id: Dict[str, Mapping[str, Any]] = {}
@@ -1907,34 +1916,25 @@ class AwxInspectionAdapter:
             ):
                 evidence_by_id[item["evidence_id"]] = item
         targets = set()
-        has_awx_binding = False
+        saw_awx_binding = False
+        missing_session = False
+        invalid_binding = False
         for binding in matching:
             if binding.get("source") != "awx":
                 continue
-            has_awx_binding = True
+            saw_awx_binding = True
             execution_id = binding.get("execution_id")
+            if not isinstance(execution_id, str) or not execution_id.strip():
+                invalid_binding = True
+                continue
             session_id = validate_inspection_session_id(binding.get("session_id"))
-            if not isinstance(execution_id, str) or not _JOB_ID_RE.match(
-                execution_id
-            ):
-                return (
-                    None,
-                    None,
-                    "{} session binding was not proven.".format(label),
-                )
             if session_id is None:
-                return (
-                    None,
-                    None,
-                    "{} session binding was not proven.".format(label),
-                )
+                missing_session = True
+                continue
             evidence_ids = binding.get("evidence_ids")
             if not isinstance(evidence_ids, list) or not evidence_ids:
-                return (
-                    None,
-                    None,
-                    "{} session binding was not proven.".format(label),
-                )
+                invalid_binding = True
+                continue
             linked = False
             for evidence_id in evidence_ids:
                 item = evidence_by_id.get(evidence_id)
@@ -1951,18 +1951,27 @@ class AwxInspectionAdapter:
                     linked = True
                     break
             if not linked:
+                invalid_binding = True
+                continue
+            targets.add((execution_id, session_id))
+        if not saw_awx_binding:
+            return None, None, "{} session binding was not proven.".format(label)
+        if not targets:
+            if missing_session:
                 return (
                     None,
                     None,
-                    "{} session binding was not proven.".format(label),
+                    "{} session binding was not proven: AWX binding had no "
+                    "valid session attribution.".format(label),
                 )
-            targets.add((execution_id, session_id))
-        if not has_awx_binding:
-            return (
-                None,
-                None,
-                "{} session binding was not proven.".format(label),
-            )
+            if invalid_binding:
+                return (
+                    None,
+                    None,
+                    "{} session binding was not proven: AWX evidence did not "
+                    "match the execution.".format(label),
+                )
+            return None, None, "{} session binding was not proven.".format(label)
         if len(targets) != 1:
             return (
                 None,
@@ -1972,12 +1981,67 @@ class AwxInspectionAdapter:
         execution_id, session_id = next(iter(targets))
         return execution_id, session_id, None
 
+    @staticmethod
+    def _bindings_conflict(
+        bindings: List[Mapping[str, Any]],
+        uncertainties: Optional[List[Mapping[str, Any]]],
+    ) -> bool:
+        if isinstance(uncertainties, list):
+            for item in uncertainties:
+                if (
+                    isinstance(item, Mapping)
+                    and item.get("topic") == "execution_binding"
+                    and item.get("state") == "conflicting"
+                ):
+                    return True
+        by_execution: Dict[str, set] = {}
+        by_job: Dict[str, set] = {}
+        for binding in bindings:
+            execution_id = binding.get("execution_id")
+            job_id = binding.get("job_id")
+            session_id = binding.get("session_id")
+            execution_value = (
+                execution_id
+                if isinstance(execution_id, str) and execution_id.strip()
+                else None
+            )
+            job_value = (
+                job_id if isinstance(job_id, str) and job_id.strip() else None
+            )
+            session_value = (
+                session_id
+                if isinstance(session_id, str) and session_id.strip()
+                else None
+            )
+            if execution_value is not None:
+                by_execution.setdefault(execution_value, set()).add(
+                    (job_value, session_value)
+                )
+            if job_value is not None:
+                by_job.setdefault(job_value, set()).add(
+                    (execution_value, session_value)
+                )
+        for groups in (by_execution, by_job):
+            for candidates in groups.values():
+                items = list(candidates)
+                for index, left in enumerate(items):
+                    for right in items[index + 1 :]:
+                        for left_value, right_value in zip(left, right):
+                            if (
+                                left_value is not None
+                                and right_value is not None
+                                and left_value != right_value
+                            ):
+                                return True
+        return False
+
     async def inspect_opencode_activity(
         self,
         afk_run_id: str,
         *,
         execution_bindings: Optional[List[Mapping[str, Any]]] = None,
         evidence: Optional[List[Mapping[str, Any]]] = None,
+        uncertainties: Optional[List[Mapping[str, Any]]] = None,
         budget: Optional[RequestBudget] = None,
         deadline_at: Optional[float] = None,
     ) -> InspectionEnvelope:
@@ -1991,7 +2055,10 @@ class AwxInspectionAdapter:
                 warnings=["OpenCode activity inspection is not configured."],
             )
         execution_id, session_id, binding_warning = self._prove_activity_binding(
-            afk_run_id, execution_bindings, evidence
+            afk_run_id,
+            execution_bindings,
+            evidence,
+            uncertainties=uncertainties,
         )
         if (
             binding_warning is not None
@@ -2002,7 +2069,11 @@ class AwxInspectionAdapter:
                 "OpenCode activity session binding was not proven."
             )
             return InspectionEnvelope(
-                status="error" if "ambiguous" in warning else "unavailable",
+                status=(
+                    "error"
+                    if "ambiguous" in warning or "conflicting" in warning
+                    else "unavailable"
+                ),
                 target="unproven",
                 observed_at=now(),
                 evidence=[],
@@ -2057,6 +2128,7 @@ class AwxInspectionAdapter:
         *,
         execution_bindings: Optional[List[Mapping[str, Any]]] = None,
         evidence: Optional[List[Mapping[str, Any]]] = None,
+        uncertainties: Optional[List[Mapping[str, Any]]] = None,
         budget: Optional[RequestBudget] = None,
         deadline_at: Optional[float] = None,
     ) -> InspectionEnvelope:
@@ -2074,6 +2146,7 @@ class AwxInspectionAdapter:
             execution_bindings,
             evidence,
             label="OpenCode runner",
+            uncertainties=uncertainties,
         )
         if (
             binding_warning is not None
@@ -2084,7 +2157,11 @@ class AwxInspectionAdapter:
                 "OpenCode runner session binding was not proven."
             )
             return InspectionEnvelope(
-                status="error" if "ambiguous" in warning else "unavailable",
+                status=(
+                    "error"
+                    if "ambiguous" in warning or "conflicting" in warning
+                    else "unavailable"
+                ),
                 target="unproven",
                 observed_at=now(),
                 evidence=[],
