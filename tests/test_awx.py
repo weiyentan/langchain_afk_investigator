@@ -16,6 +16,7 @@ from afk_investigator.awx import (
     AwxClient,
     AwxConfig,
     build_bound_jobs_url,
+    build_job_events_url,
     build_job_url,
 )
 from afk_investigator.budget import RequestBudget
@@ -180,6 +181,9 @@ def test_awx_url_builders_encode_and_link_read_only_endpoints():
     assert "afk_run_id" not in build_bound_jobs_url(BASE, ["job-101"])
     assert "extra_vars" not in build_bound_jobs_url(BASE, ["job-101"])
     assert build_job_url(BASE, "job/1.2") == BASE + "/api/v2/jobs/job%2F1%2E2/"
+    assert build_job_events_url(BASE, "job/1.2") == (
+        BASE + "/api/v2/jobs/job%2F1%2E2/job_events/?page_size=50"
+    )
 
 
 def test_awx_client_requires_valid_base_url_and_token_before_any_request():

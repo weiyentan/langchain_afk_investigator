@@ -13,6 +13,12 @@ import re
 import uuid
 from typing import Any, Dict, Optional
 
+from .tool_constants import (
+    ALLOWED_TOOL_NAMES,
+    MAX_SUPPLEMENTAL_CALLS,
+    TOOL_CALL_REJECTION_REASONS,
+    safe_tool_name,
+)
 from .transport import normalize_provider_name
 
 logger = logging.getLogger(__name__)
@@ -21,6 +27,7 @@ EVENT_NAME = "provider_diagnostic"
 OPERATIONS = frozenset(("summary", "explanation"))
 OUTCOMES = frozenset(("success", "failed", "skipped"))
 PROVIDERS = frozenset(("openai", "opencode_go", "openrouter"))
+SAFE_TOOL_NAMES = ALLOWED_TOOL_NAMES
 FAILURE_CATEGORIES = frozenset(
     (
         "not_configured",
@@ -70,6 +77,18 @@ def _is_http_status(value: Any) -> bool:
     return type(value) is int and 100 <= value <= 599
 
 
+def _safe_rejection_reason(value: Any) -> Optional[str]:
+    if isinstance(value, str) and value in TOOL_CALL_REJECTION_REASONS:
+        return value
+    return None
+
+
+def _safe_tool_call_count(value: Any) -> Optional[int]:
+    if type(value) is int and 0 <= value <= MAX_SUPPLEMENTAL_CALLS:
+        return value
+    return None
+
+
 def extract_http_status(exc: BaseException) -> Optional[int]:
     """Extract only a bounded numeric upstream HTTP status from an exception."""
     status_code = getattr(exc, "status_code", None)
@@ -89,6 +108,9 @@ def build_diagnostic_event(
     outcome: Any,
     failure_category: Any = None,
     http_status: Any = None,
+    rejection_reason: Any = None,
+    tool_name: Any = None,
+    tool_call_count: Any = None,
 ) -> Optional[Dict[str, Any]]:
     """Build an allowlisted diagnostic event; invalid operations are dropped."""
     if (
@@ -104,6 +126,7 @@ def build_diagnostic_event(
             category = failure_category
         else:
             category = "unexpected_error"
+    tool_rejected = category == "tool_call_rejected"
     return {
         "event": EVENT_NAME,
         "correlation_id": ensure_correlation_id(correlation_id),
@@ -112,6 +135,13 @@ def build_diagnostic_event(
         "outcome": outcome,
         "failure_category": category,
         "http_status": http_status if _is_http_status(http_status) else None,
+        "rejection_reason": (
+            _safe_rejection_reason(rejection_reason) if tool_rejected else None
+        ),
+        "tool_name": safe_tool_name(tool_name) if tool_rejected else None,
+        "tool_call_count": (
+            _safe_tool_call_count(tool_call_count) if tool_rejected else None
+        ),
     }
 
 
@@ -123,6 +153,9 @@ def emit_provider_diagnostic(
     outcome: Any,
     failure_category: Any = None,
     http_status: Any = None,
+    rejection_reason: Any = None,
+    tool_name: Any = None,
+    tool_call_count: Any = None,
 ) -> Optional[Dict[str, Any]]:
     """Emit one bounded diagnostic event; failures/skips are WARNING, success INFO."""
     event = build_diagnostic_event(
@@ -132,6 +165,9 @@ def emit_provider_diagnostic(
         outcome=outcome,
         failure_category=failure_category,
         http_status=http_status,
+        rejection_reason=rejection_reason,
+        tool_name=tool_name,
+        tool_call_count=tool_call_count,
     )
     if event is None:
         return None

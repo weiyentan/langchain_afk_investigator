@@ -256,13 +256,22 @@ Observed in this worktree on 2026-12-21 (UTC):
     blocked on #35.
   - **#37 OPEN** — "Fix supplemental AWX job-events URL returning HTTP 404 on
     configured AWX": supplemental AWX inspection verification (and automated
-    AWX job-events confirmation) is blocked on #37.
+    AWX job-events confirmation) is blocked on #37. Issue #50 fixes the
+    job-events endpoint in code; see the canonical
+    [Issue #50 investigation findings](awx-integration.md#issue-50-investigation-findings-run-01maz2m77h3c8tshr534pa0tmw--job-18153)
+    in `docs/awx-integration.md`. Live retest remains pending deployment.
 
   Full evidence-cited verification remains blocked on #34 and #35, and
   supplemental AWX inspection verification remains blocked on #37, until those
   issues are resolved. Re-check the issue states and re-run the operator live
   verification when they are closed; do not claim full evidence-cited
   verification while they remain unresolved.
+
+- **Issue #50 retest pending (observed 2026-12-29):** the canonical
+  [docs/awx-integration.md — Issue #50 investigation findings](awx-integration.md#issue-50-investigation-findings-run-01maz2m77h3c8tshr534pa0tmw--job-18153)
+  section records the detailed findings, evidence scope and post-deployment
+  retest checklist. The live retest remains pending deployment; do not claim
+  full evidence-cited verification while #34, #35 or #37 remain open.
 - **Secret hygiene — observed:** no credentials, session identifiers or raw
   provider error bodies were recorded here; only the documented canonical
   public Go base URL and fixed sanitized failure codes appear. Record future

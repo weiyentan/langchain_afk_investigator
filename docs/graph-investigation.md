@@ -106,8 +106,16 @@ also pins supplied extra-var values to trusted `AwxConfig` values
 `namespace`, `pod` and template identifier) in addition to format and allowlist
 checks. Missing templates, malformed or unavailable event data, timeouts and
 tool failures become informational or partial tool statuses with sanitized
-warnings. Sanitized envelopes are exposed to the model as `tool_results` and
-returned in the optional, backward-compatible response `inspections` array.
+warnings. A terminal inspection job failure always preserves the
+`AWX inspection job did not complete successfully.` warning across event
+retrieval and normalization failures and yields `error`/`partial` status. Job
+launch or status lookup `not_found`/malformed failures use job-specific
+warnings (`AWX inspection job was unavailable.` /
+`AWX inspection job data was malformed.`) instead of job-event wording; other
+launch/status failures keep the shared generic supplemental-inspection
+warnings. Sanitized envelopes are
+exposed to the model as `tool_results` and returned in the optional,
+backward-compatible response `inspections` array.
 Raw AWX payloads, credentials, sensitive command arguments, Secret data, raw
 sensitive logs and exception text are never exposed or included in model input.
 
@@ -332,11 +340,14 @@ key handling and gated live verification are in `docs/opencode-go-runbook.md`.
   The model may pass `{}` or `{"query": "opencode_activity"}`; any template,
   playbook, database path, session, target, command or write argument is
   rejected before any AWX launch.
-- The adapter requires an established execution binding for the requested
-  `afk_run_id` whose referenced baseline AWX evidence matches the binding's
-  execution identity and that identifies exactly one proven session. Missing,
-  ambiguous or foreign bindings are rejected with a sanitized envelope warning
-  and no AWX launch.
+- The adapter requires an established AWX-sourced execution binding for the
+  requested `afk_run_id` whose referenced baseline AWX evidence matches the
+  binding's execution identity and that identifies exactly one proven session.
+  Gateway-sourced bindings merged into the baseline are ignored for proof
+  rather than poisoning it, so a gateway-only binding remains not proven;
+  multiple distinct AWX-proven sessions remain an explicit ambiguous error.
+  Missing, ambiguous or foreign bindings are rejected with a sanitized
+  envelope warning and no AWX launch.
 - Only template #219 with the fixed `query`, configured `database_path` and
   proven `session_id` extra vars is launched, within the shared limit of 3
   supplemental inspection tool launches, 180-second graph hard deadline and
@@ -357,11 +368,14 @@ key handling and gated live verification are in `docs/opencode-go-runbook.md`.
   inspection is configured (client and valid base URL). The model may pass `{}`
   or `{"query": "opencode_runner"}`; any template, playbook, target, session,
   process ID, command, flag or write argument is rejected before any AWX launch.
-- The adapter requires an established execution binding for the requested
-  `afk_run_id` whose referenced baseline AWX evidence matches the binding's
-  execution identity and that identifies exactly one proven session. Missing,
-  ambiguous or foreign bindings are rejected with a sanitized envelope warning
-  and no AWX launch.
+- The adapter requires an established AWX-sourced execution binding for the
+  requested `afk_run_id` whose referenced baseline AWX evidence matches the
+  binding's execution identity and that identifies exactly one proven session.
+  Gateway-sourced bindings merged into the baseline are ignored for proof
+  rather than poisoning it, so a gateway-only binding remains not proven;
+  multiple distinct AWX-proven sessions remain an explicit ambiguous error.
+  Missing, ambiguous or foreign bindings are rejected with a sanitized
+  envelope warning and no AWX launch.
 - Only template #303 with the fixed `query` and proven `session_id` extra vars
   is launched, within the shared limit of 3 supplemental inspection tool
   launches, 180-second graph hard deadline and 50-record response cap. Forced
@@ -415,6 +429,22 @@ key handling and gated live verification are in `docs/opencode-go-runbook.md`.
   deterministic decisions or failure stages.
 - Tests use the offline API-level graph harness with scripted models, fake AWX
   clients and `tests/fixtures/awx/job_events_fastapi_gateway.json`.
+
+## Issue #50 investigation findings
+
+Baseline collection merges Gateway bindings before AWX bindings in the graph,
+so OpenCode activity/runner session-binding proof now considers only
+AWX-sourced bindings linked to AWX-sourced evidence for the requested run and
+execution (gateway-only bindings remain unproven; multiple distinct AWX-proven
+sessions remain ambiguous). Supplemental inspection events now request the
+`/job_events/` subresource, and terminal job failures retain the job-failure
+warning across event-fetch errors while `not_found` and `malformed_response`
+launch/status lookup failures use job-specific warnings; other launch/status
+failures keep the shared generic supplemental-inspection warnings.
+
+See [docs/awx-integration.md — Issue #50 investigation findings](awx-integration.md#issue-50-investigation-findings-run-01maz2m77h3c8tshr534pa0tmw--job-18153)
+for the canonical detailed findings, missing-data note and post-deployment
+retest checklist.
 
 ## Required test coverage
 

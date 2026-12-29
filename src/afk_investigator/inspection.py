@@ -28,7 +28,7 @@ import re
 import threading
 from dataclasses import dataclass, field, replace
 from datetime import datetime
-from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, List, Literal, Mapping, Optional, Tuple
 
 from .awx import (
     AwxInspectionError,
@@ -53,14 +53,17 @@ from .awx import (
 )
 from .budget import RequestBudget
 from .gateway import _is_valid_timestamp, normalize_base_url, utc_now_iso
+from .tool_constants import (
+    CLUSTER_OVERVIEW_TOOL_NAME,
+    FASTAPI_GATEWAY_TOOL_NAME,
+    MAX_SUPPLEMENTAL_CALLS,
+    OPENCODE_ACTIVITY_TOOL_NAME,
+    OPENCODE_RUNNER_TOOL_NAME,
+)
 
 logger = logging.getLogger(__name__)
 
-CLUSTER_OVERVIEW_TOOL_NAME = "cluster_overview"
 OPENCODE_TEMPLATE_ID = OPENCODE_ACTIVITY_TEMPLATE_ID
-OPENCODE_ACTIVITY_TOOL_NAME = "opencode_activity"
-OPENCODE_RUNNER_TOOL_NAME = "opencode_runner"
-FASTAPI_GATEWAY_TOOL_NAME = "fastapi_gateway"
 FASTAPI_GATEWAY_METRIC_ALLOWLIST = frozenset(
     (
         "http_requests_total",
@@ -72,7 +75,6 @@ FASTAPI_GATEWAY_METRIC_ALLOWLIST = frozenset(
         "asgi_requests_total",
     )
 )
-MAX_SUPPLEMENTAL_CALLS = 3
 MAX_ACTIVITY_RECORDS = 50
 MAX_RUNNER_RECORDS = 50
 MAX_GATEWAY_LOG_LINES = 50
@@ -1667,6 +1669,7 @@ class AwxInspectionAdapter:
         *,
         template_id: int = KUBERNETES_TEMPLATE_ID,
         target: Optional[str] = None,
+        scope: Literal["job", "events"] = "events",
     ) -> InspectionEnvelope:
         observed_at = _safe_now(now)
         if code == "missing_template":
@@ -1683,10 +1686,16 @@ class AwxInspectionAdapter:
             warning = "AWX supplemental inspection was unavailable."
         elif code == "not_found":
             status = "unavailable"
-            warning = "AWX job-event data was unavailable."
+            if scope == "job":
+                warning = "AWX inspection job was unavailable."
+            else:
+                warning = "AWX job-event data was unavailable."
         elif code == "malformed_response":
             status = "error"
-            warning = "AWX job-event data was malformed."
+            if scope == "job":
+                warning = "AWX inspection job data was malformed."
+            else:
+                warning = "AWX job-event data was malformed."
         elif code == "unapproved_template":
             status = "error"
             warning = "AWX supplemental inspection request was rejected."
@@ -1742,6 +1751,7 @@ class AwxInspectionAdapter:
                 now,
                 template_id=entry.template_id,
                 target=target,
+                scope="job",
             )
         if not isinstance(launch, Mapping):
             return None, self._error_envelope(
@@ -1749,6 +1759,7 @@ class AwxInspectionAdapter:
                 now,
                 template_id=entry.template_id,
                 target=target,
+                scope="job",
             )
         job_id = _normalize_job_id(launch.get("id"))
         if job_id is None:
@@ -1757,6 +1768,7 @@ class AwxInspectionAdapter:
                 now,
                 template_id=entry.template_id,
                 target=target,
+                scope="job",
             )
         status_value = launch.get("status")
         if status_value is not None and not isinstance(status_value, str):
@@ -1765,6 +1777,7 @@ class AwxInspectionAdapter:
                 now,
                 template_id=entry.template_id,
                 target=target,
+                scope="job",
             )
 
         terminal_success = ("successful", "succeeded")
@@ -1807,6 +1820,7 @@ class AwxInspectionAdapter:
                     now,
                     template_id=entry.template_id,
                     target=target,
+                    scope="job",
                 )
             if not isinstance(status_payload, Mapping):
                 return None, self._error_envelope(
@@ -1814,6 +1828,7 @@ class AwxInspectionAdapter:
                     now,
                     template_id=entry.template_id,
                     target=target,
+                    scope="job",
                 )
             status_value = status_payload.get("status")
             if status_value is not None and not isinstance(status_value, str):
@@ -1822,6 +1837,7 @@ class AwxInspectionAdapter:
                     now,
                     template_id=entry.template_id,
                     target=target,
+                    scope="job",
                 )
             polls += 1
 
@@ -1834,24 +1850,19 @@ class AwxInspectionAdapter:
         except BaseException as exc:
             logger.warning("AWX supplemental inspection event lookup failed")
             code = self._code_for_exception(exc)
-            if code == "not_found":
-                envelope = self._error_envelope(
-                    "not_found",
-                    now,
-                    template_id=entry.template_id,
-                    target=target,
-                )
-                if status_value in terminal_failure:
-                    envelope.warnings.append(
-                        "AWX inspection job did not complete successfully."
-                    )
-                return None, envelope
-            return None, self._error_envelope(
+            envelope = self._error_envelope(
                 code,
                 now,
                 template_id=entry.template_id,
                 target=target,
+                scope="events",
             )
+            if status_value in terminal_failure:
+                envelope.warnings.append(
+                    "AWX inspection job did not complete successfully."
+                )
+                envelope.status = "error"
+            return None, envelope
         return (job_id, status_value, events_payload), None
 
     def _prove_activity_binding(
@@ -1896,7 +1907,11 @@ class AwxInspectionAdapter:
             ):
                 evidence_by_id[item["evidence_id"]] = item
         targets = set()
+        has_awx_binding = False
         for binding in matching:
+            if binding.get("source") != "awx":
+                continue
+            has_awx_binding = True
             execution_id = binding.get("execution_id")
             session_id = validate_inspection_session_id(binding.get("session_id"))
             if not isinstance(execution_id, str) or not _JOB_ID_RE.match(
@@ -1942,6 +1957,12 @@ class AwxInspectionAdapter:
                     "{} session binding was not proven.".format(label),
                 )
             targets.add((execution_id, session_id))
+        if not has_awx_binding:
+            return (
+                None,
+                None,
+                "{} session binding was not proven.".format(label),
+            )
         if len(targets) != 1:
             return (
                 None,

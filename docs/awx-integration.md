@@ -47,7 +47,9 @@ inspections are limited to the approved read-only job templates and have no
 remediation, mutation or recovery path. All four allowlisted read-only
 families are implemented. Each family launches only its configured AWX template through
 `POST <base>/api/v2/job_templates/<configured-template-id>/launch/`, then
-reads job status and bounded events. The fixed query and allowed extra
+reads job status (`GET <base>/api/v2/jobs/<job_id>/`) and one bounded
+job-events page (`GET <base>/api/v2/jobs/<job_id>/job_events/?page_size=50`).
+The fixed query and allowed extra
 variables remain defined in code. Targets and IDs come from trusted runtime
 configuration, never from the model. OpenCode inspections require a proven
 session binding. FastAPI also requires a trusted URL, namespace and pod.
@@ -436,6 +438,75 @@ inspection responses fail as `malformed_response` (error envelope). Partial
 bodies are never treated as healthy evidence and no raw body or credential is
 exposed.
 
+## Issue #50 investigation findings (run 01MAZ2M77H3C8TSHR534PA0TMW / job 18153)
+
+Findings proven from code and offline fixtures:
+
+- **Unproven OpenCode session bindings:** Gateway bindings are mapped with
+  `source: "gateway"` and `ev-gw-execution-<binding_id>` evidence, while AWX
+  bindings use `source: "awx"` and `ev-awx-job-<job_id>` evidence
+  (`src/afk_investigator/gateway.py`, `src/afk_investigator/awx.py`). Required
+  baseline collection merges Gateway bindings before AWX bindings
+  (`src/afk_investigator/graph.py`), and the OpenCode activity/runner proof
+  loop previously returned "not proven" on the first matching established
+  binding whose linked evidence was not AWX-sourced. A merged Gateway+AWX
+  baseline where AWX proved the session was therefore reported as unproven.
+  The proof now considers only `source: "awx"` bindings linked to matching
+  `source: "awx"` evidence for the requested run and execution: Gateway-sourced
+  bindings are ignored for proof rather than poisoning it, a gateway-only
+  binding remains `unavailable`/`unproven` ("not proven"), and multiple
+  distinct AWX-proven sessions remain `error`/`unproven` ("ambiguous"). Foreign
+  binding rejection and evidence validation remain fail-closed; no session
+  binding is inferred.
+- **Unavailable AWX job-event data:** supplemental job events were requested
+  from `/api/v2/jobs/<job_id>/events/?page_size=50`
+  (`build_job_events_url` in `src/afk_investigator/awx.py`), but AWX exposes
+  the job-events subresource at `/api/v2/jobs/<job_id>/job_events/`; the
+  resulting HTTP 404 mapped to `AwxInspectionError("not_found")` and an
+  `unavailable` envelope warning "AWX job-event data was unavailable."
+  (open blocker #37 in `docs/opencode-go-runbook.md`). The URL builder now
+  requests `/api/v2/jobs/<job_id>/job_events/?page_size=50`. Events retrieval
+  remains one bounded page; `next` pagination is not followed.
+- **Job failure vs event failure distinction:** the warning "AWX inspection
+  job did not complete successfully." was previously appended only on the
+  events `not_found` branch or after successful normalization, and a
+  job-status 404 was rendered with job-event warning text. The adapter now
+  preserves the job-failure warning for every event-fetch error code whenever
+  the terminal job status is failed/error/canceled/cancelled/timed_out and
+  returns `error` when there is no normalized evidence (`partial` when there
+  is). A successful job with `not_found` or unavailable events remains
+  `unavailable` with the event warning; malformed event retrieval or
+  normalization remains `error`/`partial` with "AWX job-event data was
+  malformed."; launch and job-status lookup `not_found`/malformed failures use
+  job-specific warnings ("AWX inspection job was unavailable." / "AWX
+  inspection job data was malformed.") instead of job-event wording, while
+  other launch/status failures keep the shared generic supplemental-inspection
+  warnings.
+
+Missing-data finding: no fixture or repository file contains run
+`01MAZ2M77H3C8TSHR534PA0TMW` or AWX job `18153`. Recorded live fixtures cover
+only run `01MA67RHF2B43E3TCM9EM43WRJ` (bound jobs `18040`/`18042`, watchers
+`18041`/`18043`; see
+`tests/fixtures/awx/jobs_live_01MA67RHF2B43E3TCM9EM43WRJ.json` and
+`tests/fixtures/gateway/bindings_live_01MA67RHF2B43E3TCM9EM43WRJ.json`).
+Local evidence therefore cannot confirm the live Gateway bindings, session IDs
+or evidence for run `01MAZ2M77H3C8TSHR534PA0TMW`, nor whether AWX job `18153`
+completed successfully or what HTTP status its events request returned. These
+live-state observations are explicitly missing; no session binding is
+inferred.
+
+Retest status: not executed in this worktree because no deployed service,
+live Gateway/AWX configuration or credentials were available and no live
+network calls were made. After deployment, retest run
+`01MAZ2M77H3C8TSHR534PA0TMW` through `POST /v1/investigations` and record only
+contract statuses/warnings, HTTP status codes and issue states (no secrets):
+OpenCode activity/runner should launch only for a single AWX-proven session,
+gateway-only bindings should remain unproven, multiple distinct AWX-proven
+sessions should remain ambiguous, events should request `/job_events/`, and a
+failed job should retain the job-failure warning with `error`/`partial` status.
+Until that retest is recorded, live inspection outcomes for the run and job
+remain unobserved.
+
 ## Secret handling guarantees
 
 - The AWX token is read only from runtime configuration and used only in the
@@ -512,6 +583,10 @@ used.
   of 3 supplemental inspection tool launches, 180 seconds and 50 evidence
   records, partial/error statuses, credential/raw-body/exception redaction and
   model fallback.
+- `tests/test_tool_constants.py` covers the shared allowlist/sanitizer
+  re-exports and the diagnostics layering guard.
+- `tests/test_cross_issue_integration.py` covers the combined rejection
+  diagnostic and corrected `/job_events/` path.
 
 ```bash
 python3 -m pytest -q

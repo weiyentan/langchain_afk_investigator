@@ -22,7 +22,7 @@ Events use the standard Python logger `afk_investigator.diagnostics`. Each
 event is a single-line JSON object:
 
 ```json
-{"correlation_id":"0123456789abcdef0123456789abcdef","event":"provider_diagnostic","failure_category":"rate_limited","http_status":429,"operation":"explanation","outcome":"failed","provider":"openai"}
+{"correlation_id":"0123456789abcdef0123456789abcdef","event":"provider_diagnostic","failure_category":"rate_limited","http_status":429,"operation":"explanation","outcome":"failed","provider":"openai","rejection_reason":null,"tool_call_count":null,"tool_name":null}
 ```
 
 - Failed and skipped calls are logged at `WARNING`.
@@ -65,6 +65,9 @@ than raw HTTP client logs.
 | `outcome` | `success`, `failed`, or `skipped`. |
 | `failure_category` | Sanitized category for failures/skips, `null` on success. |
 | `http_status` | Numeric upstream HTTP status (100–599) when available, otherwise `null`. Raw status text and response bodies are never copied. |
+| `rejection_reason` | Distinct bounded reason for a summary-graph `tool_call_rejected` failure (`malformed`, `unknown_tool`, `unavailable_tool`, `invalid_arguments`, `over_budget`); `null` otherwise, including explanation output-guardrail `tool_call_rejected` events. |
+| `tool_name` | Allowlisted inspection tool name involved in a summary-graph `tool_call_rejected` failure when it is one of the four known read-only tools; `null` otherwise. Arbitrary model-supplied or unknown tool names are never echoed. |
+| `tool_call_count` | Number of supplemental tool calls already used in the graph loop when a summary-graph `tool_call_rejected` failure occurred (0–3); `null` otherwise. |
 
 ### Failure categories
 
@@ -80,9 +83,23 @@ than raw HTTP client logs.
 | `deadline_exceeded` | Shared budget/deadline was already exhausted before a call was attempted; outcome is `skipped`. |
 | `empty_output` | Upstream responded but returned an empty result. |
 | `malformed_output` | Upstream responded but output could not be parsed/validated. |
-| `tool_call_rejected` | Model attempted a disallowed/excessive tool call (explanations have no tools; summary tools must be available, validated and within the call limit). |
+| `tool_call_rejected` | Model attempted a disallowed/excessive tool call (explanations have no tools; summary tools must be available, validated and within the call limit). For summary-graph rejections `rejection_reason` distinguishes the specific rejection path. |
 | `action_claim`, `decision_mismatch`, `ungrounded_output`, `policy_violation` | Output guardrail rejected model text/summary (for example an action claim, contradiction of deterministic fields, ungrounded citation, or leaked secret/echo). A finalize-guard `ungrounded_output` failure can follow an earlier `summary` success event for the same `correlation_id` (see Correlation semantics). |
 | `unexpected_error` | An unclassified failure occurred; raw exception text is not logged. |
+
+### Tool-call rejection reasons
+
+When a summary-graph tool call is rejected (`operation: "summary"`, `failure_category: "tool_call_rejected"`), `rejection_reason` identifies the rejected path without changing the public response contract (`summary.failure.code` remains `tool_call_rejected`). Explanation-path `tool_call_rejected` events (the explanation output contained tool calls; explanations are never given tools) leave `rejection_reason`, `tool_name` and `tool_call_count` as `null`:
+
+| Reason | Meaning |
+| --- | --- |
+| `malformed` | The tool call could not be normalized (for example a missing/invalid tool name, non-object arguments, or unparseable JSON arguments). |
+| `unknown_tool` | The requested tool name is not one of the four allowlisted read-only inspection tools. |
+| `unavailable_tool` | The requested allowlisted tool is not configured/available for this request. |
+| `invalid_arguments` | The requested allowlisted tool received arguments other than the fixed allowed query or no arguments. |
+| `over_budget` | The requested tool calls would exceed the shared three-call supplemental inspection limit. |
+
+`tool_name` is emitted only for one of the four allowlisted tool names; unknown or model-supplied names are replaced with `null` so a credential-shaped name cannot leak. When the rejected call still identifies an allowlisted tool, `tool_name` reports it; for `over_budget`, it is the first allowlisted tool in the rejected batch. `tool_call_count` is the bounded count of supplemental tool calls already used before the rejected turn when the rejection occurred. Raw tool arguments, credentials, model payloads and session identifiers are never included.
 
 ## Interpreting common signals
 
@@ -160,6 +177,7 @@ Diagnostic events only contain allowlisted, bounded fields. They never include:
 - API keys, bearer tokens, `Authorization` values, or other credentials
 - raw provider error messages, response bodies, or exception text
 - generated prompts or model payloads
+- raw tool-call arguments or arbitrary model-supplied tool names (only allowlisted tool names may appear in `tool_name`)
 - OpenCode Go conversation session identifiers (`x-opencode-session`)
 - full base URLs or arbitrary provider selector strings
 - environment variable dumps or model names
