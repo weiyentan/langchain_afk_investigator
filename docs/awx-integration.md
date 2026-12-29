@@ -485,8 +485,9 @@ Findings proven from code and offline fixtures:
   resulting HTTP 404 mapped to `AwxInspectionError("not_found")` and an
   `unavailable` envelope warning "AWX job-event data was unavailable."
   (open blocker #37 in `docs/opencode-go-runbook.md`). The URL builder now
-  requests `/api/v2/jobs/<job_id>/job_events/?page_size=50`. Events retrieval
-  remains one bounded page; `next` pagination is not followed.
+  requests `/api/v2/jobs/<job_id>/job_events/?page_size=50`. At the time of
+  #50 events retrieval was one bounded page and `next` pagination was not
+  followed; #54 adds bounded validated same-origin `next` pagination.
 - **Job failure vs event failure distinction:** the warning "AWX inspection
   job did not complete successfully." was previously appended only on the
   events `not_found` branch or after successful normalization, and a
@@ -511,7 +512,7 @@ fixtures cover only run `01MA67RHF2B43E3TCM9EM43WRJ` (bound jobs
 `tests/fixtures/gateway/bindings_live_01MA67RHF2B43E3TCM9EM43WRJ.json`). #53
 adds sanitized, explicitly synthetic regression fixtures for run
 `01MAZ2M77H3C8TSHR534PA0TMW` (see below); they are not live captures and no
-fixture contains AWX job `18153` or `18165`.
+fixture contains a captured live payload for AWX job `18153` or `18165`.
 Local evidence therefore cannot confirm the live Gateway bindings, session IDs
 or evidence for run `01MAZ2M77H3C8TSHR534PA0TMW`, nor whether AWX job `18153`
 completed successfully or what HTTP status its events request returned. These
@@ -646,12 +647,13 @@ Code-level trace and confirmed contract/normalization defects:
   Neither template execution nor normalization failures alter deterministic
   decisions, deadlines or the read-only template allowlist.
 
-Missing-data finding: no repository file or fixture contains AWX job `18165`,
-its structured job events, template #500's external playbook source, or the
-deployed AWX job status. No live AWX service, credentials or network access
-were available in this worktree, so the live job's terminal status, event
-payload shape and whether it was specifically caused by template execution,
-event retrieval or result normalization cannot be observed here. The defects
+Missing-data finding: no captured live payload for AWX job `18165`, its
+structured job events, template #500's external playbook source, or the
+deployed AWX job status exists in this repository. No live AWX service,
+credentials or network access were available in this worktree, so the live
+job's terminal status, event payload shape and whether it was specifically
+caused by template execution, event retrieval or result normalization cannot
+be observed here. The defects
 above are proven from source and offline tests; the representative sanitized
 `tests/fixtures/awx/job_events_cluster_overview_job_18165.json` reproduces the
 `ansible_facts`-nested event shape and is not a captured live payload.
