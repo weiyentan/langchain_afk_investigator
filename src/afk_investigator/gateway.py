@@ -434,11 +434,21 @@ def _map_bindings_payload(
                 ):
                     raise _WireError(_SHAPE_ERROR_DETAIL)
                 job_template_id = template_id
+        if job_id is None:
+            # Legacy/readback bindings may carry the AWX job id directly.
+            ok_legacy_job, job_id = _optional_identifier(item.get("job_id"))
+            if not ok_legacy_job:
+                raise _WireError(_SHAPE_ERROR_DETAIL)
 
         ok_session, external_session_id = _optional_identifier(
             item.get("external_session_id")
         )
         if not ok_session:
+            raise _WireError(_SHAPE_ERROR_DETAIL)
+        ok_legacy_session, legacy_session_id = _optional_identifier(
+            item.get("session_id")
+        )
+        if not ok_legacy_session:
             raise _WireError(_SHAPE_ERROR_DETAIL)
         raw_session_ids = item.get("external_session_ids")
         if raw_session_ids is None:
@@ -458,10 +468,9 @@ def _map_bindings_payload(
             raise _WireError(_SHAPE_ERROR_DETAIL)
 
         stage = item.get("stage")
-        if stage is not None and (
-            not isinstance(stage, str) or stage not in _STAGE_VALUES
-        ):
+        if stage is not None and not isinstance(stage, str):
             raise _WireError(_SHAPE_ERROR_DETAIL)
+        mapped_stage = stage if stage in _STAGE_VALUES else None
 
         fact_state, mapped_outcome, outcome_issue = _map_execution_outcome(
             item.get("outcome")
@@ -509,11 +518,12 @@ def _map_bindings_payload(
                 }
             )
 
-        session_id = (
-            external_session_id
-            if external_session_id is not None
-            else (external_session_ids[0] if external_session_ids else None)
-        )
+        if external_session_id is not None:
+            session_id = external_session_id
+        elif legacy_session_id is not None:
+            session_id = legacy_session_id
+        else:
+            session_id = external_session_ids[0] if external_session_ids else None
         binding: Dict[str, Any] = {
             "binding_id": binding_id,
             "afk_run_id": afk_run_id,
@@ -524,7 +534,7 @@ def _map_bindings_payload(
             "source": "gateway",
             "source_link": None,
             "evidence_ids": [],
-            "stage": stage,
+            "stage": mapped_stage,
             "outcome": mapped_outcome,
             "job_template_id": job_template_id,
             "external_session_id": external_session_id,

@@ -254,13 +254,18 @@ Execution bindings `GET /api/v1/afk/executions/runs/{afk_run_id}` returns
 - Bindings `data` must be a list. Each binding needs a unique non-empty
   `binding_id`; optional `afk_run_id`, when present, must match the requested
   run. `awx_job` is optional and carries `job_id` (non-empty string) and
-  `job_template_id` (positive integer). `external_session_id` is an optional
-  non-empty string and `external_session_ids` an optional list of unique
-  non-empty strings. `stage` accepts `develop_loop`, `mr_reviewer`,
-  `mr_developer` or null. `outcome` accepts the Gateway enum `running`,
-  `completed`, `failed`, `cancelled` or null and maps deterministically to
-  contract `execution_status` values `running`, `succeeded`, `failed`,
-  `cancelled`.
+  `job_template_id` (positive integer); a legacy top-level `job_id` is accepted
+  as a fallback only when the nested identifier is absent. `external_session_id`
+  is an optional non-empty string and `external_session_ids` an optional list
+  of unique non-empty strings; a legacy binding-level `session_id` is accepted
+  as an explicit fallback in the precedence `external_session_id` ->
+  `session_id` -> first `external_session_ids` (never inferred). The Gateway
+  read schema exposes `stage` as a nullable persisted string: canonical
+  `develop_loop`, `mr_reviewer`, `mr_developer` values map through and any
+  other persisted string maps to `null` (non-string values fail closed as a
+  shape error). `outcome` accepts the Gateway enum `running`, `completed`,
+  `failed`, `cancelled` or null and maps deterministically to contract
+  `execution_status` values `running`, `succeeded`, `failed`, `cancelled`.
 - Optional binding timestamps (`started_at`, `finished_at`) must be valid RFC
   3339 date-times to be mapped; absent or invalid values map to null and the
   injected clock's current UTC time supplies the evidence `observed_at`.
@@ -298,7 +303,7 @@ Mapped evidence and bindings:
 | --- | --- |
 | `data.run.outcome_status` | `ev-gw-run`: `source: gateway`, `fact_kind: run_outcome`, `identity.execution_id: null`, canonical outcome value, run source link. |
 | Each binding `outcome` | `ev-gw-execution-<binding_id>`: `source: gateway`, `fact_kind: execution_status`, `execution_id` = `binding_id`, mapped value (`completed -> succeeded`, `failed -> failed`, `cancelled -> cancelled`, `running -> running`). |
-| Binding `binding_id`, `awx_job.job_id`, `external_session_id`/`external_session_ids`, `stage`, `outcome`, timestamps and failure fields | `execution_bindings[]` with `status: established`, Gateway source link and execution evidence id, plus mapped `job_id`, `session_id`, `external_session_id`, `external_session_ids`, `stage`, `outcome`, `job_template_id`, `started_at`, `finished_at`, `failure_reason` and `failure_summary`. |
+| Binding `binding_id`, `awx_job.job_id` (or legacy `job_id`), `external_session_id`/`external_session_ids` (or legacy `session_id`), `stage`, `outcome`, timestamps and failure fields | `execution_bindings[]` with `status: established`, Gateway source link and execution evidence id, plus mapped `job_id`, `session_id`, `external_session_id`, `external_session_ids`, `stage`, `outcome`, `job_template_id`, `started_at`, `finished_at`, `failure_reason` and `failure_summary`. |
 | Binding without `job_id`/session identity | `status: missing`, null ids/source link, empty `evidence_ids`, plus an `execution_binding` `missing` uncertainty. |
 | Missing or blank `outcome_status` / binding `outcome` | Evidence `fact_state: not_established`, `fact_value: null`, plus a `missing` uncertainty (`evidence` / `execution_outcome`). No value is guessed. |
 | Unrecognized `outcome_status` / binding `outcome` | Evidence `fact_state: unknown`, `fact_value: null`, plus an `unknown` uncertainty. No value is guessed. |

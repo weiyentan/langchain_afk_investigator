@@ -20,12 +20,20 @@ from afk_investigator.awx import (
     AwxInspectionError,
 )
 from afk_investigator.budget import RequestBudget
-from afk_investigator.gateway import GatewayConfig, GatewayFetchResult
+from afk_investigator.gateway import (
+    GatewayClient,
+    GatewayConfig,
+    GatewayFetchResult,
+)
 from afk_investigator.inspection import INSPECTION_ALLOWLIST, AwxInspectionAdapter
 from afk_investigator.validate import validate_document
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "awx"
+GATEWAY_FIXTURES = Path(__file__).resolve().parent / "fixtures" / "gateway"
 RUN_ID = "run-2026-001"
+ISSUE53_RUN_ID = "01MAZ2M77H3C8TSHR534PA0TMW"
+ISSUE53_PRIMARY_SESSION = "session-101"
+ISSUE53_RETRY_BINDING_ID = "00000000-0000-4000-8000-000000018151"
 FIXED_NOW = "2026-12-18T03:39:00Z"
 GATEWAY_TOKEN = "test-gateway-token-not-a-live-credential"
 AWX_TOKEN = "test-awx-token-not-a-live-credential"
@@ -287,10 +295,53 @@ def make_app(gateway: FakeGateway, awx: Optional[FakeAwx], model: Any = None, **
 
 
 def post_investigation(
-    gateway: FakeGateway, awx: Optional[FakeAwx], model: Any = None, **kwargs: Any
+    gateway: FakeGateway,
+    awx: Optional[FakeAwx],
+    model: Any = None,
+    *,
+    run_id: str = RUN_ID,
+    **kwargs: Any,
 ):
     with TestClient(make_app(gateway, awx, model, **kwargs)) as client:
-        return client.post("/v1/investigations", json={"afk_run_id": RUN_ID})
+        return client.post("/v1/investigations", json={"afk_run_id": run_id})
+
+
+def issue53_results(bindings_fixture: str):
+    run_payload = json.loads(
+        (GATEWAY_FIXTURES / "run_{}.json".format(ISSUE53_RUN_ID)).read_text(
+            encoding="utf-8"
+        )
+    )
+    bindings_payload = json.loads(
+        (GATEWAY_FIXTURES / bindings_fixture).read_text(encoding="utf-8")
+    )
+
+    def gateway_handler(request: httpx.Request) -> httpx.Response:
+        if "/api/v1/afk/executions/runs/" in request.url.path:
+            return httpx.Response(200, json=bindings_payload)
+        return httpx.Response(200, json=run_payload)
+
+    gateway_result = GatewayClient(
+        GatewayConfig(base_url="https://gateway.example.invalid", token=GATEWAY_TOKEN),
+        transport=httpx.MockTransport(gateway_handler),
+        now=lambda: FIXED_NOW,
+    ).fetch_run(ISSUE53_RUN_ID)
+    assert gateway_result.source_state["status"] == "answered_with_match"
+    jobs_payload = json.loads(
+        (FIXTURES / "jobs_{}.json".format(ISSUE53_RUN_ID)).read_text(
+            encoding="utf-8"
+        )
+    )
+
+    def awx_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=jobs_payload)
+
+    awx_result = AwxClient(
+        AwxConfig(base_url=AWX_BASE, token=AWX_TOKEN),
+        transport=httpx.MockTransport(awx_handler),
+        now=lambda: FIXED_NOW,
+    ).fetch_run(ISSUE53_RUN_ID, bindings=gateway_result.execution_bindings)
+    return gateway_result, awx_result
 
 
 def baseline_fields(body: Dict[str, Any]) -> Dict[str, Any]:
@@ -678,6 +729,63 @@ def test_opencode_runner_gateway_only_binding_remains_unproven():
     assert envelope.target == "unproven"
     assert envelope.evidence == []
     assert any("not proven" in warning for warning in envelope.warnings)
+    assert awx.launch_calls == []
+
+
+def test_opencode_runner_accepts_opaque_nonempty_execution_id():
+    awx = FakeAwx()
+    adapter = AwxInspectionAdapter(awx)
+    baseline = runner_awx_result()
+    execution_id = "binding/with/slash-" + "x" * 70
+    binding = dict(baseline.execution_bindings[0], execution_id=execution_id)
+    evidence = [
+        dict(
+            baseline.evidence[0],
+            identity={"afk_run_id": RUN_ID, "execution_id": execution_id},
+        )
+    ]
+    envelope = asyncio.run(
+        adapter.inspect_opencode_runner(
+            RUN_ID,
+            execution_bindings=[binding],
+            evidence=evidence,
+            budget=RequestBudget(5.0),
+        )
+    )
+
+    assert envelope.status == "ok"
+    assert envelope.target == SESSION_ID
+    assert len(awx.launch_calls) == 1
+    assert envelope.evidence
+    for item in envelope.evidence:
+        assert item["identity"]["execution_id"] == execution_id
+
+
+def test_opencode_runner_conflicting_binding_uncertainty_fails_closed():
+    awx = FakeAwx()
+    adapter = AwxInspectionAdapter(awx)
+    baseline = runner_awx_result()
+    envelope = asyncio.run(
+        adapter.inspect_opencode_runner(
+            RUN_ID,
+            execution_bindings=baseline.execution_bindings,
+            evidence=baseline.evidence,
+            uncertainties=[
+                {
+                    "topic": "execution_binding",
+                    "state": "conflicting",
+                    "evidence_ids": [],
+                    "detail": "Gateway returned conflicting execution bindings for AWX job 101.",
+                }
+            ],
+            budget=RequestBudget(5.0),
+        )
+    )
+
+    assert envelope.status == "error"
+    assert envelope.target == "unproven"
+    assert envelope.evidence == []
+    assert any("conflicting" in warning for warning in envelope.warnings)
     assert awx.launch_calls == []
 
 
@@ -1111,3 +1219,177 @@ def test_awx_client_template_303_is_restricted_to_approved_read_only_endpoint():
         request.headers["authorization"] == "Bearer {}".format(AWX_TOKEN)
         for request in seen
     )
+
+
+def test_opencode_runner_issue53_proven_retry_binding_succeeds():
+    gateway_result, awx_result = issue53_results(
+        "bindings_{}_proven.json".format(ISSUE53_RUN_ID)
+    )
+    assert [item["session_id"] for item in gateway_result.execution_bindings] == [
+        None,
+        ISSUE53_PRIMARY_SESSION,
+    ]
+    assert [item["session_id"] for item in awx_result.execution_bindings] == [
+        None,
+        ISSUE53_PRIMARY_SESSION,
+    ]
+    gateway = FakeGateway(gateway_result)
+    awx = FakeAwx(baseline_result=awx_result)
+    model = ScriptedModel([tool_call(), summary_message()])
+
+    response = post_investigation(
+        gateway, awx, model, run_id=ISSUE53_RUN_ID
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert validate_document(body) == "response"
+    assert awx.launch_calls == [
+        {
+            "template_id": 303,
+            "extra_vars": {
+                "query": "opencode_runner",
+                "session_id": ISSUE53_PRIMARY_SESSION,
+            },
+        }
+    ]
+    envelope = model.inputs[1]["tool_results"][0]
+    assert envelope["status"] == "ok"
+    assert envelope["target"] == ISSUE53_PRIMARY_SESSION
+    assert envelope["evidence"]
+    for item in envelope["evidence"]:
+        assert item["identity"] == {
+            "afk_run_id": ISSUE53_RUN_ID,
+            "execution_id": ISSUE53_RETRY_BINDING_ID,
+        }
+
+
+def test_opencode_runner_issue53_legacy_session_id_and_stage_proof_succeeds():
+    gateway_result, awx_result = issue53_results(
+        "bindings_{}_legacy.json".format(ISSUE53_RUN_ID)
+    )
+    gateway_binding = gateway_result.execution_bindings[0]
+    assert gateway_binding["status"] == "established"
+    assert gateway_binding["session_id"] == ISSUE53_PRIMARY_SESSION
+    assert gateway_binding["external_session_id"] is None
+    assert gateway_binding["external_session_ids"] == []
+    assert gateway_binding["stage"] is None
+    assert awx_result.execution_bindings[0]["session_id"] == ISSUE53_PRIMARY_SESSION
+    gateway = FakeGateway(gateway_result)
+    awx = FakeAwx(baseline_result=awx_result)
+    model = ScriptedModel([tool_call(), summary_message()])
+
+    response = post_investigation(
+        gateway, awx, model, run_id=ISSUE53_RUN_ID
+    )
+
+    assert response.status_code == 200
+    assert validate_document(response.json()) == "response"
+    assert awx.launch_calls == [
+        {
+            "template_id": 303,
+            "extra_vars": {
+                "query": "opencode_runner",
+                "session_id": ISSUE53_PRIMARY_SESSION,
+            },
+        }
+    ]
+    envelope = model.inputs[1]["tool_results"][0]
+    assert envelope["status"] == "ok"
+    assert envelope["target"] == ISSUE53_PRIMARY_SESSION
+
+
+def test_opencode_runner_issue53_missing_awx_session_stays_unproven():
+    gateway_result, awx_result = issue53_results(
+        "bindings_{}_missing.json".format(ISSUE53_RUN_ID)
+    )
+    gateway = FakeGateway(gateway_result)
+    awx = FakeAwx(baseline_result=awx_result)
+    model = ScriptedModel([tool_call(), summary_message()])
+
+    response = post_investigation(
+        gateway, awx, model, run_id=ISSUE53_RUN_ID
+    )
+
+    assert response.status_code == 200
+    assert validate_document(response.json()) == "response"
+    assert awx.launch_calls == []
+    envelope = model.inputs[1]["tool_results"][0]
+    assert envelope["status"] == "unavailable"
+    assert envelope["target"] == "unproven"
+    assert envelope["evidence"] == []
+    assert any("not proven" in warning for warning in envelope["warnings"])
+
+
+def test_opencode_runner_issue53_ambiguous_sessions_remain_unavailable():
+    gateway_result, awx_result = issue53_results(
+        "bindings_{}_ambiguous.json".format(ISSUE53_RUN_ID)
+    )
+    gateway = FakeGateway(gateway_result)
+    awx = FakeAwx(baseline_result=awx_result)
+    model = ScriptedModel([tool_call(), summary_message()])
+
+    response = post_investigation(
+        gateway, awx, model, run_id=ISSUE53_RUN_ID
+    )
+
+    assert response.status_code == 200
+    assert validate_document(response.json()) == "response"
+    assert awx.launch_calls == []
+    envelope = model.inputs[1]["tool_results"][0]
+    assert envelope["status"] == "error"
+    assert envelope["target"] == "unproven"
+    assert envelope["evidence"] == []
+    assert any("ambiguous" in warning for warning in envelope["warnings"])
+
+
+def test_opencode_runner_issue53_conflicting_bindings_remain_unavailable():
+    gateway_result, awx_result = issue53_results(
+        "bindings_{}_conflicting.json".format(ISSUE53_RUN_ID)
+    )
+    gateway = FakeGateway(gateway_result)
+    awx = FakeAwx(baseline_result=awx_result)
+    model = ScriptedModel([tool_call(), summary_message()])
+
+    response = post_investigation(
+        gateway, awx, model, run_id=ISSUE53_RUN_ID
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert validate_document(body) == "response"
+    assert body["decision"]["rule_id"] == "conflict.fail_closed"
+    assert awx.launch_calls == []
+    envelope = model.inputs[1]["tool_results"][0]
+    assert envelope["status"] == "error"
+    assert envelope["target"] == "unproven"
+    assert envelope["evidence"] == []
+    assert any(
+        "conflicting" in warning and "not proven" in warning
+        for warning in envelope["warnings"]
+    )
+
+
+def test_opencode_runner_issue53_foreign_binding_remains_unavailable():
+    gateway_result, _ = issue53_results(
+        "bindings_{}_legacy.json".format(ISSUE53_RUN_ID)
+    )
+    awx = FakeAwx()
+    adapter = AwxInspectionAdapter(awx)
+    foreign_binding = dict(
+        gateway_result.execution_bindings[0], afk_run_id="run-foreign"
+    )
+    envelope = asyncio.run(
+        adapter.inspect_opencode_runner(
+            ISSUE53_RUN_ID,
+            execution_bindings=[foreign_binding],
+            evidence=gateway_result.evidence,
+            budget=RequestBudget(5.0),
+        )
+    )
+
+    assert envelope.status == "unavailable"
+    assert envelope.target == "unproven"
+    assert envelope.evidence == []
+    assert any("different AFK run" in warning for warning in envelope.warnings)
+    assert awx.launch_calls == []

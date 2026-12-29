@@ -226,10 +226,10 @@ Accept: application/json
   run.
 - Execution identity and session attribution come from the Gateway binding,
   not from AWX top-level fields: `execution_id` is the Gateway `binding_id`,
-  and `session_id` is the Gateway `external_session_id` (or the first entry of
-  `external_session_ids` when no singular ID is present). AWX job records are
-  not expected to contain top-level `afk_run_id`, `execution_id` or
-  `session_id`.
+  and `session_id` is the Gateway `external_session_id` (or a binding-level
+  legacy `session_id` fallback, then the first entry of `external_session_ids`
+  when no singular ID is present). AWX job records are not expected to contain
+  top-level `afk_run_id`, `execution_id` or `session_id`.
 - Optional `status`, `started`, `finished` and `observed_at` values must be
   strings or `null`. `observed_at` for mapped evidence uses the first valid
   RFC 3339 value among `finished`, `started`, `observed_at`; otherwise the
@@ -386,6 +386,17 @@ bindings are never guessed or reassigned:
   duplicated bindings disagree) → both proven pieces of evidence/bindings are
   returned and the deterministic `conflict.fail_closed` rule returns
   `conflicting_evidence` / `manual_review`.
+- A run may have several established execution bindings (for example a failed
+  attempt with no resolved session followed by a retry with a session). OpenCode
+  activity/runner proof evaluates each AWX-proven binding independently:
+  individually unproven bindings (no valid session attribution, malformed or
+  mismatched evidence) do not block a single proven `(execution_id, session_id)`
+  target, while two or more distinct proven targets remain `ambiguous`.
+  Conflicting established bindings (same execution or job with differing
+  non-null job/execution/session attribution) or a baseline `conflicting`
+  `execution_binding` uncertainty fail closed as `conflicting`; gateway-only,
+  missing, conflicting and ambiguous proof never launches an inspection and
+  never infers a session identity.
 
 Multiple AWX jobs/executions each yield their own evidence item and binding with
 source link, Gateway execution identity, Gateway session identity and
@@ -483,12 +494,15 @@ Findings proven from code and offline fixtures:
   other launch/status failures keep the shared generic supplemental-inspection
   warnings.
 
-Missing-data finding: no fixture or repository file contains run
-`01MAZ2M77H3C8TSHR534PA0TMW` or AWX job `18153`. Recorded live fixtures cover
-only run `01MA67RHF2B43E3TCM9EM43WRJ` (bound jobs `18040`/`18042`, watchers
-`18041`/`18043`; see
+Missing-data finding: at the time of #50 no fixture or repository file
+contained run `01MAZ2M77H3C8TSHR534PA0TMW` or AWX job `18153`. Recorded live
+fixtures cover only run `01MA67RHF2B43E3TCM9EM43WRJ` (bound jobs
+`18040`/`18042`, watchers `18041`/`18043`; see
 `tests/fixtures/awx/jobs_live_01MA67RHF2B43E3TCM9EM43WRJ.json` and
-`tests/fixtures/gateway/bindings_live_01MA67RHF2B43E3TCM9EM43WRJ.json`).
+`tests/fixtures/gateway/bindings_live_01MA67RHF2B43E3TCM9EM43WRJ.json`). #53
+adds sanitized, explicitly synthetic regression fixtures for run
+`01MAZ2M77H3C8TSHR534PA0TMW` (see below); they are not live captures and no
+fixture contains AWX job `18153` or `18165`.
 Local evidence therefore cannot confirm the live Gateway bindings, session IDs
 or evidence for run `01MAZ2M77H3C8TSHR534PA0TMW`, nor whether AWX job `18153`
 completed successfully or what HTTP status its events request returned. These
@@ -506,6 +520,76 @@ sessions should remain ambiguous, events should request `/job_events/`, and a
 failed job should retain the job-failure warning with `error`/`partial` status.
 Until that retest is recorded, live inspection outcomes for the run and job
 remain unobserved.
+
+## Issue #53 investigation findings (run 01MAZ2M77H3C8TSHR534PA0TMW / job 18165)
+
+Live-state missing-data finding: no captured Gateway or AWX payload for run
+`01MAZ2M77H3C8TSHR534PA0TMW` or supplemental investigation job `18165` exists
+in this repository, and this worktree had no deployed service, runtime
+Gateway/AWX configuration, credentials or live network access. The live
+binding rows, exact warning text, job statuses and HTTP status codes for job
+`18165` therefore could not be observed or traced directly here; no live result
+is claimed. The fixtures added for this run under `tests/fixtures/` are
+sanitized, explicitly synthetic reproductions of the failure classes below, not
+raw live records.
+
+Code and upstream-contract findings that reject or omit otherwise valid proof:
+
+- **Gateway stage readback rejected whole bindings responses:** the Gateway
+  read schema exposes `stage` as a nullable persisted string (legacy or
+  forward-compatible rows may carry a value outside the canonical vocabulary),
+  but `_map_bindings_payload` raised a shape error for any non-canonical
+  string, failing the entire Gateway bindings lookup and leaving both OpenCode
+  inspections unproven. Canonical stages are still mapped; other string values
+  now map to `null` (non-string values still fail closed as a shape error).
+- **Gateway binding session/job fallback ignored:** `_map_bindings_payload`
+  read only `external_session_id`/`external_session_ids` and nested
+  `awx_job.job_id`, while AWX binding extraction already accepted a
+  binding-level `session_id` and legacy top-level `job_id`. A binding carrying
+  explicit legacy `session_id` (or top-level `job_id` when `awx_job.job_id` is
+  absent) lost its session/job attribution and could never be proven. Mapping
+  precedence is now `external_session_id`, then binding-level `session_id`,
+  then first `external_session_ids`; top-level `job_id` is used only when the
+  nested identifier is absent. Explicit fields are mapped only — no session
+  identity is inferred.
+- **One unproven binding blocked a proven retry binding:** proof returned
+  immediately on the first established AWX binding without a valid session or
+  matching evidence. A run with a failed attempt lacking a resolved session and
+  a later retry with a valid AWX-proven session therefore reported both
+  OpenCode inspections unproven. Each AWX binding is now validated
+  independently; a single proven `(execution_id, session_id)` target is used
+  when available, while no proven target still fails closed as `not proven`.
+- **Over-strict execution identifier validation:** proof required the execution
+  identity to match the AWX job-id pattern (alphanumeric with `_.:-`, max 64
+  characters), although Gateway binding ids are opaque non-empty strings and
+  the contract only requires a non-empty string. Any non-empty string execution
+  id linked to matching AWX evidence is now accepted; no session or execution
+  identity is guessed.
+- **Conflicting bindings could still prove:** conflicting established bindings
+  (same execution or job with differing non-null job/execution/session
+  attribution, or a `conflicting` `execution_binding` baseline uncertainty)
+  were not rejected by inspection proof. They now fail closed with an explicit
+  `conflicting`/`not proven` unavailable unproven envelope and no AWX launch.
+  Missing, conflicting and ambiguous bindings remain explicitly unavailable;
+  gateway-only bindings stay unproven; multiple distinct proven sessions stay
+  `ambiguous`.
+
+Regression tests/fixtures: `tests/fixtures/gateway/run_01MAZ2M77H3C8TSHR534PA0TMW.json`,
+`bindings_01MAZ2M77H3C8TSHR534PA0TMW_{proven,legacy,missing,ambiguous,conflicting}.json`,
+`tests/fixtures/awx/jobs_01MAZ2M77H3C8TSHR534PA0TMW.json`, and the matching
+`issue53` tests in `tests/test_opencode_activity.py` and
+`tests/test_opencode_runner.py`, plus legacy stage/session mapping tests in
+`tests/test_gateway.py`.
+
+Retest status: not executed in this worktree (no deployed service or live
+Gateway/AWX configuration available). After deployment, repeat the same
+investigation for run `01MAZ2M77H3C8TSHR534PA0TMW` with `opencode_activity` and
+`opencode_runner` and record only contract statuses, warnings, HTTP status
+codes and issue states (no secrets or raw payloads): a single proven execution
+binding should launch templates #219/#303 with the proven session, missing or
+conflicting bindings should remain unavailable/unproven with no launch, and
+multiple distinct proven sessions should remain ambiguous. Until that retest is
+recorded, live job `18165` inspection outcomes remain unobserved.
 
 ## Secret handling guarantees
 
@@ -540,9 +624,13 @@ watchers 18041/18043) and job-event fixtures for each allowlisted template
 `job_events_opencode_runner.json` for #303 and
 `job_events_fastapi_gateway.json` for #507). Gateway fixtures in
 `tests/fixtures/gateway/` provide the canonical binding records (including
-`bindings_live_01MA67RHF2B43E3TCM9EM43WRJ.json`). Tests use local fake HTTP
-servers on `127.0.0.1` and injected/mocked transports; no live credentials are
-used.
+`bindings_live_01MA67RHF2B43E3TCM9EM43WRJ.json`) plus sanitized synthetic #53
+regression records for run `01MAZ2M77H3C8TSHR534PA0TMW`
+(`run_01MAZ2M77H3C8TSHR534PA0TMW.json`,
+`bindings_01MAZ2M77H3C8TSHR534PA0TMW_{proven,legacy,missing,ambiguous,conflicting}.json`)
+and `tests/fixtures/awx/jobs_01MAZ2M77H3C8TSHR534PA0TMW.json`; these are not
+live captures. Tests use local fake HTTP servers on `127.0.0.1` and
+injected/mocked transports; no live credentials are used.
 
 - `tests/test_awx.py` covers runtime config, `id__in` URL building, GET-only/auth
   behaviour with no `afk_run_id`/`extra_vars__*` filters, redirects not
@@ -567,11 +655,15 @@ used.
 - `tests/test_opencode_activity.py` covers the allowlisted OpenCode activity
   template #219 tool, `AFK_AWX_OPENCODE_DATABASE_PATH` gating, proven session
   binding, 50-record activity/cost summaries, shared limits and secret
-  redaction using `tests/fixtures/awx/job_events_opencode_activity.json`.
+  redaction using `tests/fixtures/awx/job_events_opencode_activity.json`,
+  including #53 synthetic regression fixtures for proven retry/legacy
+  bindings, missing proof, ambiguous sessions, conflicting bindings and foreign
+  runs.
 - `tests/test_opencode_runner.py` covers the allowlisted OpenCode runner
   template #303 tool, proven session binding, bounded session/process facts
   with sensitive command arguments omitted, shared limits and secret redaction
-  using `tests/fixtures/awx/job_events_opencode_runner.json`.
+  using `tests/fixtures/awx/job_events_opencode_runner.json`, including the
+  same #53 synthetic regression cases.
 - `tests/test_fastapi_gateway.py` covers the allowlisted FastAPI Gateway
   template #507 tool, configured target gating, `/health`/`/ready`, 50-line
   redacted pod logs, `/metrics` allowlist numeric summaries, shared limits,

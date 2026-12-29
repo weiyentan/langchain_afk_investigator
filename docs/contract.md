@@ -165,9 +165,12 @@ Gateway execution outcomes map deterministically: `completed -> succeeded`,
 `outcome`, its `execution_status` evidence and these mapped fields come from the
 same canonical binding record. For Gateway bindings the canonical `binding_id`
 is used as `execution_id` (Gateway v1 bindings do not expose a separate
-`execution_id`), `job_id` is mapped from `awx_job.job_id`, and `session_id` is
-the primary `external_session_id` (or the first explicit
-`external_session_ids` entry when no singular id is supplied).
+`execution_id`), `job_id` is mapped from `awx_job.job_id` (legacy top-level
+`job_id` only when nested is absent), and `session_id` is the primary
+`external_session_id` (or explicit legacy binding-level `session_id`, then the
+first `external_session_ids` entry when no singular id is supplied). A
+non-canonical persisted `stage` string maps to `null` rather than guessing or
+rejecting the entire bindings response.
 
 AWX baseline evidence is verified against those Gateway bindings rather than
 querying AWX by run identifier: bound AWX job IDs come only from Gateway
