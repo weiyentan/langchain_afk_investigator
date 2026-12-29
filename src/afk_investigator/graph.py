@@ -51,15 +51,19 @@ from .explanations import (
 )
 from .gateway import GatewayFetchResult, utc_now_iso
 from .inspection import (
-    CLUSTER_OVERVIEW_TOOL_NAME,
-    FASTAPI_GATEWAY_TOOL_NAME,
     MAX_ENVELOPE_WARNINGS,
-    MAX_SUPPLEMENTAL_CALLS,
-    OPENCODE_ACTIVITY_TOOL_NAME,
-    OPENCODE_RUNNER_TOOL_NAME,
     AwxInspectionAdapter,
     InspectionEnvelope,
     validate_tool_arguments,
+)
+from .tool_constants import (
+    ALLOWED_TOOL_NAMES,
+    CLUSTER_OVERVIEW_TOOL_NAME,
+    FASTAPI_GATEWAY_TOOL_NAME,
+    MAX_SUPPLEMENTAL_CALLS,
+    OPENCODE_ACTIVITY_TOOL_NAME,
+    OPENCODE_RUNNER_TOOL_NAME,
+    safe_tool_name,
 )
 from .transport import (
     PROVIDER_OPENCODE_GO,
@@ -76,15 +80,6 @@ MAX_SUMMARY_TEXT_CHARS = 2000
 SUMMARY_VERSION = "1"
 # Required baseline collection runs before model-directed work; the only
 # model-selectable tools are the fixed, allowlisted inspection families.
-ALLOWED_TOOL_NAMES: frozenset = frozenset(
-    (
-        CLUSTER_OVERVIEW_TOOL_NAME,
-        FASTAPI_GATEWAY_TOOL_NAME,
-        OPENCODE_ACTIVITY_TOOL_NAME,
-        OPENCODE_RUNNER_TOOL_NAME,
-    )
-)
-
 INVESTIGATION_PROVIDER_ENV = "AFK_INVESTIGATION_PROVIDER"
 INVESTIGATION_MODEL_ENV = "AFK_INVESTIGATION_MODEL"
 
@@ -879,12 +874,6 @@ def _tool_call_name(call: Any) -> Any:
     return getattr(call, "name", None)
 
 
-def _safe_tool_name(value: Any) -> Optional[str]:
-    if isinstance(value, str) and value in ALLOWED_TOOL_NAMES:
-        return value
-    return None
-
-
 def _extract_result_parts(result: Any) -> Tuple[Any, List[Any]]:
     if isinstance(result, str):
         return result, []
@@ -1513,7 +1502,7 @@ class GraphInvestigator:
                         state,
                         "tool_call_rejected",
                         rejection_reason="malformed",
-                        tool_name=_safe_tool_name(_tool_call_name(raw_call)),
+                        tool_name=safe_tool_name(_tool_call_name(raw_call)),
                         tool_call_count=tool_call_count,
                     )
                 if call["name"] not in ALLOWED_TOOL_NAMES:
@@ -1521,7 +1510,7 @@ class GraphInvestigator:
                         state,
                         "tool_call_rejected",
                         rejection_reason="unknown_tool",
-                        tool_name=_safe_tool_name(call["name"]),
+                        tool_name=safe_tool_name(call["name"]),
                         tool_call_count=tool_call_count,
                     )
                 if not self._inspection_adapter.is_tool_available(call["name"]):
@@ -1529,7 +1518,7 @@ class GraphInvestigator:
                         state,
                         "tool_call_rejected",
                         rejection_reason="unavailable_tool",
-                        tool_name=_safe_tool_name(call["name"]),
+                        tool_name=safe_tool_name(call["name"]),
                         tool_call_count=tool_call_count,
                     )
                 if not validate_tool_arguments(call["name"], call["args"]):
@@ -1537,23 +1526,16 @@ class GraphInvestigator:
                         state,
                         "tool_call_rejected",
                         rejection_reason="invalid_arguments",
-                        tool_name=_safe_tool_name(call["name"]),
+                        tool_name=safe_tool_name(call["name"]),
                         tool_call_count=tool_call_count,
                     )
                 normalized_calls.append(call)
-            if not normalized_calls:
-                return self._model_failure(
-                    state,
-                    "tool_call_rejected",
-                    rejection_reason="malformed",
-                    tool_call_count=tool_call_count,
-                )
             if tool_call_count + len(normalized_calls) > MAX_TOOL_CALLS:
                 return self._model_failure(
                     state,
                     "tool_call_rejected",
                     rejection_reason="over_budget",
-                    tool_name=_safe_tool_name(normalized_calls[0]["name"]),
+                    tool_name=safe_tool_name(normalized_calls[0]["name"]),
                     tool_call_count=tool_call_count,
                 )
             self._emit_summary_success(state)

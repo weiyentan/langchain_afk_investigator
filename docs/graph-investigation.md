@@ -430,45 +430,21 @@ key handling and gated live verification are in `docs/opencode-go-runbook.md`.
 - Tests use the offline API-level graph harness with scripted models, fake AWX
   clients and `tests/fixtures/awx/job_events_fastapi_gateway.json`.
 
-## Issue #50 investigation findings (2026-12-29)
+## Issue #50 investigation findings
 
-The reported missing OpenCode bindings and unavailable AWX inspection events
-were traced through the existing read-only integrations and offline fixtures:
+Baseline collection merges Gateway bindings before AWX bindings in the graph,
+so OpenCode activity/runner session-binding proof now considers only
+AWX-sourced bindings linked to AWX-sourced evidence for the requested run and
+execution (gateway-only bindings remain unproven; multiple distinct AWX-proven
+sessions remain ambiguous). Supplemental inspection events now request the
+`/job_events/` subresource, and terminal job failures retain the job-failure
+warning across event-fetch errors while `not_found` and `malformed_response`
+launch/status lookup failures use job-specific warnings; other launch/status
+failures keep the shared generic supplemental-inspection warnings.
 
-- **Binding proof defect (fixed):** required baseline collection merges
-  Gateway bindings (`source: gateway`, `ev-gw-execution-<binding_id>`
-  evidence) before AWX bindings (`source: awx`, `ev-awx-job-<job_id>`
-  evidence). The OpenCode activity/runner proof loop previously returned
-  "not proven" on the first matching established binding whose evidence was
-  not AWX-sourced, so a merged Gateway+AWX baseline where AWX proved the
-  session failed proof. Proof now considers only `source: awx` bindings linked
-  to matching `source: awx` evidence; Gateway-sourced bindings no longer
-  poison proof, a gateway-only binding remains `unavailable`/`unproven`
-  ("not proven"), and multiple distinct AWX-proven sessions remain
-  `error`/`unproven` ("ambiguous"). Foreign binding rejection and evidence
-  validation remain fail-closed and no binding is inferred.
-- **Job-events endpoint defect (fixed):** supplemental events were requested
-  from `/api/v2/jobs/<job_id>/events/?page_size=50`, but AWX exposes the
-  job-events subresource at `/api/v2/jobs/<job_id>/job_events/`; the 404 mapped
-  to `not_found` and an `unavailable` envelope with "AWX job-event data was
-  unavailable." (open blocker #37 in `docs/opencode-go-runbook.md`). The URL
-  builder now targets `/job_events/`.
-- **Failure distinction (fixed):** terminal job failure now preserves
-  "AWX inspection job did not complete successfully." for every event-fetch
-  error code and sets `error` (or `partial` with normalized evidence); launch
-  and job-status lookup failures use job-specific warnings rather than
-  job-event wording. Events retrieval remains one bounded page
-  (`page_size=50`).
-- **Missing-data finding:** no fixture or repository file records run
-  `01MAZ2M77H3C8TSHR534PA0TMW` or AWX job `18153`; only run
-  `01MA67RHF2B43E3TCM9EM43WRJ` (jobs `18040`/`18042`) is recorded. Live
-  bindings/session IDs for that run and whether job `18153` failed or its
-  events request returned 404 are unobserved; no session binding is inferred.
-- **Retest status:** not executed in this worktree (no deployed service, live
-  Gateway/AWX configuration or credentials; no live network calls). Retest run
-  `01MAZ2M77H3C8TSHR534PA0TMW` after deployment and report only contract
-  statuses/warnings, HTTP status codes and issue states. See
-  `docs/awx-integration.md` for the full finding and retest checklist.
+See [docs/awx-integration.md — Issue #50 investigation findings](awx-integration.md#issue-50-investigation-findings-run-01maz2m77h3c8tshr534pa0tmw--job-18153)
+for the canonical detailed findings, missing-data note and post-deployment
+retest checklist.
 
 ## Required test coverage
 

@@ -28,7 +28,7 @@ import re
 import threading
 from dataclasses import dataclass, field, replace
 from datetime import datetime
-from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, List, Literal, Mapping, Optional, Tuple
 
 from .awx import (
     AwxInspectionError,
@@ -53,14 +53,17 @@ from .awx import (
 )
 from .budget import RequestBudget
 from .gateway import _is_valid_timestamp, normalize_base_url, utc_now_iso
+from .tool_constants import (
+    CLUSTER_OVERVIEW_TOOL_NAME,
+    FASTAPI_GATEWAY_TOOL_NAME,
+    MAX_SUPPLEMENTAL_CALLS,
+    OPENCODE_ACTIVITY_TOOL_NAME,
+    OPENCODE_RUNNER_TOOL_NAME,
+)
 
 logger = logging.getLogger(__name__)
 
-CLUSTER_OVERVIEW_TOOL_NAME = "cluster_overview"
 OPENCODE_TEMPLATE_ID = OPENCODE_ACTIVITY_TEMPLATE_ID
-OPENCODE_ACTIVITY_TOOL_NAME = "opencode_activity"
-OPENCODE_RUNNER_TOOL_NAME = "opencode_runner"
-FASTAPI_GATEWAY_TOOL_NAME = "fastapi_gateway"
 FASTAPI_GATEWAY_METRIC_ALLOWLIST = frozenset(
     (
         "http_requests_total",
@@ -72,7 +75,6 @@ FASTAPI_GATEWAY_METRIC_ALLOWLIST = frozenset(
         "asgi_requests_total",
     )
 )
-MAX_SUPPLEMENTAL_CALLS = 3
 MAX_ACTIVITY_RECORDS = 50
 MAX_RUNNER_RECORDS = 50
 MAX_GATEWAY_LOG_LINES = 50
@@ -1667,7 +1669,7 @@ class AwxInspectionAdapter:
         *,
         template_id: int = KUBERNETES_TEMPLATE_ID,
         target: Optional[str] = None,
-        scope: str = "events",
+        scope: Literal["job", "events"] = "events",
     ) -> InspectionEnvelope:
         observed_at = _safe_now(now)
         if code == "missing_template":

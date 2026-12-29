@@ -13,12 +13,11 @@ import re
 import uuid
 from typing import Any, Dict, Optional
 
-from .inspection import (
-    CLUSTER_OVERVIEW_TOOL_NAME,
-    FASTAPI_GATEWAY_TOOL_NAME,
+from .tool_constants import (
+    ALLOWED_TOOL_NAMES,
     MAX_SUPPLEMENTAL_CALLS,
-    OPENCODE_ACTIVITY_TOOL_NAME,
-    OPENCODE_RUNNER_TOOL_NAME,
+    TOOL_CALL_REJECTION_REASONS,
+    safe_tool_name,
 )
 from .transport import normalize_provider_name
 
@@ -28,23 +27,7 @@ EVENT_NAME = "provider_diagnostic"
 OPERATIONS = frozenset(("summary", "explanation"))
 OUTCOMES = frozenset(("success", "failed", "skipped"))
 PROVIDERS = frozenset(("openai", "opencode_go", "openrouter"))
-TOOL_CALL_REJECTION_REASONS = frozenset(
-    (
-        "malformed",
-        "unknown_tool",
-        "unavailable_tool",
-        "invalid_arguments",
-        "over_budget",
-    )
-)
-SAFE_TOOL_NAMES = frozenset(
-    (
-        CLUSTER_OVERVIEW_TOOL_NAME,
-        FASTAPI_GATEWAY_TOOL_NAME,
-        OPENCODE_ACTIVITY_TOOL_NAME,
-        OPENCODE_RUNNER_TOOL_NAME,
-    )
-)
+SAFE_TOOL_NAMES = ALLOWED_TOOL_NAMES
 FAILURE_CATEGORIES = frozenset(
     (
         "not_configured",
@@ -96,12 +79,6 @@ def _is_http_status(value: Any) -> bool:
 
 def _safe_rejection_reason(value: Any) -> Optional[str]:
     if isinstance(value, str) and value in TOOL_CALL_REJECTION_REASONS:
-        return value
-    return None
-
-
-def _safe_tool_name(value: Any) -> Optional[str]:
-    if isinstance(value, str) and value in SAFE_TOOL_NAMES:
         return value
     return None
 
@@ -161,7 +138,7 @@ def build_diagnostic_event(
         "rejection_reason": (
             _safe_rejection_reason(rejection_reason) if tool_rejected else None
         ),
-        "tool_name": _safe_tool_name(tool_name) if tool_rejected else None,
+        "tool_name": safe_tool_name(tool_name) if tool_rejected else None,
         "tool_call_count": (
             _safe_tool_call_count(tool_call_count) if tool_rejected else None
         ),

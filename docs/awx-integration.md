@@ -583,6 +583,10 @@ used.
   of 3 supplemental inspection tool launches, 180 seconds and 50 evidence
   records, partial/error statuses, credential/raw-body/exception redaction and
   model fallback.
+- `tests/test_tool_constants.py` covers the shared allowlist/sanitizer
+  re-exports and the diagnostics layering guard.
+- `tests/test_cross_issue_integration.py` covers the combined rejection
+  diagnostic and corrected `/job_events/` path.
 
 ```bash
 python3 -m pytest -q

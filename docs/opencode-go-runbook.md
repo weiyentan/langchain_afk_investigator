@@ -257,8 +257,9 @@ Observed in this worktree on 2026-12-21 (UTC):
   - **#37 OPEN** — "Fix supplemental AWX job-events URL returning HTTP 404 on
     configured AWX": supplemental AWX inspection verification (and automated
     AWX job-events confirmation) is blocked on #37. Issue #50 fixes the
-    job-events URL endpoint in code (`/api/v2/jobs/<job_id>/job_events/`);
-    live retest remains pending deployment.
+    job-events endpoint in code; see the canonical
+    [Issue #50 investigation findings](awx-integration.md#issue-50-investigation-findings-run-01maz2m77h3c8tshr534pa0tmw--job-18153)
+    in `docs/awx-integration.md`. Live retest remains pending deployment.
 
   Full evidence-cited verification remains blocked on #34 and #35, and
   supplemental AWX inspection verification remains blocked on #37, until those
@@ -266,24 +267,11 @@ Observed in this worktree on 2026-12-21 (UTC):
   verification when they are closed; do not claim full evidence-cited
   verification while they remain unresolved.
 
-- **Issue #50 investigation and retest status (observed 2026-12-29):** code
-  inspection and offline fixtures prove two defects: merged Gateway-sourced
-  bindings poisoned OpenCode activity/runner session-binding proof, and the
-  supplemental job-events URL used `/events/` instead of AWX's `/job_events/`
-  subresource (open blocker #37). Both are fixed with offline regression
-  coverage, and terminal job failures now preserve the
-  `AWX inspection job did not complete successfully.` warning across event
-  errors while launch/status lookup failures no longer use job-event wording.
-  **Missing-data finding:** no fixture or repository file contains run
-  `01MAZ2M77H3C8TSHR534PA0TMW` or AWX job `18153`; only run
-  `01MA67RHF2B43E3TCM9EM43WRJ` (jobs `18040`/`18042`) is recorded. Live
-  bindings, session IDs and job 18153 status/event HTTP outcomes remain
-  unobserved. **Retest not executed here:** no deployed service, live
-  Gateway/AWX configuration or live credentials were available. After
-  deployment, retest that run and record only contract statuses/warnings, HTTP
-  status codes and issue states (no secrets); do not claim full evidence-cited
-  verification while #34, #35 or #37 remain open. See
-  `docs/awx-integration.md` for the full finding and checklist.
+- **Issue #50 retest pending (observed 2026-12-29):** the canonical
+  [docs/awx-integration.md — Issue #50 investigation findings](awx-integration.md#issue-50-investigation-findings-run-01maz2m77h3c8tshr534pa0tmw--job-18153)
+  section records the detailed findings, evidence scope and post-deployment
+  retest checklist. The live retest remains pending deployment; do not claim
+  full evidence-cited verification while #34, #35 or #37 remain open.
 - **Secret hygiene — observed:** no credentials, session identifiers or raw
   provider error bodies were recorded here; only the documented canonical
   public Go base URL and fixed sanitized failure codes appear. Record future
