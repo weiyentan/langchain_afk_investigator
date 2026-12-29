@@ -2973,6 +2973,65 @@ def test_issue52_malformed_summaries_report_field_reasons_and_preserve_determini
             assert MODEL_KEY not in caplog.text, label
 
 
+@pytest.mark.parametrize(
+    "trailing",
+    ["[]", "[1]", "{}", '{"extra": true}'],
+)
+def test_issue52_summary_candidate_rejects_trailing_arrays_and_objects(
+    trailing,
+):
+    valid_summary = json.dumps(
+        {
+            "findings": [
+                {
+                    "text": "Gateway reports a successful run.",
+                    "evidence_ids": ["ev-gw-run"],
+                }
+            ],
+            "hypotheses": [],
+            "next_checks": [],
+        }
+    )
+    text = valid_summary + trailing
+    assert graph_module._summary_json_candidate(text) == text
+    parsed, failure_code, reasons = graph_module._parse_summary(
+        text, {"ev-gw-run"}, []
+    )
+    assert parsed is None
+    assert failure_code == "malformed_output"
+    assert reasons == ["output:invalid_json"]
+
+
+def test_issue52_summary_candidate_preserves_documented_success_shapes():
+    valid_summary = json.dumps(
+        {
+            "findings": [
+                {
+                    "text": "Gateway reports a successful run.",
+                    "evidence_ids": ["ev-gw-run"],
+                }
+            ],
+            "hypotheses": [],
+            "next_checks": [],
+        }
+    )
+    cases = [
+        ("bare", valid_summary),
+        ("fenced", "```json\n" + valid_summary + "\n```"),
+        ("prose", "Summary follows.\n" + valid_summary),
+    ]
+    for label, content in cases:
+        candidate = graph_module._summary_json_candidate(content)
+        assert candidate == valid_summary, label
+        parsed, failure_code, reasons = graph_module._parse_summary(
+            content, {"ev-gw-run"}, []
+        )
+        assert failure_code is None, label
+        assert reasons == [], label
+        assert parsed is not None, label
+        assert parsed["findings"][0]["evidence_ids"] == ["ev-gw-run"], label
+
+
 def test_issue52_structured_output_capability_modes_and_fallback_reasons(caplog):
     caplog.set_level(logging.DEBUG)
     valid_summary = json.dumps(

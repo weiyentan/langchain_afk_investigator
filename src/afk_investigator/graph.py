@@ -1133,7 +1133,7 @@ def _summary_json_candidate(text: str) -> str:
     prefix = stripped[:start]
     remainder = stripped[end:]
     if any(char in prefix for char in "[]{}") or any(
-        char in remainder for char in "{}"
+        char in remainder for char in "[]{}"
     ):
         return stripped
     return stripped[start:end]
