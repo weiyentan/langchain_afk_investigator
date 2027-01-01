@@ -398,6 +398,11 @@ User-Agent may be recorded as header-name evidence only; never record the
 session value or Authorization value, and do not treat header presence as
 provider selection or quota evidence.
 
+Live verification of the issue #56 tool-call diagnostics is separate from this
+provider diagnosis procedure and is currently **OPEN — NOT YET OBSERVED**; its
+prerequisites, procedure and sanitized evidence rules are in
+[`docs/provider-diagnostics.md#live-verification`](provider-diagnostics.md#live-verification).
+
 ### 4. Record template
 
 | Field | Offline status here | Operator record |

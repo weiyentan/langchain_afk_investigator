@@ -1616,6 +1616,7 @@ class AwxInspectionAdapter:
             else DEFAULT_POLL_INTERVAL_SECONDS
         )
         self._sleep = sleep if sleep is not None else asyncio.sleep
+        self._launches_executed = 0
 
     @property
     def cluster_overview_available(self) -> bool:
@@ -1683,6 +1684,13 @@ class AwxInspectionAdapter:
         )
 
     @property
+    def launches_executed(self) -> int:
+        return self._launches_executed
+
+    def reset_launches_executed(self) -> None:
+        self._launches_executed = 0
+
+    @property
     def cluster_context(self) -> Optional[str]:
         return self._cluster_context
 
@@ -1708,6 +1716,8 @@ class AwxInspectionAdapter:
         args: Tuple[Any, ...],
         budget: RequestBudget,
         deadline_at: Optional[float],
+        *,
+        counts_as_inspection_launch: bool = False,
     ) -> Any:
         method = getattr(self._client, method_name, None)
         if not callable(method):
@@ -1715,6 +1725,8 @@ class AwxInspectionAdapter:
         remaining = self._remaining(budget, deadline_at)
         if remaining <= 0.0:
             raise asyncio.TimeoutError()
+        if counts_as_inspection_launch:
+            self._launches_executed += 1
         kwargs: Dict[str, Any] = {}
         if _accepts_keyword(method, "budget"):
             kwargs["budget"] = budget
@@ -1812,6 +1824,7 @@ class AwxInspectionAdapter:
                 (entry.template_id, extra_vars),
                 budget,
                 deadline_at,
+                counts_as_inspection_launch=True,
             )
         except asyncio.CancelledError:
             raise

@@ -218,6 +218,12 @@ def test_rejection_diagnostics_combine_with_corrected_job_events_path(
     assert event["rejection_reason"] == "unknown_tool"
     assert event["tool_name"] is None
     assert event["tool_call_count"] == 1
+    assert event["tool_calls_requested"] == 2
+    assert event["tool_calls_accepted"] == 1
+    assert event["tool_calls_rejected"] == 1
+    assert event["awx_inspection_launches_executed"] == 1
+    assert event["tool_names"] == ["cluster_overview"]
+    assert event["rejection_reasons"] == ["unknown_tool"]
     assert re.fullmatch(r"[0-9a-f]{32}", event["correlation_id"])
     assert SENSITIVE_TOOL_ARGS_CANARY not in caplog.text
     assert SENSITIVE_TOOL_ARGS_CANARY not in json.dumps(event)

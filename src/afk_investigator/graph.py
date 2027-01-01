@@ -60,9 +60,11 @@ from .tool_constants import (
     ALLOWED_TOOL_NAMES,
     CLUSTER_OVERVIEW_TOOL_NAME,
     FASTAPI_GATEWAY_TOOL_NAME,
+    MAX_DIAGNOSTIC_TOOL_CALL_COUNT,
     MAX_SUPPLEMENTAL_CALLS,
     OPENCODE_ACTIVITY_TOOL_NAME,
     OPENCODE_RUNNER_TOOL_NAME,
+    TOOL_CALL_REJECTION_REASONS,
     safe_tool_name,
 )
 from .transport import (
@@ -1048,6 +1050,64 @@ def _tool_call_name(call: Any) -> Any:
     return getattr(call, "name", None)
 
 
+def _bound_diagnostic_tool_call_count(value: int) -> int:
+    if value <= 0:
+        return 0
+    if value >= MAX_DIAGNOSTIC_TOOL_CALL_COUNT:
+        return MAX_DIAGNOSTIC_TOOL_CALL_COUNT
+    return value
+
+
+def _tool_call_diagnostic_updates(
+    state: Mapping[str, Any],
+    *,
+    requested_delta: int = 0,
+    accepted_delta: int = 0,
+    rejected_delta: int = 0,
+    tool_names: Optional[List[Any]] = None,
+    rejection_reasons: Optional[List[Any]] = None,
+) -> Dict[str, Any]:
+    safe_names: List[str] = []
+    for raw_name in list(state.get("tool_names", []) or []) + list(
+        tool_names or []
+    ):
+        safe = safe_tool_name(raw_name)
+        if safe is None or safe in safe_names:
+            continue
+        safe_names.append(safe)
+        if len(safe_names) >= len(ALLOWED_TOOL_NAMES):
+            break
+    safe_reasons: List[str] = []
+    for raw_reason in list(state.get("rejection_reasons", []) or []) + list(
+        rejection_reasons or []
+    ):
+        if (
+            not isinstance(raw_reason, str)
+            or raw_reason not in TOOL_CALL_REJECTION_REASONS
+            or raw_reason in safe_reasons
+        ):
+            continue
+        safe_reasons.append(raw_reason)
+        if len(safe_reasons) >= len(TOOL_CALL_REJECTION_REASONS):
+            break
+    return {
+        "tool_calls_requested": _bound_diagnostic_tool_call_count(
+            int(state.get("tool_calls_requested", 0) or 0) + requested_delta
+        ),
+        "tool_calls_accepted": _bound_diagnostic_tool_call_count(
+            int(state.get("tool_calls_accepted", 0) or 0) + accepted_delta
+        ),
+        "tool_calls_rejected": _bound_diagnostic_tool_call_count(
+            int(state.get("tool_calls_rejected", 0) or 0) + rejected_delta
+        ),
+        "awx_inspection_launches_executed": _bound_diagnostic_tool_call_count(
+            int(state.get("awx_inspection_launches_executed", 0) or 0)
+        ),
+        "tool_names": safe_names,
+        "rejection_reasons": safe_reasons,
+    }
+
+
 def _extract_result_parts(result: Any) -> Tuple[Any, List[Any]]:
     if isinstance(result, str):
         return result, []
@@ -1317,6 +1377,12 @@ class InvestigationState(TypedDict, total=False):
     uncertainties: List[Dict[str, Any]]
     inspections: List[Dict[str, Any]]
     tool_calls: int
+    tool_calls_requested: int
+    tool_calls_accepted: int
+    tool_calls_rejected: int
+    awx_inspection_launches_executed: int
+    tool_names: List[str]
+    rejection_reasons: List[str]
     model_calls: int
     awx_fetched: bool
     pending_tool_calls: List[Dict[str, Any]]
@@ -1334,6 +1400,12 @@ class GraphInvestigationResult:
     summary: Dict[str, Any] = field(default_factory=lambda: unavailable_summary("not_configured"))
     inspections: List[Dict[str, Any]] = field(default_factory=list)
     tool_calls: int = 0
+    tool_calls_requested: int = 0
+    tool_calls_accepted: int = 0
+    tool_calls_rejected: int = 0
+    awx_inspection_launches_executed: int = 0
+    tool_names: List[str] = field(default_factory=list)
+    rejection_reasons: List[str] = field(default_factory=list)
     model_failed: bool = False
     failure_code: Optional[str] = None
 
@@ -1737,6 +1809,14 @@ class GraphInvestigator:
             rejection_reason=rejection_reason,
             tool_name=tool_name,
             tool_call_count=tool_call_count,
+            tool_calls_requested=state.get("tool_calls_requested", 0),
+            tool_calls_accepted=state.get("tool_calls_accepted", 0),
+            tool_calls_rejected=state.get("tool_calls_rejected", 0),
+            awx_inspection_launches_executed=state.get(
+                "awx_inspection_launches_executed", 0
+            ),
+            tool_names=state.get("tool_names", []),
+            rejection_reasons=state.get("rejection_reasons", []),
             validation_reasons=validation_reasons,
             structured_output=structured_mode,
             structured_output_reason=structured_reason,
@@ -1776,7 +1856,48 @@ class GraphInvestigator:
             "failure_code": selected,
             "pending_tool_calls": [],
             "model_calls": int(state.get("model_calls", 0)) + 1,
+            "tool_calls_requested": int(
+                state.get("tool_calls_requested", 0) or 0
+            ),
+            "tool_calls_accepted": int(
+                state.get("tool_calls_accepted", 0) or 0
+            ),
+            "tool_calls_rejected": int(
+                state.get("tool_calls_rejected", 0) or 0
+            ),
+            "awx_inspection_launches_executed": int(
+                state.get("awx_inspection_launches_executed", 0) or 0
+            ),
+            "tool_names": list(state.get("tool_names", []) or []),
+            "rejection_reasons": list(state.get("rejection_reasons", []) or []),
         }
+
+    def _reject_tool_call(
+        self,
+        state: Mapping[str, Any],
+        *,
+        raw_tool_call_count: int,
+        observed_tool_names: List[Any],
+        rejection_reason: str,
+        tool_name: Optional[str],
+        tool_call_count: int,
+    ) -> Dict[str, Any]:
+        diagnostics = _tool_call_diagnostic_updates(
+            state,
+            requested_delta=raw_tool_call_count,
+            rejected_delta=raw_tool_call_count,
+            tool_names=observed_tool_names,
+            rejection_reasons=[rejection_reason],
+        )
+        diagnostic_state = dict(state)
+        diagnostic_state.update(diagnostics)
+        return self._model_failure(
+            diagnostic_state,
+            "tool_call_rejected",
+            rejection_reason=rejection_reason,
+            tool_name=tool_name,
+            tool_call_count=tool_call_count,
+        )
 
     def _emit_summary_success(self, state: Mapping[str, Any]) -> None:
         self._emit_summary_diagnostic(state, outcome="success")
@@ -1816,60 +1937,89 @@ class GraphInvestigator:
 
         content, raw_tool_calls = _extract_result_parts(result)
         if raw_tool_calls:
+            observed_tool_names = [
+                safe_name
+                for raw_call in raw_tool_calls
+                for safe_name in (safe_tool_name(_tool_call_name(raw_call)),)
+                if safe_name is not None
+            ]
             if self._remaining(state) <= 0.0:
-                return self._model_failure(state, "deadline_exceeded")
+                deadline_diagnostics = _tool_call_diagnostic_updates(
+                    state,
+                    requested_delta=len(raw_tool_calls),
+                    tool_names=observed_tool_names,
+                )
+                diagnostic_state = dict(state)
+                diagnostic_state.update(deadline_diagnostics)
+                return self._model_failure(
+                    diagnostic_state, "deadline_exceeded"
+                )
             normalized_calls: List[Dict[str, Any]] = []
             tool_call_count = int(state.get("tool_calls", 0))
             for raw_call in raw_tool_calls:
                 call = _normalize_tool_call(raw_call)
                 if call is None:
-                    return self._model_failure(
+                    return self._reject_tool_call(
                         state,
-                        "tool_call_rejected",
+                        raw_tool_call_count=len(raw_tool_calls),
+                        observed_tool_names=observed_tool_names,
                         rejection_reason="malformed",
                         tool_name=safe_tool_name(_tool_call_name(raw_call)),
                         tool_call_count=tool_call_count,
                     )
                 if call["name"] not in ALLOWED_TOOL_NAMES:
-                    return self._model_failure(
+                    return self._reject_tool_call(
                         state,
-                        "tool_call_rejected",
+                        raw_tool_call_count=len(raw_tool_calls),
+                        observed_tool_names=observed_tool_names,
                         rejection_reason="unknown_tool",
                         tool_name=safe_tool_name(call["name"]),
                         tool_call_count=tool_call_count,
                     )
                 if not self._inspection_adapter.is_tool_available(call["name"]):
-                    return self._model_failure(
+                    return self._reject_tool_call(
                         state,
-                        "tool_call_rejected",
+                        raw_tool_call_count=len(raw_tool_calls),
+                        observed_tool_names=observed_tool_names,
                         rejection_reason="unavailable_tool",
                         tool_name=safe_tool_name(call["name"]),
                         tool_call_count=tool_call_count,
                     )
                 if not validate_tool_arguments(call["name"], call["args"]):
-                    return self._model_failure(
+                    return self._reject_tool_call(
                         state,
-                        "tool_call_rejected",
+                        raw_tool_call_count=len(raw_tool_calls),
+                        observed_tool_names=observed_tool_names,
                         rejection_reason="invalid_arguments",
                         tool_name=safe_tool_name(call["name"]),
                         tool_call_count=tool_call_count,
                     )
                 normalized_calls.append(call)
             if tool_call_count + len(normalized_calls) > MAX_TOOL_CALLS:
-                return self._model_failure(
+                return self._reject_tool_call(
                     state,
-                    "tool_call_rejected",
+                    raw_tool_call_count=len(raw_tool_calls),
+                    observed_tool_names=observed_tool_names,
                     rejection_reason="over_budget",
                     tool_name=safe_tool_name(normalized_calls[0]["name"]),
                     tool_call_count=tool_call_count,
                 )
-            self._emit_summary_success(state)
+            accepted_diagnostics = _tool_call_diagnostic_updates(
+                state,
+                requested_delta=len(raw_tool_calls),
+                accepted_delta=len(normalized_calls),
+                tool_names=observed_tool_names,
+            )
+            diagnostic_state = dict(state)
+            diagnostic_state.update(accepted_diagnostics)
+            self._emit_summary_success(diagnostic_state)
             return {
                 "summary": None,
                 "model_failed": False,
                 "failure_code": None,
                 "pending_tool_calls": normalized_calls,
                 "model_calls": int(state.get("model_calls", 0)) + 1,
+                **accepted_diagnostics,
             }
 
         known_ids = {
@@ -1970,6 +2120,22 @@ class GraphInvestigator:
             "model_failed": model_failed,
             "failure_code": failure_code,
             "tool_calls": int(updates.get("tool_calls", 0)),
+            "tool_calls_requested": int(
+                updates.get("tool_calls_requested", 0) or 0
+            ),
+            "tool_calls_accepted": int(
+                updates.get("tool_calls_accepted", 0) or 0
+            ),
+            "tool_calls_rejected": int(
+                updates.get("tool_calls_rejected", 0) or 0
+            ),
+            "awx_inspection_launches_executed": int(
+                updates.get("awx_inspection_launches_executed", 0) or 0
+            ),
+            "tool_names": list(updates.get("tool_names", []) or []),
+            "rejection_reasons": list(
+                updates.get("rejection_reasons", []) or []
+            ),
             "awx_fetched": bool(updates.get("awx_fetched", False)),
         }
 
@@ -2072,6 +2238,11 @@ class GraphInvestigator:
             "uncertainties": uncertainties,
             "inspections": inspections,
             "tool_calls": tool_calls,
+            "awx_inspection_launches_executed": (
+                _bound_diagnostic_tool_call_count(
+                    self._inspection_adapter.launches_executed
+                )
+            ),
             "pending_tool_calls": [],
         }
 
@@ -2118,6 +2289,7 @@ class GraphInvestigator:
             if self._summary_uses_opencode_go()
             else None
         )
+        self._inspection_adapter.reset_launches_executed()
         initial: InvestigationState = {
             "afk_run_id": afk_run_id,
             "budget": budget,
@@ -2130,6 +2302,12 @@ class GraphInvestigator:
             "uncertainties": [],
             "inspections": [],
             "tool_calls": 0,
+            "tool_calls_requested": 0,
+            "tool_calls_accepted": 0,
+            "tool_calls_rejected": 0,
+            "awx_inspection_launches_executed": 0,
+            "tool_names": [],
+            "rejection_reasons": [],
             "model_calls": 0,
             "awx_fetched": False,
             "pending_tool_calls": [],
@@ -2147,6 +2325,22 @@ class GraphInvestigator:
             or unavailable_summary("unexpected_error"),
             inspections=list(final_state.get("inspections", [])),
             tool_calls=int(final_state.get("tool_calls", 0)),
+            tool_calls_requested=int(
+                final_state.get("tool_calls_requested", 0)
+            ),
+            tool_calls_accepted=int(
+                final_state.get("tool_calls_accepted", 0)
+            ),
+            tool_calls_rejected=int(
+                final_state.get("tool_calls_rejected", 0)
+            ),
+            awx_inspection_launches_executed=int(
+                final_state.get("awx_inspection_launches_executed", 0)
+            ),
+            tool_names=list(final_state.get("tool_names", [])),
+            rejection_reasons=list(
+                final_state.get("rejection_reasons", [])
+            ),
             model_failed=bool(final_state.get("model_failed", False)),
             failure_code=final_state.get("failure_code"),
         )

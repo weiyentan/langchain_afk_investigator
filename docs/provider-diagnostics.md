@@ -22,7 +22,7 @@ Events use the standard Python logger `afk_investigator.diagnostics`. Each
 event is a single-line JSON object:
 
 ```json
-{"correlation_id":"0123456789abcdef0123456789abcdef","event":"provider_diagnostic","failure_category":"malformed_output","http_status":null,"operation":"summary","outcome":"failed","provider":"openrouter","rejection_reason":null,"structured_output":"prompt_only","structured_output_reason":"tools_bound","tool_call_count":null,"tool_name":null,"validation_reasons":["findings[0].evidence_ids:unknown_evidence"]}
+{"awx_inspection_launches_executed":0,"correlation_id":"0123456789abcdef0123456789abcdef","event":"provider_diagnostic","failure_category":"malformed_output","http_status":null,"operation":"summary","outcome":"failed","provider":"openrouter","rejection_reason":null,"rejection_reasons":[],"structured_output":"prompt_only","structured_output_reason":"tools_bound","tool_call_count":null,"tool_calls_accepted":0,"tool_calls_rejected":0,"tool_calls_requested":0,"tool_name":null,"tool_names":[],"validation_reasons":["findings[0].evidence_ids:unknown_evidence"]}
 ```
 
 - Failed and skipped calls are logged at `WARNING`.
@@ -68,9 +68,20 @@ than raw HTTP client logs.
 | `rejection_reason` | Distinct bounded reason for a summary-graph `tool_call_rejected` failure (`malformed`, `unknown_tool`, `unavailable_tool`, `invalid_arguments`, `over_budget`); `null` otherwise, including explanation output-guardrail `tool_call_rejected` events. |
 | `tool_name` | Allowlisted inspection tool name involved in a summary-graph `tool_call_rejected` failure when it is one of the four known read-only tools; `null` otherwise. Arbitrary model-supplied or unknown tool names are never echoed. |
 | `tool_call_count` | Number of supplemental tool calls already used in the graph loop when a summary-graph `tool_call_rejected` failure occurred (0–3); `null` otherwise. |
+| `tool_calls_requested` | Cumulative number of tool-call entries returned by the summary model across all turns of the investigation, saturating at `MAX_DIAGNOSTIC_TOOL_CALL_COUNT` (4 = `MAX_SUPPLEMENTAL_CALLS` + 1) so one over-budget request remains visible while the count stays bounded; `0` when the model requested no tools. Present only on `summary` events. |
+| `tool_calls_accepted` | Cumulative number of validated allowlisted tool calls accepted for supplemental inspection execution within the three-call budget (0–3); `0` when none were accepted. Present only on `summary` events. |
+| `tool_calls_rejected` | Cumulative number of tool calls in rejected model turns that failed normalization, allowlist, availability, argument validation or budget checks, saturating at 4; `0` when none were rejected. Present only on `summary` events. |
+| `awx_inspection_launches_executed` | Cumulative number of AWX `launch_approved_inspection_job` calls actually invoked by accepted supplemental inspections (0–3). It includes launch attempts that raise or time out after invocation, and excludes inspections that fail before launch (unavailable tool, unproven session binding, unconfigured target, missing launch method or exhausted deadline). Present only on `summary` events. |
+| `tool_names` | Ordered deduplicated list of at most four allowlisted tool names observed in requested summary tool calls; unknown or arbitrary model-supplied names are omitted and never echoed; `[]` when none were observed. Present only on `summary` events. |
+| `rejection_reasons` | Ordered deduplicated list of at most five safe specific rejection reason codes observed for summary tool-call rejections (`malformed`, `unknown_tool`, `unavailable_tool`, `invalid_arguments`, `over_budget`); `[]` when none were observed. Present only on `summary` events. |
 | `validation_reasons` | Bounded list (at most 5, each at most 120 characters) of safe `<field path>:<reason code>` strings for summary output failures (`empty_output`, `malformed_output`, `policy_violation`, `ungrounded_output`); `null` otherwise. Examples: `findings[0].evidence_ids:unknown_evidence`, `hypotheses[1].confirmed:must_be_false`, `output:invalid_json`. Only allowlisted grammar tokens are kept; model-supplied keys, text, evidence IDs and raw payloads are never included. |
 | `structured_output` | Effective summary response-format mode when known: `json_schema`, `json_object` or `prompt_only`. `null` for explanation operations and custom/scripted models. |
 | `structured_output_reason` | Fixed fallback reason when the summary could not use strict `json_schema`: `provider_unsupported`, `json_schema_provider_unsupported`, `json_schema_model_unsupported` or `tools_bound`; `null` when no fallback occurred or for non-summary operations. |
+
+Explanation events omit the six tool-call diagnostic fields (`tool_calls_*`,
+`awx_inspection_launches_executed`, `tool_names`, `rejection_reasons`) because
+explanations never have tools; the existing `rejection_reason`, `tool_name` and
+`tool_call_count` fields remain `null` on explanation events.
 
 ### Failure categories
 
@@ -103,6 +114,43 @@ When a summary-graph tool call is rejected (`operation: "summary"`, `failure_cat
 | `over_budget` | The requested tool calls would exceed the shared three-call supplemental inspection limit. |
 
 `tool_name` is emitted only for one of the four allowlisted tool names; unknown or model-supplied names are replaced with `null` so a credential-shaped name cannot leak. When the rejected call still identifies an allowlisted tool, `tool_name` reports it; for `over_budget`, it is the first allowlisted tool in the rejected batch. `tool_call_count` is the bounded count of supplemental tool calls already used before the rejected turn when the rejection occurred. Raw tool arguments, credentials, model payloads and session identifiers are never included.
+
+### Tool-call count definitions
+
+Summary events carry cumulative, bounded tool-call diagnostics across the
+investigation's model turns so a no-tool model can be distinguished from one
+whose calls were rejected or whose AWX inspections failed:
+
+- **No-tool model:** `tool_calls_requested: 0`, `tool_calls_accepted: 0`,
+  `tool_calls_rejected: 0`, `awx_inspection_launches_executed: 0`,
+  `tool_names: []`, `rejection_reasons: []`.
+- **Accepted calls:** `tool_calls_requested` counts entries returned by the
+  model; `tool_calls_accepted` counts validated allowlisted calls scheduled
+  within the three-call budget. The success event emitted for that turn already
+  includes the newly accepted count, while `awx_inspection_launches_executed`
+  increases once each accepted inspection actually invokes the AWX launch
+  method. A later event reflects the executed launches.
+- **Failed inspection:** an accepted call whose inspection fails after launch
+  (for example a launch error or job-event failure) still has
+  `tool_calls_accepted: 1` and `awx_inspection_launches_executed: 1`; a failure
+  before launch (unproven binding, unconfigured target, deadline exhaustion or
+  dispatch error before invoking AWX) leaves the launch count lower. These
+  fields are informational only and do not alter deterministic decisions,
+  failure stages, read-only bounds or the response contract.
+- **Rejected calls:** a rejected model turn increments `tool_calls_requested`
+  and `tool_calls_rejected` by the calls in that turn, adds the specific
+  `rejection_reasons` code, leaves `tool_calls_accepted` unchanged, and adds
+  any allowlisted requested names to `tool_names`; unknown names are omitted.
+  The existing `rejection_reason`/`tool_name`/`tool_call_count` fields retain
+  their per-rejection meanings above.
+- **Over budget:** calls returned beyond the three-call budget are counted as
+  requested and rejected (saturating at 4) while accepted calls and executed
+  launches remain at most 3; `rejection_reason`/`rejection_reasons` report
+  `over_budget`.
+
+Counts and lists are cumulative and saturate/deduplicate within their documented
+bounds; raw arguments, unknown names, prompts, secrets and raw AWX payloads are
+never included even when calls are rejected or inspections fail.
 
 ### Summary field-level validation reasons and structured output
 
@@ -213,7 +261,7 @@ Diagnostic events only contain allowlisted, bounded fields. They never include:
 - API keys, bearer tokens, `Authorization` values, or other credentials
 - raw provider error messages, response bodies, or exception text
 - generated prompts or model payloads
-- raw tool-call arguments or arbitrary model-supplied tool names (only allowlisted tool names may appear in `tool_name`)
+- raw tool-call arguments or arbitrary model-supplied tool names (only allowlisted tool names may appear in `tool_name` or `tool_names`, and only allowlisted rejection reason codes may appear in `rejection_reason` or `rejection_reasons`)
 - model-supplied summary keys, text, evidence IDs or payloads (only sanitized `validation_reasons` field paths/reason codes and allowlisted `structured_output` / `structured_output_reason` enums may appear)
 - OpenCode Go conversation session identifiers (`x-opencode-session`)
 - full base URLs or arbitrary provider selector strings
@@ -235,3 +283,48 @@ provider diagnosis/configuration verification in
 by documenting effective provider selection/precedence, failure mapping,
 offline evidence status and the safe read-only operator verification procedure
 before or outside a live investigation request.
+
+## Live verification
+
+**Status: OPEN — NOT YET OBSERVED.** Live verification of the #56 tool-call
+diagnostics has not been performed: the verification environment lacked a paid
+OpenRouter credential, reachable AWX job visibility and a deployed #56 build.
+Nothing below is recorded; verification stays open until actually observed.
+
+### Prerequisites (names only; values never recorded)
+
+- Paid OpenRouter model: `AFK_INVESTIGATION_PROVIDER` (set to `openrouter`),
+  `AFK_INVESTIGATION_MODEL`, `OPENROUTER_BASE_URL`, `OPENROUTER_API_KEY`.
+- Read-only AWX visibility: `AFK_AWX_BASE_URL`, `AFK_AWX_TOKEN`, tool settings
+  (`AFK_AWX_CLUSTER_CONTEXT`, `AFK_AWX_OPENCODE_DATABASE_PATH`,
+  `AFK_AWX_FASTAPI_GATEWAY_URL`, `AFK_AWX_FASTAPI_GATEWAY_NAMESPACE`,
+  `AFK_AWX_FASTAPI_GATEWAY_POD`, `AFK_AWX_KUBERNETES_TEMPLATE_ID`,
+  `AFK_AWX_OPENCODE_ACTIVITY_TEMPLATE_ID`, `AFK_AWX_OPENCODE_RUNNER_TEMPLATE_ID`,
+  `AFK_AWX_FASTAPI_GATEWAY_TEMPLATE_ID`) and an authorized AWX CLI or job view.
+- Deployed endpoint and Gateway context: a #56 revision with
+  `afk_investigator.diagnostics` at `INFO`, `POST /v1/investigations`
+  reachable (`AFK_INVESTIGATOR_HOST`, `AFK_INVESTIGATOR_PORT`,
+  `AFK_API_AUTH_TOKEN` when enabled) and Gateway access
+  (`AFK_GATEWAY_BASE_URL`, `AFK_GATEWAY_TOKEN`) for an `afk_run_id`.
+
+### Procedure (all steps read-only)
+
+1. Deploy the #56 build and confirm `provider_diagnostic` events on
+   `afk_investigator.diagnostics`.
+2. Repeat the prior AFK investigation with the paid OpenRouter model; record
+   the sanitized summary event fields (`structured_output`,
+   `structured_output_reason` and the tool-call fields).
+3. Run a controlled tool-using investigation and compare
+   `tool_calls_requested`, `tool_calls_accepted`, `tool_calls_rejected`,
+   `awx_inspection_launches_executed`, `tool_names`, `rejection_reasons` with
+   actual read-only AWX inspection jobs (counts, templates, job IDs), within 3
+   calls, the 180-second graph deadline and 50 evidence records.
+4. Run a safe controlled rejection case (`unknown_tool`, `invalid_arguments`,
+   `unavailable_tool` or `over_budget`); record sanitized
+   `rejection_reason`/`rejection_reasons`, allowlisted `tool_name` behavior
+   and `tool_call_count`.
+5. Record only sanitized evidence: image revision/digest presence, diagnostic
+   JSON events, fixed response codes, numeric HTTP status and read-only AWX job
+   IDs/templates/counts. Never record credentials, tokens, prompts, model
+   payloads, raw tool arguments, unknown tool names, raw AWX payloads,
+   sensitive logs or session identifiers.
